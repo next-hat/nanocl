@@ -13,7 +13,7 @@ use crate::{
 use super::event;
 
 pub async fn init(cli: &Cli) -> IoResult<SystemStateRef> {
-  let controller_locks = nginx::controller_locks(&cli.state_dir)?;
+  let controller_locks = nginx::controller_locks(cli.nginx_state_dir())?;
   #[cfg(any(feature = "dev", feature = "test"))]
   let client = {
     use nanocld_client::ConnectOpts;
@@ -25,7 +25,7 @@ pub async fn init(cli: &Cli) -> IoResult<SystemStateRef> {
   #[cfg(not(any(feature = "dev", feature = "test")))]
   let client = NanocldClient::connect_with_unix_default();
   let config_lock = Arc::new(futures::lock::Mutex::new(()));
-  let store = Store::new(&cli.state_dir);
+  let store = Store::new(cli.nginx_state_dir());
   let event_emitter: EventEmitter =
     EventEmitter::new(&store, Arc::clone(&config_lock));
   let state = Arc::new(SystemState {
