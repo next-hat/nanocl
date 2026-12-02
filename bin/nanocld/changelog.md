@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a daemon restart, mark an abandoned Cargo update as interrupted when
+  the previous generation is intact and serving. Recovery leaves those containers
+  running and preserves the requested specification for an explicit retry.
 - Stop old Cargo init containers before replacement and settle failed updates
   only after confirming cleanup and the previous runtime's state.
 - Restore persisted Job schedules at startup after listeners are ready, and

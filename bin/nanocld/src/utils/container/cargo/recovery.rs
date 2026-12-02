@@ -6,12 +6,18 @@ use std::{
 
 use bollard_next::query_parameters::ListContainersOptions;
 use nanocl_error::io::{IoError, IoResult};
-use nanocl_stubs::system::{EventKind, NativeEventAction};
+use nanocl_stubs::{
+  cargo::Cargo,
+  process::Process,
+  system::{
+    EventKind, NativeEventAction, ObjPsHealthStatusKind, ObjPsStatusKind,
+  },
+};
 
 use crate::{
   models::{
-    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, OperationDb, ProcessDb,
-    SystemState,
+    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, ObjPsStatusUpdate,
+    OperationDb, ProcessDb, SpecDb, SystemState,
   },
   repositories::generic::*,
   utils,
@@ -19,6 +25,31 @@ use crate::{
 
 fn deferred(reason: &str) -> IoError {
   IoError::interrupted("Cargo recovery", reason)
+}
+
+/// One persisted label selects the revision to inspect. Every Docker ID and
+/// creation operation must independently prove that same revision below.
+fn retained_update_spec(
+  candidate: &OperationDb,
+  processes: &[Process],
+) -> Option<uuid::Uuid> {
+  if candidate.action != "update" {
+    return None;
+  }
+  processes
+    .iter()
+    .filter_map(|process| {
+      process
+        .data
+        .config
+        .as_ref()?
+        .labels
+        .as_ref()?
+        .get(super::LABEL_SPEC)?
+        .parse::<uuid::Uuid>()
+        .ok()
+    })
+    .find(|key| *key != candidate.spec_key)
 }
 
 /// Losing a coordinator file lock cannot prove that a remote worker stopped.
@@ -59,6 +90,10 @@ pub(crate) async fn recover_one(
   let cargo =
     CargoDb::transform_read_by_pk(&candidate.resource_key, &state.inner.pool)
       .await?;
+  let mut diagnostic = serde_json::json!({
+    "Operation": candidate.key, "Phase": candidate.action,
+    "Failure": "Execution ownership was lost; local runtime observed without replay"
+  });
   let observation = async {
     let replicas =
       CargoReplicaDb::list_by_cargo(&candidate.resource_key, &state.inner.pool)
@@ -85,6 +120,43 @@ pub(crate) async fn recover_one(
       return Err(deferred(
         "Retained, candidate, or nonlocal runtime requires explicit reconciliation",
       ));
+    }
+    if let Some(key) = retained_update_spec(candidate, &processes) {
+      let spec = SpecDb::read_by_pk(&key, &state.inner.pool).await?;
+      if spec.incarnation_key != Some(candidate.incarnation_key)
+        || spec.kind_name != "Cargo"
+        || spec.kind_key != candidate.resource_key
+      {
+        return Err(deferred(
+          "Retained specification belongs to another Cargo",
+        ));
+      }
+      let previous = Cargo {
+        spec: spec.try_to_cargo_spec_revision()?,
+        ..cargo.clone()
+      };
+      if !super::lifecycle::retained_runtime_is_intact(
+        &previous,
+        candidate.incarnation_key,
+        &replicas,
+        &processes,
+        state,
+      )
+      .await?
+      {
+        return Err(deferred(
+          "Previous Cargo generation is incomplete or uncertain",
+        ));
+      }
+      // The failed-update marker keeps routes to A and prevents later Docker
+      // events from publishing its readiness as success for the desired B.
+      diagnostic["ObservedSpecKey"] = serde_json::json!(key);
+      return Ok(Some(ObjPsStatusUpdate {
+        actual: Some(ObjPsStatusKind::Fail.to_string()),
+        prev_actual: Some(ObjPsStatusKind::Updating.to_string()),
+        health: Some(ObjPsHealthStatusKind::Unhealthy.to_string()),
+        ..Default::default()
+      }));
     }
     let ids = processes
       .iter()
@@ -243,10 +315,17 @@ pub(crate) async fn recover_one(
       CargoDb::delete_operation(candidate, lease.clone(), &state.inner.pool)
         .await?
     }
-    Some(observed) => CargoDb::finish_operation(candidate, observed, "interrupted", Some(serde_json::json!({
-      "Operation": candidate.key, "Phase": candidate.action,
-      "Failure": "Execution ownership was lost; local runtime observed without replay"
-    })), lease.clone(), &state.inner.pool).await?,
+    Some(observed) => {
+      CargoDb::finish_operation(
+        candidate,
+        observed,
+        "interrupted",
+        Some(diagnostic),
+        lease.clone(),
+        &state.inner.pool,
+      )
+      .await?
+    }
   };
   if finished {
     if let Err(error) =

@@ -1656,6 +1656,285 @@ mod tests {
   }
 
   #[ntex::test]
+  #[ignore = "child controller for abandoned_update_preserves_the_intact_previous_generation"]
+  async fn accept_update_and_hold_controller() {
+    use crate::{
+      models::SpecDb,
+      tasks::generic::ObjTask,
+      utils::{container::cargo::lifecycle_lock, operation::create_owner},
+    };
+    use std::io::{Read, Write};
+    let controller = std::env::var("NANOCL_UPDATE_TEST_CONTROLLER")
+      .unwrap()
+      .parse()
+      .unwrap();
+    let system = gen_test_system_for_controller(
+      crate::services::ntex_config,
+      crate::vars::VERSION,
+      controller,
+    )
+    .await;
+    let replacement: CargoSpec =
+      serde_json::from_str(&std::env::var("NANOCL_UPDATE_TEST_SPEC").unwrap())
+        .unwrap();
+    let key = format!("global.{}", replacement.name);
+    let state = &system.state;
+    let pool = &state.inner.pool;
+    let guard = lifecycle_lock(&key).lock_owned().await;
+    let cargo = CargoDb::transform_read_by_pk(&key, pool).await.unwrap();
+    let revision =
+      SpecDb::try_from_cargo_spec(&key, crate::vars::VERSION, &replacement)
+        .unwrap();
+    let incarnation = CargoDb::incarnation(&key, pool).await.unwrap();
+    let mutex = CargoDb::create_mutex(&key, "update", state).await.unwrap();
+    let (owner, owner_guard) = create_owner(
+      mutex.key,
+      "Cargo",
+      &key,
+      incarnation,
+      &state.inner.config.hostname,
+      &state.inner.config.state_dir,
+    )
+    .unwrap();
+    let lease = (std::sync::Arc::new(guard), owner_guard);
+    let operation =
+      OperationDb::new(&owner, "Cargo", &key, revision.key, "update");
+    CargoDb::accept_operation(
+      &cargo,
+      Some(revision),
+      operation,
+      lease.clone(),
+      pool,
+    )
+    .await
+    .unwrap();
+    println!("UPDATE_ACCEPTED:{}", owner.key);
+    std::io::stdout().flush().unwrap();
+    // Keep the accepted operation and controller file locks until killed.
+    let _ = std::io::stdin().read_exact(&mut [0]);
+  }
+
+  #[ntex::test]
+  async fn abandoned_update_preserves_the_intact_previous_generation() {
+    use crate::utils::container::cargo::{
+      LABEL_OPERATION, LABEL_SPEC, recovery::recover_one,
+    };
+    use bollard_next::query_parameters::{
+      EventsOptions, RemoveContainerOptions,
+    };
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let controller = uuid::Uuid::new_v4();
+    let system = gen_test_system_for_controller(
+      crate::services::ntex_config,
+      crate::vars::VERSION,
+      controller,
+    )
+    .await;
+    let pool = &system.state.inner.pool;
+    let docker = &system.state.inner.docker_api;
+    let name = format!("update-recovery-{}", controller.simple());
+    let key = format!("global.{name}");
+    let spec = operation_fixture_spec(&name, "true");
+    let response = system
+      .client
+      .send_post(ENDPOINT, Some(&spec), None::<String>)
+      .await;
+    assert_eq!(response.status(), http::StatusCode::CREATED);
+    start_cargo(&system, &key).await;
+
+    // Repair one missing app with an explicit start. The finished init keeps
+    // its original creation operation, while the app gets the second one.
+    let first = inspect_cargo_fixture(&system, &key).await;
+    let old_app = &active_cargo_process(&first, "app", "main").key;
+    docker
+      .remove_container(
+        old_app,
+        Some(RemoveContainerOptions {
+          force: true,
+          ..Default::default()
+        }),
+      )
+      .await
+      .unwrap();
+    ProcessDb::del_by_pk(old_app, pool).await.unwrap();
+    start_cargo(&system, &key).await;
+    let cargo = CargoDb::transform_read_by_pk(&key, pool).await.unwrap();
+    assert_eq!(cargo.status.actual, ObjPsStatusKind::Start);
+    let before = cargo_runtime_snapshot(&system, &key).await;
+    let repaired = inspect_cargo_fixture(&system, &key).await;
+    let app = &active_cargo_process(&repaired, "app", "main").key;
+    let init = &active_cargo_process(&first, "init", "prepare").key;
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[app]["Running"], true);
+    assert_eq!(before[init]["Running"], false);
+    assert_eq!(before[init]["ExitCode"], 0);
+    assert_ne!(
+      before[app]["Labels"][LABEL_OPERATION],
+      before[init]["Labels"][LABEL_OPERATION]
+    );
+    assert!(before.values().all(
+      |runtime| runtime["Labels"][LABEL_SPEC] == cargo.spec.key.to_string()
+    ));
+
+    // B removes A's init, renames its app and requires a shared sandbox.
+    let mut replacement = spec;
+    replacement.init_containers.clear();
+    replacement.containers[0].name = "web".into();
+    let mut sidecar = replacement.containers[0].clone();
+    sidecar.name = "sidecar".into();
+    sidecar.essential = false;
+    replacement.containers.push(sidecar);
+    let mut child =
+      tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+          "--exact",
+          "services::cargo::tests::accept_update_and_hold_controller",
+          "--ignored",
+          "--nocapture",
+        ])
+        .env("NANOCL_UPDATE_TEST_CONTROLLER", controller.to_string())
+        .env(
+          "NANOCL_UPDATE_TEST_SPEC",
+          serde_json::to_string(&replacement).unwrap(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let operation =
+      tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+          if let Some((_, key)) = line.split_once("UPDATE_ACCEPTED:") {
+            return key.parse::<uuid::Uuid>().unwrap();
+          }
+        }
+        panic!("controller exited before accepting the replacement")
+      })
+      .await
+      .expect("controller did not accept the replacement");
+    let pending = OperationDb::current("Cargo", &key, pool)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(pending.key, operation);
+    let accepted = inspect_cargo_fixture(&system, &key).await;
+    assert_eq!(accepted.status.actual, ObjPsStatusKind::Updating);
+    assert_eq!(accepted.spec.key, pending.spec_key);
+    assert_ne!(accepted.spec.key, cargo.spec.key);
+    let error = recover_one(&pending, &system.state).await.unwrap_err();
+    assert_eq!(error.inner.kind(), std::io::ErrorKind::WouldBlock);
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    // Keep every Docker ID attached but make the durable app slot disagree
+    // with its creation labels. Set equality alone cannot prove this runtime.
+    let replica = CargoReplicaDb::list_by_cargo(&key, pool)
+      .await
+      .unwrap()
+      .remove(0);
+    let mapping = CargoReplicaProcessDb::find(
+      replica.key,
+      CargoReplicaProcessRole::App,
+      "main",
+      pool,
+    )
+    .await
+    .unwrap();
+    let set_essential = |essential| {
+      CargoReplicaProcessDb::set_processes(
+        vec![(mapping.key, Some(app.clone()), essential)],
+        pool,
+      )
+    };
+    set_essential(false).await.unwrap();
+    // Docker's /events endpoint expects Unix seconds with fractional digits.
+    let docker_timestamp = || chrono::Utc::now().format("%s%.9f").to_string();
+    let since = docker_timestamp();
+    assert!(recover_one(&pending, &system.state).await.is_err());
+    assert_eq!(
+      OperationDb::current("Cargo", &key, pool).await.unwrap(),
+      Some(pending.clone())
+    );
+    set_essential(true).await.unwrap();
+
+    assert!(recover_one(&pending, &system.state).await.unwrap());
+    let settled = OperationDb::get(pending.key, pool).await.unwrap().unwrap();
+    assert_eq!(settled.outcome.as_deref(), Some("interrupted"));
+    assert!(settled.completed_at.is_some());
+    assert_eq!(
+      settled.diagnostic.as_ref().unwrap()["ObservedSpecKey"],
+      cargo.spec.key.to_string()
+    );
+    let observed = inspect_cargo_fixture(&system, &key).await;
+    assert_eq!(
+      serde_json::to_value(observed.spec).unwrap(),
+      serde_json::to_value(accepted.spec).unwrap()
+    );
+    assert_eq!(observed.status.wanted, ObjPsStatusKind::Start);
+    assert_eq!(observed.status.actual, ObjPsStatusKind::Fail);
+    assert_eq!(observed.status.prev_actual, ObjPsStatusKind::Updating);
+    assert_eq!(observed.status.health, ObjPsHealthStatusKind::Unhealthy);
+    assert!(
+      DistributedMutexDb::read_by_pk(&pending.key.to_string(), pool)
+        .await
+        .is_err()
+    );
+    assert!(!recover_one(&pending, &system.state).await.unwrap());
+    assert_eq!(
+      OperationDb::current("Cargo", &key, pool).await.unwrap(),
+      Some(settled)
+    );
+    assert_eq!(cargo_runtime_snapshot(&system, &key).await, before);
+    let events = docker
+      .events(Some(EventsOptions {
+        since: Some(since),
+        until: Some(docker_timestamp()),
+        filters: Some(std::collections::HashMap::from([
+          ("label".into(), vec![format!("io.nanocl.c={key}")]),
+          ("type".into(), vec!["container".into()]),
+        ])),
+      }))
+      .try_collect::<Vec<_>>()
+      .await
+      .unwrap();
+    assert!(
+      events.is_empty(),
+      "recovery mutated the Cargo runtime: {events:?}"
+    );
+
+    let events =
+      cargo_completion_events(&system, &key, NativeEventAction::Stop).await;
+    let response = system
+      .client
+      .send_post(
+        &format!("/processes/cargo/{key}/stop"),
+        None::<String>,
+        None::<String>,
+      )
+      .await;
+    assert_eq!(response.status(), http::StatusCode::ACCEPTED);
+    wait_cargo_completion(&system, &key, NativeEventAction::Stop, events).await;
+    let successor = OperationDb::current("Cargo", &key, pool)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(successor.action, "stop");
+    assert_eq!(successor.outcome.as_deref(), Some("completed"));
+    assert!(!recover_one(&pending, &system.state).await.unwrap());
+    assert_eq!(
+      OperationDb::current("Cargo", &key, pool).await.unwrap(),
+      Some(successor)
+    );
+    delete_cargo_fixture(&system, &key).await;
+    system.state.wait_event_loop().await;
+    std::fs::remove_dir_all(&system.state.inner.config.state_dir).unwrap();
+  }
+
+  #[ntex::test]
   async fn abandoned_delete_with_exited_runtime_recovers_and_can_retry() {
     use crate::{
       tasks::generic::ObjTask,

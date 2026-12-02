@@ -41,6 +41,14 @@ pub mod tests {
   }
 
   pub async fn gen_test_system(routes: Config, version: &str) -> TestSystem {
+    gen_test_system_for_controller(routes, version, *CONTROLLER_ID).await
+  }
+
+  pub async fn gen_test_system_for_controller(
+    routes: Config,
+    version: &str,
+    controller_id: uuid::Uuid,
+  ) -> TestSystem {
     before();
     // Build a test daemon config
     let home = env::var("HOME").expect("Failed to get home dir");
@@ -51,7 +59,7 @@ pub mod tests {
     // In-process test controllers must not share the external daemon's
     // exclusive installation lock. Keep their disposable state isolated while
     // using the existing database and Docker test infrastructure.
-    let state_dir = format!("{state_dir}/test-controllers/{}", *CONTROLLER_ID);
+    let state_dir = format!("{state_dir}/test-controllers/{controller_id}");
     std::fs::create_dir_all(&state_dir).unwrap();
     let store_addr = env::var("NANOCL_TEST_STORE_ADDR").unwrap_or_else(|_| {
       "postgresql://root:root@store.nanocl.internal:26258/defaultdb".to_owned()
