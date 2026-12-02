@@ -115,7 +115,8 @@ impl MetricDb {
     // Extract values outside of the blocking closure to avoid lifetime issues
     let cpu_opt: Option<f32> = query.cpu_cores_required.map(|x| x as f32);
     let mem_opt: Option<i64> = query.mem_bytes_required.map(|x| x as i64);
-    let cpu_cap_opt: Option<f32> = query.cpu_utilization_cap;
+    // Let SQL parse the cap's shortest decimal spelling (e.g. 0.7) as double.
+    let cpu_cap_opt = query.cpu_utilization_cap.map(|cap| cap.to_string());
     let mem_cap_opt: Option<f32> = query.mem_utilization_cap;
     let (w_cpu, w_mem) = match &query.weights {
       Some(BalanceWeights {
@@ -216,12 +217,12 @@ impl MetricDb {
   log::debug!("[balanced] capacity SQL:\n{}", sql_txt);
   let sql = sql_query(sql_txt);
       let mut conn = utils::store::get_pool_conn(&pool_ptr)?;
-      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable};
+      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable, Text};
       // Static binds
       let sql = sql
         .bind::<Nullable<Float>, _>(cpu_opt)
         .bind::<Nullable<BigInt>, _>(mem_opt)
-        .bind::<Nullable<Float>, _>(cpu_cap_opt)
+        .bind::<Nullable<Text>, _>(cpu_cap_opt)
         .bind::<Nullable<Float>, _>(mem_cap_opt)
         .bind::<Float, _>(w_cpu)
         .bind::<Float, _>(w_mem)
@@ -248,7 +249,8 @@ impl MetricDb {
     // Extract values outside of the blocking closure to avoid lifetime issues
     let cpu_opt: Option<f32> = query.cpu_cores_required.map(|x| x as f32);
     let mem_opt: Option<i64> = query.mem_bytes_required.map(|x| x as i64);
-    let cpu_cap_opt: Option<f32> = query.cpu_utilization_cap;
+    // Let SQL parse the cap's shortest decimal spelling (e.g. 0.7) as double.
+    let cpu_cap_opt = query.cpu_utilization_cap.map(|cap| cap.to_string());
     let mem_cap_opt: Option<f32> = query.mem_utilization_cap;
     let limit_i64: i64 = query.limit as i64;
     let recency = query.recency_seconds;
@@ -342,12 +344,12 @@ impl MetricDb {
   log::debug!("[least-loaded] capacity SQL:\n{}", sql_txt);
   let sql = sql_query(sql_txt);
       let mut conn = utils::store::get_pool_conn(&pool_ptr)?;
-      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable};
+      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable, Text};
       // Static binds first in order
       let sql = sql
         .bind::<Nullable<Float>, _>(cpu_opt)
         .bind::<Nullable<BigInt>, _>(mem_opt)
-        .bind::<Nullable<Float>, _>(cpu_cap_opt)
+        .bind::<Nullable<Text>, _>(cpu_cap_opt)
         .bind::<Nullable<Float>, _>(mem_cap_opt)
         .bind::<BigInt, _>(limit_i64)
         .bind::<Nullable<BigInt>, _>(storage_opt)
@@ -521,11 +523,19 @@ mod tests {
       (&[0.0, 100.0], Some(2), None, false),
       (&[100.0, 100.0, 0.0], Some(1), None, true),
       (&[50.0; 8], None, Some(0.5), true),
+      (&[50.0, 50.000004], None, Some(0.5), false),
       (&[50.1; 8], None, Some(0.5), false),
+      (&[69.9; 8], None, Some(0.7), true),
+      (&[70.0; 8], None, Some(0.7), true),
+      (&[70.1; 8], None, Some(0.7), false),
+      (&[89.9; 8], None, Some(0.9), true),
+      (&[90.0; 8], None, Some(0.9), true),
+      (&[90.1; 8], None, Some(0.9), false),
       (&[0.0; 8], None, Some(0.0), true),
       (&[0.5; 8], None, Some(0.0), false),
       (&[100.0; 8], None, Some(1.0), true),
       (&[0.5; 8], None, Some(0.01), true),
+      (&[1.0; 8], None, Some(0.01), true),
       (&[0.5; 8], None, Some(0.001), false),
     ] {
       let name = format!("capacity-{}", uuid::Uuid::new_v4());
