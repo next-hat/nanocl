@@ -356,7 +356,7 @@ pub(super) fn plan_cargo_restart(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
   use nanocl_stubs::cargo_spec::CargoNetworkMode;
 
   use crate::utils::container::cargo_compiler::{
@@ -442,7 +442,7 @@ mod tests {
     }
   }
 
-  fn restart_fixture(
+  pub(in super::super) fn restart_fixture(
     replicas: usize,
   ) -> (
     Cargo,

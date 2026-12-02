@@ -362,42 +362,67 @@ pub(crate) async fn runtime_is_unchanged(
 ) -> IoResult<bool> {
   let key = &cargo.spec.cargo_key;
   let replicas = CargoReplicaDb::list_by_cargo(key, &state.inner.pool).await?;
+  let processes =
+    ProcessDb::read_by_kind_key(key, None, &state.inner.pool).await?;
+  let Some((_, observed)) =
+    inspect_owned_generation(cargo, incarnation, &replicas, &processes, state)
+      .await?
+  else {
+    return Ok(false);
+  };
+  let replica_keys = replicas.iter().map(|replica| replica.key).collect();
+  Ok(observed_state_matches(
+    cargo,
+    &replica_keys,
+    &observed,
+    requested,
+  ))
+}
+
+/// Inspect the complete local inventory, checking each immutable ID against
+/// its own persisted creation operation and the supplied Cargo specification.
+async fn inspect_owned_generation(
+  cargo: &Cargo,
+  incarnation: uuid::Uuid,
+  replicas: &[CargoReplicaDb],
+  processes: &[Process],
+  state: &SystemState,
+) -> IoResult<Option<(Vec<CargoReplicaProcessDb>, Vec<Process>)>> {
+  let key = &cargo.spec.cargo_key;
   // Remote starts retain their existing coordinated operation. Cached remote
   // observations cannot justify skipping that operation.
   if replicas.iter().any(|replica| {
     replica.node_name.as_deref() != Some(state.inner.config.hostname.as_str())
   }) {
-    return Ok(false);
+    return Ok(None);
   }
-  let processes =
-    ProcessDb::read_by_kind_key(key, None, &state.inner.pool).await?;
   if processes.iter().any(|process| {
     process.node_name != state.inner.config.hostname
       || is_rollout_process_name(&process.name)
   }) {
-    return Ok(false);
+    return Ok(None);
   }
   let ids = processes
     .iter()
     .map(|process| process.key.as_str())
     .collect::<HashSet<_>>();
-  let mut mapped_ids = HashSet::new();
-  for replica in &replicas {
+  let mut unmapped_ids = ids.clone();
+  let mut mappings = Vec::new();
+  for replica in replicas {
     for mapping in
       CargoReplicaProcessDb::list_by_replica(replica.key, &state.inner.pool)
         .await?
     {
-      if let Some(id) = mapping.process_key
-        && !mapped_ids.insert(id)
+      if let Some(id) = &mapping.process_key
+        && !unmapped_ids.remove(id.as_str())
       {
-        return Ok(false);
+        return Ok(None);
       }
+      mappings.push(mapping);
     }
   }
-  if ids.len() != mapped_ids.len()
-    || ids.iter().any(|id| !mapped_ids.contains(*id))
-  {
-    return Ok(false);
+  if !unmapped_ids.is_empty() {
+    return Ok(None);
   }
   let inventory = state
     .inner
@@ -419,7 +444,7 @@ pub(crate) async fn runtime_is_unchanged(
     .filter_map(|container| container.id.as_deref())
     .collect::<HashSet<_>>();
   if inventory_ids.len() != inventory.len() || inventory_ids != ids {
-    return Ok(false);
+    return Ok(None);
   }
   let mut observed = Vec::with_capacity(processes.len());
   for container in inventory {
@@ -445,8 +470,17 @@ pub(crate) async fn runtime_is_unchanged(
       .config
       .as_ref()
       .and_then(|config| config.labels.as_ref());
-    if runtime.id.as_deref() != Some(id)
+    if id.is_empty()
+      || process.data.id.as_deref() != Some(id)
+      || runtime.id.as_deref() != Some(id)
+      || container.names.as_ref().is_some_and(|names| {
+        names.iter().any(|name| is_rollout_process_name(name))
+      })
       || runtime.name.as_deref().is_some_and(is_rollout_process_name)
+      || !super::recovery::observed_identity_matches(
+        container.labels.as_ref(),
+        persisted_labels,
+      )
       || !super::recovery::observed_identity_matches(labels, persisted_labels)
       || !super::recovery::accepted_creation_identity(
         labels,
@@ -455,18 +489,131 @@ pub(crate) async fn runtime_is_unchanged(
         cargo.spec.key,
       )
     {
-      return Ok(false);
+      return Ok(None);
     }
     process.data = runtime;
     observed.push(process);
   }
-  let replica_keys = replicas.iter().map(|replica| replica.key).collect();
-  Ok(observed_state_matches(
-    cargo,
-    &replica_keys,
-    &observed,
-    requested,
+  Ok(Some((mappings, observed)))
+}
+
+/// A healthy retained generation includes every authored slot in its original
+/// assignment, even slots that do not participate in serving readiness.
+pub(super) async fn retained_runtime_is_intact(
+  cargo: &Cargo,
+  incarnation: uuid::Uuid,
+  replicas: &[CargoReplicaDb],
+  processes: &[Process],
+  state: &SystemState,
+) -> IoResult<bool> {
+  let Some((mappings, observed)) =
+    inspect_owned_generation(cargo, incarnation, replicas, processes, state)
+      .await?
+  else {
+    return Ok(false);
+  };
+  Ok(retained_slots_are_intact(
+    cargo, replicas, &mappings, &observed,
   ))
+}
+
+fn retained_slots_are_intact(
+  cargo: &Cargo,
+  replicas: &[CargoReplicaDb],
+  mappings: &[CargoReplicaProcessDb],
+  observed: &[Process],
+) -> bool {
+  use CargoReplicaProcessRole::{App, Init, Sandbox};
+  use bollard_next::models::ContainerStateStatusEnum;
+
+  if observed.is_empty() || replicas.len() != cargo.spec.replicas {
+    return false;
+  }
+  // list_by_cargo returns the durable assignments in ordinal order.
+  let mut expected = HashMap::new();
+  for (ordinal, replica) in replicas.iter().enumerate() {
+    if replica.cargo_key != cargo.spec.cargo_key
+      || usize::try_from(replica.ordinal) != Ok(ordinal)
+    {
+      return false;
+    }
+    let mut slot = |role, name, essential| {
+      expected.insert((replica.key, role, name, essential), replica.ordinal);
+    };
+    if super::needs_sandbox(cargo) {
+      slot(Sandbox, super::SANDBOX_LOGICAL_NAME, true);
+    }
+    for app in &cargo.spec.containers {
+      slot(App, app.name.as_str(), app.essential);
+    }
+    for init in &cargo.spec.init_containers {
+      slot(Init, init.name.as_str(), true);
+    }
+  }
+
+  let mut by_id = observed
+    .iter()
+    .map(|process| (process.key.as_str(), process))
+    .collect::<HashMap<_, _>>();
+  for mapping in mappings {
+    let Some(process) = mapping
+      .process_key
+      .as_deref()
+      .and_then(|id| by_id.remove(id))
+    else {
+      return false;
+    };
+    let Ok(identity) = process_identity(process) else {
+      return false;
+    };
+    let slot = (
+      mapping.replica_key,
+      mapping.role,
+      mapping.container_name.as_str(),
+      mapping.essential,
+    );
+    if identity.replica_key != mapping.replica_key
+      || identity.role != mapping.role
+      || identity.container_name != mapping.container_name
+      || identity.essential != mapping.essential
+      || expected.remove(&slot) != Some(identity.ordinal)
+    {
+      return false;
+    }
+    let name = process.name.trim_start_matches('/');
+    if name.is_empty()
+      || process
+        .data
+        .name
+        .as_deref()
+        .map(|name| name.trim_start_matches('/'))
+        != Some(name)
+    {
+      return false;
+    }
+    let Some(state) = process.data.state.as_ref() else {
+      return false;
+    };
+    let settled = match mapping.role {
+      Init => {
+        state.status == Some(ContainerStateStatusEnum::EXITED)
+          && state.running == Some(false)
+          && state.exit_code == Some(0)
+      }
+      App | Sandbox => {
+        state.status == Some(ContainerStateStatusEnum::RUNNING)
+          && if mapping.role == App && mapping.essential {
+            super::observed_container_ready(&process.data)
+          } else {
+            running_for_readiness(&process.data)
+          }
+      }
+    };
+    if state.restarting == Some(true) || !settled {
+      return false;
+    }
+  }
+  expected.is_empty() && by_id.is_empty()
 }
 
 fn observed_state_matches(
@@ -664,6 +811,59 @@ mod tests {
     ready_replica_processes,
   };
   use super::*;
+
+  #[test]
+  fn retained_generation_requires_exact_slot_attachments_and_settled_runtime() {
+    use bollard_next::models::ContainerStateStatusEnum::{EXITED, RUNNING};
+
+    let (cargo, mut replicas, mappings, mut processes) =
+      super::super::restart::tests::restart_fixture(2);
+    replicas.sort_by_key(|replica| replica.ordinal);
+    for process in &mut processes {
+      let identity = process_identity(process).unwrap();
+      process.data.name = Some(format!("/{}", process.name));
+      let state = process.data.state.as_mut().unwrap();
+      if identity.role == CargoReplicaProcessRole::Init {
+        state.status = Some(EXITED);
+        state.exit_code = Some(0);
+      } else {
+        state.status = Some(RUNNING);
+      }
+    }
+
+    let intact = retained_slots_are_intact;
+    assert!(intact(&cargo, &replicas, &mappings, &processes));
+    assert!(!intact(&cargo, &replicas[..1], &mappings, &processes));
+    let mut gapped = replicas.clone();
+    gapped[1].ordinal += 1;
+    assert!(!intact(&cargo, &gapped, &mappings, &processes));
+    // Both immutable IDs still exist, but their durable mappings are crossed.
+    let mut crossed = mappings.clone();
+    crossed[0].process_key = mappings[1].process_key.clone();
+    crossed[1].process_key = mappings[0].process_key.clone();
+    assert!(!intact(&cargo, &replicas, &crossed, &processes));
+    // Neither a missing optional process nor a leftover init mapping is intact.
+    let mut missing = processes.clone();
+    missing.retain(|process| process_identity(process).unwrap().essential);
+    assert!(!intact(&cargo, &replicas, &mappings, &missing));
+    let mut desired = cargo.clone();
+    desired.spec.init_containers.clear();
+    assert!(!intact(&desired, &replicas, &mappings, &processes));
+    desired.spec.containers.truncate(1);
+    assert!(!intact(&desired, &replicas, &mappings, &processes));
+    processes
+      .iter_mut()
+      .find(|p| {
+        process_identity(p).unwrap().role == CargoReplicaProcessRole::Init
+      })
+      .unwrap()
+      .data
+      .state
+      .as_mut()
+      .unwrap()
+      .exit_code = Some(1);
+    assert!(!intact(&cargo, &replicas, &mappings, &processes));
+  }
 
   #[test]
   fn interrupted_delete_rechecks_inspection_after_settled_inventory() {
