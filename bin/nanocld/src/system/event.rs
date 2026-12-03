@@ -104,23 +104,31 @@ async fn update(
         // the captured revision. Waiting outside the serial event loop lets
         // rollout handoff events reach subscribers before retained cleanup.
         let state = state.clone();
+        let secret_key = key.to_owned();
         ntex::rt::spawn(async move {
           state
             .inner
             .task_manager
             .wait_task(&format!("Cargo@{}", cargo.spec.cargo_key))
             .await;
-          if let Err(error) = crate::tasks::cargo::refresh(&cargo, &state).await
-          {
-            log::warn!(
-              "unable to refresh Cargo {} after secret change: {error}",
-              cargo.spec.cargo_key
-            );
-            state.emit_error_native_action(
-              &cargo,
-              NativeEventAction::Update,
-              Some("Secret refresh could not acquire ownership of the captured Cargo revision".into()),
-            );
+          match crate::tasks::cargo::refresh(&cargo, &state).await {
+            Ok(Some(_)) => {}
+            Ok(None) => log::info!(
+              "Deferred secret refresh for Cargo {} after update to secret {}",
+              cargo.spec.cargo_key.escape_debug(),
+              secret_key.escape_debug()
+            ),
+            Err(error) => {
+              log::warn!(
+                "unable to refresh Cargo {} after secret change: {error}",
+                cargo.spec.cargo_key
+              );
+              state.emit_error_native_action(
+                &cargo,
+                NativeEventAction::Update,
+                Some("Secret refresh could not acquire ownership of the captured Cargo revision".into()),
+              );
+            }
           }
         });
       }

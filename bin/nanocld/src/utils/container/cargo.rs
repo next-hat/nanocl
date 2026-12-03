@@ -881,7 +881,7 @@ async fn refresh_slot_observations(
 
 async fn ensure_existing_slot(
   opts: EnsureExistingSlotOpts<'_>,
-) -> IoResult<RuntimeSlot> {
+) -> IoResult<(RuntimeSlot, Option<ContainerInspectResponse>)> {
   let EnsureExistingSlotOpts {
     cargo,
     task,
@@ -894,6 +894,7 @@ async fn ensure_existing_slot(
     state,
   } = opts;
   let mut existing = mapped_process(&mapping, state).await?;
+  let mut running = None;
   if let Some(process) = &existing {
     let identity = process_identity(process)?;
     if identity.replica_key != task.key
@@ -909,13 +910,17 @@ async fn ensure_existing_slot(
         ),
       ));
     }
-    if uses_runtime_secrets
-      && !secrets::can_reuse(&process.key, config, state).await?
-    {
-      // Docker refuses non-forced removal of an active container. Running
-      // generations are replaced only by the owned update/rollback path.
-      lifecycle::delete_instance(&process.key, None, state).await?;
-      existing = None;
+    if uses_runtime_secrets {
+      match secrets::reusable_container(&process.key, config, state).await? {
+        Some(observed) => {
+          running = running_for_readiness(&observed).then_some(observed);
+        }
+        None => {
+          // Non-forced removal also protects a slot that just became active.
+          lifecycle::delete_instance(&process.key, None, state).await?;
+          existing = None;
+        }
+      }
     }
   }
   let process = match existing {
@@ -928,13 +933,16 @@ async fn ensure_existing_slot(
       process
     }
   };
-  Ok(RuntimeSlot {
-    mapping,
-    process,
-    role,
-    container_name: container_name.to_owned(),
-    essential,
-  })
+  Ok((
+    RuntimeSlot {
+      mapping,
+      process,
+      role,
+      container_name: container_name.to_owned(),
+      essential,
+    },
+    running,
+  ))
 }
 
 async fn reconcile_replica(
@@ -943,7 +951,6 @@ async fn reconcile_replica(
   state: &CargoRuntimeContext,
 ) -> IoResult<ReplicaRuntime> {
   ensure_current(state).await?;
-  preflight_replica(cargo, task, state).await?;
   let gateway = internal_gateway(cargo, state).await?;
   let attempt_id = uuid::Uuid::new_v4().to_string();
   let mut slots = Vec::new();
@@ -959,7 +966,7 @@ async fn reconcile_replica(
       state,
     )
     .await?;
-    let slot = ensure_existing_slot(EnsureExistingSlotOpts {
+    let (slot, _) = ensure_existing_slot(EnsureExistingSlotOpts {
       cargo,
       task,
       mapping,
@@ -1002,7 +1009,7 @@ async fn reconcile_replica(
       state,
     )
     .await?;
-    let slot = ensure_existing_slot(EnsureExistingSlotOpts {
+    let (slot, running) = ensure_existing_slot(EnsureExistingSlotOpts {
       cargo,
       task,
       mapping,
@@ -1015,7 +1022,11 @@ async fn reconcile_replica(
       state,
     })
     .await?;
-    start_process(&slot.process, state).await?;
+    // The running observation permits readiness checks only. If that runtime
+    // exits or pauses now, never launch it based on the earlier observation.
+    if running.is_none() {
+      start_process(&slot.process, state).await?;
+    }
     slots.push(slot);
   }
   wait_until_ready(&slots, state).await?;
@@ -1217,7 +1228,7 @@ pub async fn start(
     &processes,
     &state.inner.config.hostname,
   )?;
-  let mut slots = Vec::new();
+  let mut assignments = Vec::with_capacity(replicas.len());
   for replica in &replicas {
     let persisted = CargoReplicaDb::get(replica.key, &state.inner.pool).await?;
     if persisted.cargo_key != cargo.spec.cargo_key
@@ -1232,6 +1243,31 @@ pub async fn start(
         ),
       ));
     }
+    preflight_replica(cargo, replica, state).await?;
+    assignments.push(persisted);
+  }
+  // A failed same-spec refresh can leave a complete, ready generation.
+  // Start acknowledges it, including its already completed init containers.
+  if cargo.status.prev_wanted == ObjPsStatusKind::Start
+    && cargo.status.prev_actual == ObjPsStatusKind::Fail
+    && cargo
+      .spec
+      .init_containers
+      .iter()
+      .any(|init| !cargo.spec.secrets.is_empty() || !init.secrets.is_empty())
+    && lifecycle::retained_runtime_is_intact(
+      cargo,
+      state.operation.incarnation_key,
+      &assignments,
+      &processes,
+      state,
+    )
+    .await?
+  {
+    return Ok(());
+  }
+  let mut slots = Vec::new();
+  for replica in &replicas {
     slots.extend(reconcile_replica(cargo, replica, state).await?.slots);
   }
   // Earlier replicas can stop while later replicas wait for readiness.

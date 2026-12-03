@@ -89,18 +89,24 @@ fn same_environment(
   image_defaults: &[String],
   actual: &[String],
 ) -> bool {
-  let explicit = compiled
-    .iter()
-    .map(|value| env_name(value))
-    .collect::<HashSet<_>>();
-  let mut expected = compiled
-    .iter()
-    .chain(
-      image_defaults
-        .iter()
-        .filter(|value| !explicit.contains(env_name(value))),
-    )
-    .collect::<Vec<_>>();
+  // Docker copies all defaults for an empty user environment. Otherwise it
+  // appends the first image entry for each name absent from the growing list.
+  let mut expected = if compiled.is_empty() {
+    image_defaults.iter().collect::<Vec<_>>()
+  } else {
+    let mut names = compiled
+      .iter()
+      .map(|value| env_name(value))
+      .collect::<HashSet<_>>();
+    compiled
+      .iter()
+      .chain(
+        image_defaults
+          .iter()
+          .filter(|value| names.insert(env_name(value))),
+      )
+      .collect()
+  };
   let mut actual = actual.iter().collect::<Vec<_>>();
   expected.sort_unstable();
   actual.sort_unstable();
@@ -168,11 +174,11 @@ async fn materialization_matches(
 
 /// A stopped stale slot can be replaced individually. Running generations
 /// retain the update path's candidate/retained rollback guarantees.
-pub(super) async fn can_reuse(
+pub(super) async fn reusable_container(
   process_key: &str,
   desired: &DockerConfig,
   state: &CargoRuntimeContext,
-) -> IoResult<bool> {
+) -> IoResult<Option<ContainerInspectResponse>> {
   let observed = state
     .inner
     .docker_api
@@ -181,7 +187,7 @@ pub(super) async fn can_reuse(
   // Removal can have succeeded just before the daemon lost its database
   // attachment update. Reuse the same owned, idempotent deletion on retry.
   if super::docker_reports_missing(&observed) {
-    return Ok(false);
+    return Ok(None);
   }
   let observed = observed.map_err(|error| {
     CargoRuntimeError::candidate(error.map_err_context(|| CONTEXT))
@@ -192,8 +198,10 @@ pub(super) async fn can_reuse(
       "Docker returned a different Cargo container identity",
     ));
   }
-  if materialization_matches(&observed, desired, state).await? {
-    return Ok(true);
+  if super::running_for_readiness(&observed)
+    || materialization_matches(&observed, desired, state).await?
+  {
+    return Ok(Some(observed));
   }
   if observed.state.as_ref().and_then(|state| state.running) != Some(false) {
     return Err(IoError::interrupted(
@@ -215,7 +223,7 @@ pub(super) async fn can_reuse(
     .inspect_image(image)
     .await
     .map_err(|error| error.map_err_context(|| "CargoReplacementImage"))?;
-  Ok(false)
+  Ok(None)
 }
 
 #[cfg(test)]
@@ -226,11 +234,12 @@ mod tests {
   fn compares_removed_secret_variables_and_image_defaults() {
     let image = ["BASE=image", "PATH=/bin", "PATH=/sbin"].map(str::to_owned);
     let compiled = ["BASE=secret"].map(str::to_owned);
-    let actual = ["PATH=/sbin", "BASE=secret", "PATH=/bin"].map(str::to_owned);
+    let actual = ["BASE=secret", "PATH=/bin"].map(str::to_owned);
     assert!(same_environment(&compiled, &image, &actual));
+    assert!(same_environment(&[], &image, &image));
+    assert!(!same_environment(&[], &image, &image[..2]));
     assert!(!same_environment(&[], &image, &actual));
-    let removed = ["BASE=secret", "PATH=/bin", "PATH=/sbin", "OLD=value"]
-      .map(str::to_owned);
+    let removed = ["BASE=secret", "PATH=/bin", "OLD=value"].map(str::to_owned);
     assert!(!same_environment(&compiled, &image, &removed));
   }
 }

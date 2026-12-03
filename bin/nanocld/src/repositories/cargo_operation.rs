@@ -850,7 +850,7 @@ mod tests {
     let mut refresh = Box::pin(crate::tasks::cargo::refresh(&captured, state));
     assert!(futures_util::poll!(refresh.as_mut()).is_pending());
     let stop = stop.await.unwrap().unwrap();
-    refresh.await.unwrap();
+    assert!(refresh.await.unwrap().is_none());
 
     let current = OperationDb::current("Cargo", key, fixture.pool())
       .await

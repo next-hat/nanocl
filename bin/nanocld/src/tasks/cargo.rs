@@ -586,7 +586,7 @@ pub(crate) async fn stop_operation(
 pub(crate) async fn refresh(
   cargo: &Cargo,
   state: &SystemState,
-) -> HttpResult<()> {
+) -> HttpResult<Option<uuid::Uuid>> {
   let expected = cargo.clone();
   let prepare_state = state.clone();
   accept_owned(
@@ -618,7 +618,7 @@ pub(crate) async fn refresh(
     },
   )
   .await
-  .map(|_| ())
+  .map(|(_, operation)| operation)
 }
 
 pub(crate) async fn process_action(
