@@ -100,17 +100,11 @@ async fn update(
       };
       log::debug!("found {} cargoes using secret {key}", cargoes.len());
       for cargo in cargoes {
-        // Preserve the existing completion barrier, then accept a refresh of
-        // the captured revision. Waiting outside the serial event loop lets
-        // rollout handoff events reach subscribers before retained cleanup.
+        // Refresh snapshots current ownership before it waits. Keeping the wait
+        // outside the event loop lets rollout handoff events reach subscribers.
         let state = state.clone();
         let secret_key = key.to_owned();
         ntex::rt::spawn(async move {
-          state
-            .inner
-            .task_manager
-            .wait_task(&format!("Cargo@{}", cargo.spec.cargo_key))
-            .await;
           match crate::tasks::cargo::refresh(&cargo, &state).await {
             Ok(Some(_)) => {}
             Ok(None) => log::info!(

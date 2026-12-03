@@ -39,7 +39,10 @@ pub(crate) struct AcceptedCargoOperation {
 pub(crate) enum CargoAdmission {
   Required,
   IfChanged,
-  SecretRefresh { spec: uuid::Uuid },
+  SecretRefresh {
+    spec: uuid::Uuid,
+    observed_operation: Option<uuid::Uuid>,
+  },
 }
 
 /// Versioned node observation carried in the existing HTTP error message.

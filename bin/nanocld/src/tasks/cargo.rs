@@ -225,7 +225,7 @@ where
       let cleanup = CargoDb::delete_mutex(&mutex.key, &state).await;
       drop(guard);
       let result = match unchanged {
-        Ok(cargo) => cleanup.map(|()| (cargo, None)).map_err(http_error),
+        Ok(result) => cleanup.map(|()| result).map_err(http_error),
         Err(error) => {
           if let Err(cleanup) = cleanup {
             log::warn!(
@@ -429,7 +429,7 @@ async fn unchanged_current(
   admission: CargoAdmission,
   incarnation: uuid::Uuid,
   state: &SystemState,
-) -> HttpResult<Option<Cargo>> {
+) -> HttpResult<Option<(Cargo, Option<uuid::Uuid>)>> {
   if matches!(admission, CargoAdmission::Required) {
     return Ok(None);
   }
@@ -440,7 +440,11 @@ async fn unchanged_current(
     ));
   }
   let cargo = CargoDb::transform(row)?;
-  if let CargoAdmission::SecretRefresh { spec } = admission {
+  if let CargoAdmission::SecretRefresh {
+    spec,
+    observed_operation,
+  } = admission
+  {
     // A stop or replacement may have completed while the secret event waited.
     // The local lifecycle lock and exact distributed mutex now fence admission.
     if cargo.spec.key != spec {
@@ -448,8 +452,24 @@ async fn unchanged_current(
         "Cargo revision changed before secret refresh",
       ));
     }
+    if cargo.status.wanted != ObjPsStatusKind::Start {
+      return Ok(Some((cargo, None)));
+    }
+    // An update accepted after we sampled the owner reads the committed
+    // rotation. The owner active at that sample may have read older inputs.
+    // Failed and interrupted updates do not prove materialization.
+    let update = OperationDb::current("Cargo", key, &state.inner.pool).await?;
     return Ok(
-      (cargo.status.wanted != ObjPsStatusKind::Start).then_some(cargo),
+      update
+        .filter(|operation| {
+          Some(operation.key) != observed_operation
+            && operation.incarnation_key == incarnation
+            && operation.spec_key == spec
+            && operation.action == "update"
+            && operation.outcome.as_deref() == Some("completed")
+            && operation.completed_at.is_some()
+        })
+        .map(|operation| (cargo, Some(operation.key))),
     );
   }
   let operation = OperationDb::current("Cargo", key, &state.inner.pool).await?;
@@ -493,7 +513,7 @@ async fn unchanged_current(
       "Cargo changed during no-op observation",
     ));
   }
-  Ok(Some(current))
+  Ok(Some((current, None)))
 }
 
 async fn accept_current(
@@ -587,6 +607,18 @@ pub(crate) async fn refresh(
   cargo: &Cargo,
   state: &SystemState,
 ) -> HttpResult<Option<uuid::Uuid>> {
+  let observed =
+    OperationDb::current("Cargo", &cargo.spec.cargo_key, &state.inner.pool)
+      .await?;
+  refresh_after(cargo, observed.map(|operation| operation.key), state).await
+}
+
+/// Return the operation that covers the rotation, or None if the Cargo is stopped.
+pub(crate) async fn refresh_after(
+  cargo: &Cargo,
+  observed_operation: Option<uuid::Uuid>,
+  state: &SystemState,
+) -> HttpResult<Option<uuid::Uuid>> {
   let expected = cargo.clone();
   let prepare_state = state.clone();
   accept_owned(
@@ -615,6 +647,7 @@ pub(crate) async fn refresh(
     None,
     CargoAdmission::SecretRefresh {
       spec: cargo.spec.key,
+      observed_operation,
     },
   )
   .await
