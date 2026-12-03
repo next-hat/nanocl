@@ -157,7 +157,7 @@ impl MetricDb {
           ), Stats AS (
             SELECT
               node_name,
-              GREATEST(jsonb_array_length(data->'Cpus'), 1) AS cores,
+              GREATEST(jsonb_array_length(data->'Cpus'), 1)::double precision AS cores,
               (
                 -- Average metrs percentages in decimal before rounding the ratio.
                 SELECT (AVG((c->>'Usage')::numeric) / 100.0)::double precision
@@ -288,7 +288,7 @@ impl MetricDb {
           ), Stats AS (
             SELECT
               node_name,
-              GREATEST(jsonb_array_length(data->'Cpus'), 1) AS cores,
+              GREATEST(jsonb_array_length(data->'Cpus'), 1)::double precision AS cores,
               (
                 -- Average metrs percentages in decimal before rounding the ratio.
                 SELECT (AVG((c->>'Usage')::numeric) / 100.0)::double precision
