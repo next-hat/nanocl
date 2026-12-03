@@ -800,6 +800,65 @@ async fn sustained_dependency_churn_interrupts_a_put_without_publishing() {
 }
 
 #[ntex::test]
+async fn declaration_churn_leaves_an_interrupted_refresh_pending() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let original = fixture.issue_certificate();
+  fixture.secret(&original);
+  nginx::add_rule("routing", &declaration(Some("origin")), state)
+    .await
+    .unwrap();
+  let rotated = fixture.issue_certificate();
+  fixture.secret(&rotated);
+
+  let mut pause = Some(fixture.pause_secret());
+  let churn = async {
+    for attempt in 1..=3 {
+      let (captured, release) = pause.take().unwrap();
+      captured.await.unwrap();
+      let sibling = serde_json::from_value(json!({"Rules": [{
+        "Network": "Local", "Domain": "sibling.test",
+        "Locations": [{"Path": "/", "Target": {"Url": format!("http://127.0.0.1:810{attempt}")}}]
+      }]})).unwrap();
+      {
+        let _guard = state.config_lock.lock().await;
+        state
+          .accepted_rules
+          .lock()
+          .await
+          .apply("sibling".into(), sibling);
+      }
+      if attempt < 3 {
+        pause = Some(fixture.pause_secret());
+      }
+      release.send(()).unwrap();
+    }
+  };
+  let update = event(NativeEventAction::Update, "origin");
+  let (refresh, ()) = ntex::time::timeout(
+    Duration::from_secs(8),
+    futures::future::join(fixture.handle(&update), churn),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    refresh.unwrap_err().into_inner().kind(),
+    std::io::ErrorKind::Interrupted
+  );
+  assert!(fixture.pending.borrow().contains("routing"));
+  assert_eq!(
+    fixture.active_cert(),
+    original["Certificate"].as_str().unwrap()
+  );
+  reconcile(state, &fixture.pending).await.unwrap();
+  assert!(fixture.pending.borrow().is_empty());
+  assert_eq!(
+    fixture.active_cert(),
+    rotated["Certificate"].as_str().unwrap()
+  );
+}
+
+#[ntex::test]
 async fn stale_preparation_cannot_restore_previous_secret_or_removed_rule() {
   let fixture = Fixture::new().await;
   let state = &fixture.state;

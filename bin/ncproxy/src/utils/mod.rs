@@ -3,6 +3,8 @@ pub mod resource;
 pub mod rule;
 pub mod server;
 
+const MAX_RULE_PREPARATIONS: usize = 3;
+
 #[cfg(test)]
 pub(crate) mod tests {
   use std::{

@@ -1354,7 +1354,6 @@ pub async fn add_rule(
   rule: &ResourceProxyRule,
   state: &SystemStateRef,
 ) -> IoResult<()> {
-  const MAX_PREPARATIONS: usize = 3;
   let (proposal, previously_accepted, mut epoch) = {
     let accepted = state.accepted_rules.lock().await;
     (
@@ -1363,7 +1362,7 @@ pub async fn add_rule(
       accepted.dependency_epoch,
     )
   };
-  for _ in 0..MAX_PREPARATIONS {
+  for _ in 0..super::MAX_RULE_PREPARATIONS {
     let mut prepared = prepare_rule(name, rule, state).await?;
     let _guard = state.config_lock.lock().await;
     {

@@ -106,7 +106,7 @@ pub(crate) async fn refresh_rule(
   name: &str,
   state: &SystemStateRef,
 ) -> IoResult<()> {
-  loop {
+  for _ in 0..super::MAX_RULE_PREPARATIONS {
     let (generation, current) = {
       let accepted = state.accepted_rules.lock().await;
       (accepted.generation, accepted.get(name).cloned())
@@ -120,6 +120,10 @@ pub(crate) async fn refresh_rule(
       return Ok(());
     }
   }
+  Err(IoError::interrupted(
+    "Proxy rule",
+    "declarations or dependencies kept changing during refresh",
+  ))
 }
 
 /// Bootstrap persisted declarations once, then resolve the declarations this
