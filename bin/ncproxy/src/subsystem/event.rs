@@ -13,10 +13,9 @@ use nanocl_utils::versioning;
 use nanocld_client::{
   NanocldClient,
   stubs::{
-    resource::ResourcePartial,
     resource_kind::{ResourceKindPartial, ResourceKindSpec},
     system::Event,
-    system::{EventActorKind, NativeEventAction},
+    system::{EventActorKind, EventKind, NativeEventAction},
   },
 };
 
@@ -81,7 +80,13 @@ fn get_workload_attributes(
   Ok((name, namespace_name))
 }
 
-/// Update the nginx configuration when a cargo is started, patched
+/// Fence preparations that started before the event. Configuration publication
+/// and dependency observation share this lock, including rule callbacks.
+async fn observe_dependency(state: &SystemStateRef) {
+  let _guard = state.config_lock.lock().await;
+  state.accepted_rules.lock().await.dependency_changed();
+}
+
 async fn update_cargo_rule(
   name: &str,
   namespace: &str,
@@ -93,43 +98,9 @@ async fn update_cargo_rule(
     &state.client,
   )
   .await?;
-  resources
-    .into_iter()
-    .map(|resource| async {
-      let resource: ResourcePartial = resource.into();
-      let rule = utils::resource::serialize(&resource.data)?;
-      if let Err(err) =
-        utils::resource::refresh_rule(&resource.name, &rule, state).await
-      {
-        log::warn!("event::update_cargo_rule: {err}");
-      }
-      Ok::<_, IoError>(())
-    })
-    .collect::<FuturesUnordered<_>>()
-    .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, IoError>>()?;
-  Ok(())
+  utils::resource::update_rules(&resources, state).await
 }
 
-/// Update the nginx configuration when a cargo is stopped, deleted
-async fn delete_cargo_rule(
-  name: &str,
-  namespace: &str,
-  state: &SystemStateRef,
-) -> IoResult<()> {
-  let resources = utils::resource::list_by_cargo(
-    name,
-    Some(namespace.to_owned()),
-    &state.client,
-  )
-  .await?;
-  utils::resource::update_rules(&resources, state).await?;
-  Ok(())
-}
-
-/// Update nginx rules targeting a VM after it starts or is recreated.
 async fn update_vm_rule(
   name: &str,
   namespace: &str,
@@ -141,40 +112,45 @@ async fn update_vm_rule(
     &state.client,
   )
   .await?;
-  resources
-    .into_iter()
-    .map(|resource| async {
-      let resource: ResourcePartial = resource.into();
-      let rule = utils::resource::serialize(&resource.data)?;
-      if let Err(err) =
-        utils::resource::refresh_rule(&resource.name, &rule, state).await
-      {
-        log::warn!("event::update_vm_rule: {err}");
-      }
-      Ok::<_, IoError>(())
+  utils::resource::update_rules(&resources, state).await
+}
+
+async fn update_secret_rules(
+  secret: &str,
+  deleted: bool,
+  state: &SystemStateRef,
+) -> IoResult<()> {
+  // Callbacks can have accepted rules even while the initial inventory is
+  // unavailable. Reconcile those consumers and retry the inventory separately.
+  let inventory = utils::resource::initialize_rules(state).await;
+  let consumers = state
+    .accepted_rules
+    .lock()
+    .await
+    .iter()
+    .filter(|(_, rule)| {
+      utils::resource::tls_secrets(rule).any(|name| name == secret)
+    })
+    .map(|(name, rule)| (name.clone(), rule.clone()))
+    .collect::<Vec<_>>();
+  let results = consumers
+    .iter()
+    .map(|(name, rule)| {
+      utils::resource::refresh_rule_for_secret(
+        name,
+        rule,
+        deleted.then_some(secret),
+        state,
+      )
     })
     .collect::<FuturesUnordered<_>>()
     .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, IoError>>()?;
-  Ok(())
-}
-
-/// Rebuild rules targeting a VM after its runtime has been destroyed.
-async fn delete_vm_rule(
-  name: &str,
-  namespace: &str,
-  state: &SystemStateRef,
-) -> IoResult<()> {
-  let resources = utils::resource::list_by_vm(
-    name,
-    Some(namespace.to_owned()),
-    &state.client,
-  )
-  .await?;
-  utils::resource::update_rules(&resources, state).await?;
-  Ok(())
+    .await;
+  // Visit every consumer before returning an error to the recovery timer.
+  for result in results {
+    result?;
+  }
+  inventory
 }
 
 /// Analyze nanocld events and update nginx configuration
@@ -189,22 +165,13 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
   match (actor_kind, action) {
     (EventActorKind::Cargo, action @ NativeEventAction::Start)
     | (EventActorKind::Cargo, action @ NativeEventAction::Healthy) => {
+      observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
       if cargo_event_should_refresh_route(&name, &namespace, &action, state)
         .await?
       {
         update_cargo_rule(&name, &namespace, state).await?;
-        let _ = state.event_emitter.emit_reload().await;
       }
-      Ok(())
-    }
-    (EventActorKind::Cargo, NativeEventAction::Unhealthy) => {
-      let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      // Recompute the serving replica set. A failed candidate can leave an
-      // older ready generation routable, while an actually unhealthy replica
-      // must disappear from the generated upstream.
-      update_cargo_rule(&name, &namespace, state).await?;
-      let _ = state.event_emitter.emit_reload().await;
       Ok(())
     }
     (EventActorKind::Cargo, NativeEventAction::Update) => {
@@ -213,37 +180,33 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
       // must not trigger a second reload.
       Ok(())
     }
-    (EventActorKind::Cargo, NativeEventAction::Stop)
+    (EventActorKind::Cargo, NativeEventAction::Unhealthy)
+    | (EventActorKind::Cargo, NativeEventAction::Stop)
     | (EventActorKind::Cargo, NativeEventAction::Destroy) => {
+      observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      delete_cargo_rule(&name, &namespace, state).await?;
-      let _ = state.event_emitter.emit_reload().await;
-      Ok(())
+      update_cargo_rule(&name, &namespace, state).await
     }
     (EventActorKind::Vm, NativeEventAction::Start)
-    | (EventActorKind::Vm, NativeEventAction::Update) => {
-      let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      update_vm_rule(&name, &namespace, state).await?;
-      let _ = state.event_emitter.emit_reload().await;
-      Ok(())
-    }
-    (EventActorKind::Vm, NativeEventAction::Stop)
+    | (EventActorKind::Vm, NativeEventAction::Update)
+    | (EventActorKind::Vm, NativeEventAction::Stop)
     | (EventActorKind::Vm, NativeEventAction::Destroy) => {
+      observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      delete_vm_rule(&name, &namespace, state).await?;
-      let _ = state.event_emitter.emit_reload().await;
-      Ok(())
+      update_vm_rule(&name, &namespace, state).await
     }
-    (EventActorKind::Secret, NativeEventAction::Create)
-    | (EventActorKind::Secret, NativeEventAction::Update) => {
-      let resources = utils::resource::list_by_secret(
-        &actor.key.unwrap_or_default(),
-        &state.client,
-      )
-      .await?;
-      utils::resource::update_rules(&resources, state).await?;
-      let _ = state.event_emitter.emit_reload().await;
-      Ok(())
+    (
+      EventActorKind::Secret,
+      action @ (NativeEventAction::Create
+      | NativeEventAction::Update
+      | NativeEventAction::Destroy),
+    ) if event.kind == EventKind::Normal => {
+      let Some(secret) = actor.key.as_deref() else {
+        return Ok(());
+      };
+      observe_dependency(state).await;
+      update_secret_rules(secret, action == NativeEventAction::Destroy, state)
+        .await
     }
     _ => Ok(()),
   }
@@ -271,8 +234,8 @@ pub(super) async fn ensure_self_config(client: &NanocldClient) -> IoResult<()> {
   Ok(())
 }
 
-/// Keep recovery and its retry timer owned by the subscribed stream. Ordinary
-/// events neither cancel the pending retry nor wait for recovery to succeed.
+/// Ordinary refresh failures arm the same backoff timer as failed inventory
+/// recovery. Further events cannot postpone an already scheduled retry.
 /// Await each handler and recovery serially: event-driven route refreshes must
 /// finish before another recovery resolves or commits its configuration.
 async fn consume_events<S, E, H, HF, R, RF>(
@@ -290,6 +253,7 @@ async fn consume_events<S, E, H, HF, R, RF>(
   RF: Future<Output = IoResult<()>>,
 {
   let mut retry: LocalBoxFuture<'static, ()> = Box::pin(async {});
+  let mut retry_scheduled = true;
   let mut next_delay = retry_delay;
   loop {
     // Poll the retained timer first so a busy event stream cannot postpone it.
@@ -300,6 +264,11 @@ async fn consume_events<S, E, H, HF, R, RF>(
       Either::Right((Some(Ok(event)), _)) => {
         if let Err(err) = handle(event).await {
           log::warn!("event::loop: {err}");
+          if !retry_scheduled {
+            retry = Box::pin(ntex::time::sleep(retry_delay));
+            retry_scheduled = true;
+            next_delay = retry_delay.saturating_mul(2).min(max_retry_delay);
+          }
         }
         continue;
       }
@@ -312,6 +281,7 @@ async fn consume_events<S, E, H, HF, R, RF>(
     match recover().await {
       Ok(()) => {
         retry = Box::pin(pending());
+        retry_scheduled = false;
         next_delay = retry_delay;
       }
       Err(err) => {
@@ -320,6 +290,7 @@ async fn consume_events<S, E, H, HF, R, RF>(
           next_delay.as_secs()
         );
         retry = Box::pin(ntex::time::sleep(next_delay));
+        retry_scheduled = true;
         next_delay = next_delay.saturating_mul(2).min(max_retry_delay);
       }
     }
@@ -367,6 +338,9 @@ pub(crate) fn spawn(state: &SystemStateRef) {
     });
   });
 }
+
+#[cfg(test)]
+mod tls_reconciliation;
 
 #[cfg(test)]
 mod tests {
@@ -487,6 +461,48 @@ mod tests {
     .unwrap();
     assert_eq!(recoveries.get(), 2);
     assert_eq!(handled.get(), 1);
+  }
+
+  #[ntex::test]
+  async fn ordinary_refresh_failure_arms_recovery_after_successful_bootstrap() {
+    let (release, released) = futures::channel::oneshot::channel::<()>();
+    let mut release = Some(release);
+    let mut recoveries = 0;
+    let event = || {
+      let mut event = state_sync_event();
+      event.actor.as_mut().unwrap().kind = EventActorKind::Secret;
+      Ok::<_, IoError>(event)
+    };
+    let stream = futures::stream::iter([event(), event()]).chain(
+      futures::stream::once(async {
+        released.await.unwrap();
+        event()
+      }),
+    );
+    let mut refreshes = 0;
+    ntex::time::timeout(
+      Duration::from_secs(2),
+      consume_events(
+        Box::pin(stream),
+        |_| {
+          refreshes += 1;
+          futures::future::ready(Err(IoError::other("Secret", "unavailable")))
+        },
+        || {
+          recoveries += 1;
+          if recoveries == 2 {
+            release.take().unwrap().send(()).unwrap();
+          }
+          futures::future::ready(Ok(()))
+        },
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+      ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshes, 3);
+    assert_eq!(recoveries, 2);
   }
 
   #[ntex::test]

@@ -27,8 +27,8 @@ use tokio::{
 use nanocl_error::io::{IoError, IoResult};
 
 use nanocld_client::stubs::proxy::{
-  LocationTarget, ProxyHttpLocation, ProxyRule, ProxyStreamProtocol,
-  ResourceProxyRule, StreamTarget,
+  LocationTarget, ProxyHttpLocation, ProxyRule, ProxySsl, ProxySslConfig,
+  ProxyStreamProtocol, ResourceProxyRule, StreamTarget,
 };
 
 use crate::models::{
@@ -36,7 +36,7 @@ use crate::models::{
   STREAM_TEMPLATE, Store, StoreConfigSnapshot, SystemStateRef,
 };
 
-use super::rule::{PreparedFile, PreparedUpstream};
+use super::rule::{PreparedFile, PreparedSsl, PreparedUpstream};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -52,6 +52,25 @@ const GLOBAL_CONFIG_PENDING: &str = "ncproxy-config.pending";
 const STATE_CONFIG_PENDING: &str = ".ncproxy-config.pending";
 const FENCE_READY: &[u8] = b"ncproxy-fence-v1 ready\n";
 const UPSTREAM_DEPENDENCIES: &str = "# ncproxy-upstreams: ";
+// Earlier generators could silently render an HTTP location for a TLS target.
+const UPSTREAM_TLS_INTENT: &str = "# ncproxy-upstream-tls: 1\n";
+
+fn requires_upstream_tls(rule: &ResourceProxyRule) -> bool {
+  rule.rules.iter().any(|entry| {
+    matches!(entry, ProxyRule::Http(http)
+    if http.locations.iter().any(|location| matches!(
+      &location.target, LocationTarget::Upstream(target) if target.ssl.is_some()
+    )))
+  })
+}
+
+fn unverified_upstream_tls(
+  rule: &ResourceProxyRule,
+  site: Option<&str>,
+) -> bool {
+  site.is_some_and(|site| !site.starts_with(UPSTREAM_TLS_INTENT))
+    && requires_upstream_tls(rule)
+}
 
 fn apply_location_options(
   template: &mut LocationTemplate,
@@ -1335,8 +1354,46 @@ pub async fn add_rule(
   rule: &ResourceProxyRule,
   state: &SystemStateRef,
 ) -> IoResult<()> {
-  commit_rule(name, rule, None, state).await?;
-  Ok(())
+  let (version, mut epoch) = {
+    let accepted = state.accepted_rules.lock().await;
+    (accepted.proposal_version(name), accepted.dependency_epoch)
+  };
+  let (previously_accepted, _) = version;
+  loop {
+    let mut prepared = prepare_rule(name, rule, state, None).await?;
+    let _guard = state.config_lock.lock().await;
+    {
+      let accepted = state.accepted_rules.lock().await;
+      if accepted.proposal_version(name) != version {
+        return Err(IoError::interrupted(
+          "Proxy rule",
+          "declaration superseded",
+        ));
+      }
+      if accepted.dependency_epoch != epoch {
+        epoch = accepted.dependency_epoch;
+        continue;
+      }
+    }
+    if let Some(err) = prepared.resolution_error.take() {
+      return Err(err);
+    }
+    let _fences = admit_fences(&state.store)?;
+    if let Some(err) = prepared.invalid_dependency.take() {
+      // Allow creating an unavailable rule before its TLS secret exists.
+      // Preserve an existing declaration, including files predating bootstrap.
+      if previously_accepted || state.store.has_rule(name).await? {
+        return Err(err);
+      }
+    }
+    commit_rule(name, &prepared, state).await?;
+    state
+      .accepted_rules
+      .lock()
+      .await
+      .apply(name.to_owned(), rule.clone());
+    return Ok(());
+  }
 }
 
 pub(crate) async fn add_rule_if_current(
@@ -1344,52 +1401,144 @@ pub(crate) async fn add_rule_if_current(
   rule: &ResourceProxyRule,
   generation: u64,
   state: &SystemStateRef,
+  deleted_secret: Option<&str>,
 ) -> IoResult<bool> {
-  commit_rule(name, rule, Some(generation), state).await
+  let prepared = prepare_rule(name, rule, state, deleted_secret).await;
+  let _guard = state.config_lock.lock().await;
+  if state.accepted_rules.lock().await.generation != generation {
+    return Ok(false);
+  }
+  let previous = state.store.read_site(name).await?;
+  let unverified = unverified_upstream_tls(rule, previous.as_deref());
+  let mut prepared = match prepared {
+    Ok(prepared) => prepared,
+    Err(err) => {
+      if unverified {
+        let _fences = admit_fences(&state.store)?;
+        withdraw_invalid_rules([name], state).await?;
+      }
+      return Err(err);
+    }
+  };
+  if !unverified
+    && prepared.can_retain()
+    && let Some(err) = prepared.resolution_error.take()
+  {
+    return Err(err);
+  }
+  if prepared.site.is_none() && (unverified || !prepared.can_retain()) {
+    prepared.site = previous.as_deref().and_then(deny_site);
+  }
+  let _fences = admit_fences(&state.store)?;
+  let result = commit_rule(name, &prepared, state).await;
+  if let Err(err) = result {
+    if unverified || prepared.invalid_dependency.is_some() {
+      withdraw_invalid_rules([name], state).await?;
+    }
+    return Err(err);
+  }
+  state.event_emitter.emit_reload().await;
+  // In a mixed failure, publish the revocation first and retry resolution
+  // for the other unavailable dependencies.
+  match prepared.resolution_error {
+    Some(err) => Err(err),
+    None => Ok(true),
+  }
 }
 
 async fn commit_rule(
   name: &str,
-  rule: &ResourceProxyRule,
-  generation: Option<u64>,
+  prepared: &PreparedRule,
   state: &SystemStateRef,
-) -> IoResult<bool> {
-  let prepared = prepare_rule(name, rule, state).await?;
-  let _guard = state.config_lock.lock().await;
-  if let Some(generation) = generation
-    && state.accepted_rules.lock().await.generation != generation
-  {
-    return Ok(false);
-  }
-  let _fences = admit_fences(&state.store)?;
+) -> IoResult<()> {
   let credential_paths = prepared
     .files
     .iter()
     .map(|file| file.path.as_str())
     .collect::<Vec<_>>();
   config_transaction(&state.store, &credential_paths, || async {
-    apply_prepared_rule(name, &prepared, state).await?;
+    apply_prepared_rule(name, prepared, state).await?;
     self::test(&state.store).await
   })
-  .await?;
-  if generation.is_none() {
-    state
-      .accepted_rules
-      .lock()
-      .await
-      .apply(name.to_owned(), rule.clone());
-  }
-  Ok(true)
+  .await
 }
 
+/// Reserve the listeners and names from the last validated ncproxy HTTP
+/// template, including pre-upgrade files. Removing a named server entirely
+/// lets nginx select a less specific virtual host on the same socket.
+fn deny_site(previous: &str) -> Option<String> {
+  let mut denied = String::new();
+  let mut lines = previous.lines();
+  while lines.any(|line| line == "server {") {
+    let mut tls = false;
+    denied.push_str("server {\n");
+    for line in lines.by_ref().take_while(|line| *line != "}") {
+      if line.starts_with("  listen ") {
+        tls |= line.ends_with(" ssl;") || line.ends_with(" quic;");
+      } else if !line.starts_with("  server_name ") {
+        continue;
+      }
+      denied.push_str(line);
+      denied.push('\n');
+    }
+    if tls {
+      denied.push_str("  ssl_reject_handshake on;\n");
+    }
+    denied.push_str("  return 503;\n}\n");
+  }
+  (!denied.is_empty()).then(|| format!("{UPSTREAM_TLS_INTENT}{denied}"))
+}
+
+/// A separate validation failure can roll back a candidate that also revoked
+/// TLS. Withdraw just the known-invalid rules in a second checked transaction.
+/// The caller still owns the config lock and nginx admission fences.
+async fn withdraw_invalid_rules<'a>(
+  names: impl IntoIterator<Item = &'a str>,
+  state: &SystemStateRef,
+) -> IoResult<()> {
+  let mut active = Vec::new();
+  for name in names {
+    if state.store.has_rule(name).await? {
+      active.push(name);
+    }
+  }
+  if !active.is_empty() {
+    config_transaction(&state.store, &[], || async {
+      for name in active {
+        let previous = state.store.read_site(name).await?;
+        let denied = previous.as_deref().and_then(deny_site);
+        state
+          .store
+          .replace_rule(name, denied.as_deref(), None)
+          .await?;
+      }
+      self::test(&state.store).await
+    })
+    .await?;
+    state.event_emitter.emit_reload().await;
+  }
+  Ok(())
+}
+
+#[derive(Default)]
 pub(crate) struct PreparedRule {
   site: Option<String>,
   stream: Option<String>,
   upstreams: Vec<(PreparedUpstream, NginxRuleKind)>,
   files: Vec<PreparedFile>,
+  /// Stopped and missing workloads are valid omissions in a declaration.
+  omitted_workload: bool,
+  /// A definitive dependency failure forbids retaining the previous forwarding.
+  invalid_dependency: Option<IoError>,
   /// Recovery retries operational failures, while expected omissions remain
   /// driven by the normal Cargo/VM/Secret events.
   resolution_error: Option<IoError>,
+}
+
+impl PreparedRule {
+  fn can_retain(&self) -> bool {
+    self.invalid_dependency.is_none() && !self.omitted_workload
+  }
 }
 
 fn annotate_rule_dependencies(prepared: &mut PreparedRule) -> IoResult<()> {
@@ -1416,10 +1565,10 @@ fn annotate_rule_dependencies(prepared: &mut PreparedRule) -> IoResult<()> {
   Ok(())
 }
 
-fn record_resolution_error(error: IoError, failure: &mut Option<IoError>) {
+fn retryable_resolution_error(error: &IoError) -> bool {
   use std::io::ErrorKind;
 
-  let retry = if let Some(http) = error
+  if let Some(http) = error
     .inner
     .get_ref()
     .and_then(|cause| cause.downcast_ref::<nanocl_error::http::HttpError>())
@@ -1448,9 +1597,29 @@ fn record_resolution_error(error: IoError, failure: &mut Option<IoError>) {
       // expected omissions; unknown failures must remain retryable.
       _ => true,
     }
-  };
-  if retry {
-    failure.get_or_insert(error);
+  }
+}
+
+fn record_resolution_error(
+  error: IoError,
+  failure: &mut Option<IoError>,
+) -> bool {
+  if !retryable_resolution_error(&error) {
+    return false;
+  }
+  failure.get_or_insert(error);
+  true
+}
+
+fn record_dependency_error(
+  error: IoError,
+  retry: &mut Option<IoError>,
+  invalid: &mut Option<IoError>,
+) {
+  if retryable_resolution_error(&error) {
+    retry.get_or_insert(error);
+  } else {
+    invalid.get_or_insert(error);
   }
 }
 
@@ -1458,6 +1627,7 @@ async fn prepare_rule(
   name: &str,
   rule: &ResourceProxyRule,
   state: &SystemStateRef,
+  deleted_secret: Option<&str>,
 ) -> IoResult<PreparedRule> {
   // Validate before resolving upstreams or preparing any credential files.
   if rule.rules.iter().any(|rule| {
@@ -1469,11 +1639,98 @@ async fn prepare_rule(
       "TLS is not supported for UDP stream rules",
     ));
   }
+  // Resolve every referenced secret once, even when a listener or workload
+  // lookup would stop rendering before reaching its location.
+  let mut secrets = BTreeMap::new();
+  let mut resolution_error = None;
+  let mut invalid_dependency = None;
+  let mut omitted_workload = false;
+  for secret in super::resource::tls_secrets(rule).collect::<BTreeSet<_>>() {
+    let result = if deleted_secret == Some(secret) {
+      Err(IoError::not_found("TLS secret", secret))
+    } else {
+      super::rule::prepare_tls_secret(secret, state).await
+    };
+    match result {
+      Ok(ssl) => {
+        secrets.insert(secret, ssl);
+      }
+      Err(err) => {
+        log::warn!("Unable to resolve TLS secret {secret} for {name}: {err}");
+        record_dependency_error(
+          err,
+          &mut resolution_error,
+          &mut invalid_dependency,
+        );
+      }
+    }
+  }
+
+  let mut prepared = match render_rule(
+    name,
+    rule,
+    state,
+    &mut secrets,
+    &mut resolution_error,
+    &mut omitted_workload,
+  )
+  .await
+  {
+    Ok(rendered) => rendered,
+    // A listener failure may leave no safely renderable candidate. Preserve
+    // both outcomes: withdraw on a definitive failure and retry a transient.
+    Err(err)
+      if invalid_dependency.is_some()
+        || resolution_error.is_some()
+        || (omitted_workload && retryable_resolution_error(&err)) =>
+    {
+      record_dependency_error(
+        err,
+        &mut resolution_error,
+        &mut invalid_dependency,
+      );
+      PreparedRule::default()
+    }
+    Err(err) => return Err(err),
+  };
+  prepared.omitted_workload = omitted_workload;
+  prepared.invalid_dependency = invalid_dependency;
+  prepared.resolution_error = resolution_error;
+  if requires_upstream_tls(rule)
+    && let Some(site) = &mut prepared.site
+  {
+    site.insert_str(0, UPSTREAM_TLS_INTENT);
+  }
+  Ok(prepared)
+}
+
+fn resolved_ssl(
+  ssl: &ProxySsl,
+  secrets: &mut BTreeMap<&str, PreparedSsl>,
+  files: &mut Vec<PreparedFile>,
+) -> Option<ProxySslConfig> {
+  match ssl {
+    ProxySsl::Config(config) => Some(config.clone()),
+    ProxySsl::Secret(name) => {
+      let secret = secrets.get_mut(name.as_str())?;
+      files.append(&mut secret.files);
+      Some(secret.config.clone())
+    }
+  }
+}
+
+async fn render_rule(
+  name: &str,
+  rule: &ResourceProxyRule,
+  state: &SystemStateRef,
+  secrets: &mut BTreeMap<&str, PreparedSsl>,
+  resolution_error: &mut Option<IoError>,
+  omitted_workload: &mut bool,
+) -> IoResult<PreparedRule> {
   let mut stream_conf = String::new();
   let mut http_conf = String::new();
   let mut upstreams = Vec::new();
   let mut files = Vec::new();
-  let mut resolution_error = None;
   for rule in &rule.rules {
     match rule {
       ProxyRule::Stream(stream_rule) => {
@@ -1489,27 +1746,18 @@ async fn prepare_rule(
           {
             Err(err) => {
               log::warn!("{err} {:#?}", stream_rule.target);
-              record_resolution_error(err, &mut resolution_error);
+              if !record_resolution_error(err, resolution_error) {
+                *omitted_workload = true;
+              }
               continue;
             }
             Ok(upstream) => upstream,
           };
-        let ssl = match &stream_rule.ssl {
-          Some(ssl) => match super::rule::gen_ssl_config(ssl, state).await {
-            Err(err) => {
-              log::warn!("Not ssl found for {name} {ssl:#?} {err}");
-              record_resolution_error(err, &mut resolution_error);
-              None
-            }
-            Ok(prepared) => {
-              files.extend(prepared.files);
-              Some(prepared.config)
-            }
-          },
-          None => None,
-        };
+        let ssl = stream_rule
+          .ssl
+          .as_ref()
+          .and_then(|ssl| resolved_ssl(ssl, secrets, &mut files));
         if stream_rule.ssl.is_some() && ssl.is_none() {
-          log::warn!("Not ssl found for {name} {ssl:#?}");
           continue;
         }
         let data = STREAM_TEMPLATE.compile(&liquid::object!({
@@ -1539,59 +1787,59 @@ async fn prepare_rule(
           &state.client,
         )
         .await?;
-        let ssl = match &http_rule.ssl {
-          Some(ssl) => match super::rule::gen_ssl_config(ssl, state).await {
-            Err(err) => {
-              log::warn!("Not ssl found for {name} {ssl:#?} {err}");
-              record_resolution_error(err, &mut resolution_error);
-              None
-            }
-            Ok(prepared) => {
-              files.extend(prepared.files);
-              Some(prepared.config)
-            }
-          },
-          None => None,
-        };
+        let ssl = http_rule
+          .ssl
+          .as_ref()
+          .and_then(|ssl| resolved_ssl(ssl, secrets, &mut files));
         let hsts_config =
           super::rule::gen_hsts_config(http_rule.hsts.clone()).await;
+        let hide_upstream = http_rule.ssl.is_some() && ssl.is_none();
         for location in &http_rule.locations {
           match &location.target {
             LocationTarget::Upstream(upstream) => {
+              // Keep this path reserved even when it cannot forward. Dropping
+              // a specific TLS location could expose a broader HTTP route.
+              let unavailable = || LocationTemplate {
+                path: location.path.clone(),
+                unavailable: true,
+                ..Default::default()
+              };
               let prepared_upstream =
                 match super::rule::gen_upstream(upstream, state).await {
                   Err(err) => {
-                    log::warn!("{err} {:#?}", upstream);
-                    record_resolution_error(err, &mut resolution_error);
+                    log::warn!(
+                      "Unable to resolve upstream {} for {name}: {err}",
+                      upstream.key
+                    );
+                    if !record_resolution_error(err, resolution_error) {
+                      *omitted_workload = true;
+                    }
+                    if !hide_upstream && upstream.ssl.is_some() {
+                      locations.push(unavailable());
+                    }
                     continue;
                   }
+                  // A failed frontend TLS lookup may be transient. Check the
+                  // workload before deciding whether its old route can stay.
+                  Ok(_) if hide_upstream => continue,
                   Ok(upstream) => upstream,
                 };
-              let ssl = match &upstream.ssl {
-                Some(ssl) => {
-                  match super::rule::gen_ssl_config(ssl, state).await {
-                    Err(err) => {
-                      log::warn!("Not ssl found for {name} {ssl:#?} {err}");
-                      record_resolution_error(err, &mut resolution_error);
-                      None
-                    }
-                    Ok(prepared) => {
-                      files.extend(prepared.files);
-                      Some(prepared.config)
-                    }
+              let (scheme, ssl) = match &upstream.ssl {
+                Some(ssl) => match resolved_ssl(ssl, secrets, &mut files) {
+                  Some(config) => ("https", Some(config)),
+                  None => {
+                    locations.push(unavailable());
+                    continue;
                   }
-                }
-                None => None,
+                },
+                None => ("http", None),
               };
               let mut rendered = LocationTemplate {
+                unavailable: false,
                 path: location.path.clone(),
                 enable_logging: false,
                 limit_req: location.limit_req.clone(),
-                upstream_key: if ssl.is_some() {
-                  format!("https://{}", prepared_upstream.key)
-                } else {
-                  format!("http://{}", prepared_upstream.key)
-                },
+                upstream_key: format!("{scheme}://{}", prepared_upstream.key),
                 redirect: None,
                 upstream_path: upstream.path.clone().unwrap_or("/".to_owned()),
                 version: location.version,
@@ -1613,10 +1861,12 @@ async fn prepare_rule(
               upstreams.push((prepared_upstream, NginxRuleKind::Site));
               locations.push(rendered);
             }
+            _ if hide_upstream => continue,
             LocationTarget::Unix(unix) => {
               let prepared_upstream =
                 super::rule::gen_unix_target(unix).await?;
               let mut rendered = LocationTemplate {
+                unavailable: false,
                 path: location.path.clone(),
                 enable_logging: false,
                 upstream_key: format!("http://{}", prepared_upstream.key),
@@ -1644,6 +1894,7 @@ async fn prepare_rule(
             }
             LocationTarget::Http(http) => {
               let mut rendered = LocationTemplate {
+                unavailable: false,
                 path: location.path.clone(),
                 enable_logging: false,
                 upstream_key: http.url.clone(),
@@ -1681,7 +1932,7 @@ async fn prepare_rule(
           "ssl": ssl,
           "hsts": hsts_config,
           "http3": http_rule.http3,
-          "hide_upstream": http_rule.ssl.is_some() && ssl.is_none(),
+          "hide_upstream": hide_upstream,
         }))?;
         http_conf += &data;
       }
@@ -1692,7 +1943,7 @@ async fn prepare_rule(
     stream: (!stream_conf.is_empty()).then_some(stream_conf),
     upstreams,
     files,
-    resolution_error,
+    ..Default::default()
   };
   annotate_rule_dependencies(&mut prepared)?;
   Ok(prepared)
@@ -1725,22 +1976,19 @@ async fn prepare_rebuild<'a>(
   let mut prepared_rules = Vec::with_capacity(rules.len());
   let mut resolution_error = None;
   for (name, rule) in rules {
-    let prepared = match prepare_rule(name, rule, state).await {
+    let prepared = match prepare_rule(name, rule, state, None).await {
       Ok(prepared) => prepared,
       Err(err) => {
         log::warn!("nginx::recovery: unable to prepare rule {name}: {err}");
-        let mut retry = None;
-        record_resolution_error(err, &mut retry);
-        if retry.is_none() {
+        let mut prepared = PreparedRule::default();
+        if retryable_resolution_error(&err) {
+          prepared.resolution_error = Some(err);
+        } else if requires_upstream_tls(rule) {
+          prepared.invalid_dependency = Some(err);
+        } else {
           continue;
         }
-        PreparedRule {
-          site: None,
-          stream: None,
-          upstreams: Vec::new(),
-          files: Vec::new(),
-          resolution_error: retry,
-        }
+        prepared
       }
     };
     if let Some(err) = &prepared.resolution_error {
@@ -1763,6 +2011,8 @@ fn retain_rule_files(
   // Never infer ownership from proxy_pass hosts: literal URLs can collide
   // with generated upstream names, even ones omitted from this rule.
   let Some(metadata) = config
+    .strip_prefix(UPSTREAM_TLS_INTENT)
+    .unwrap_or(config)
     .lines()
     .next()
     .and_then(|line| line.strip_prefix(UPSTREAM_DEPENDENCIES))
@@ -1787,15 +2037,19 @@ fn retain_rule_files(
 fn materialize_rebuild(
   prepared: &[(&str, PreparedRule)],
   previous: &StoreConfigSnapshot,
+  unverified: &BTreeSet<&str>,
 ) -> StoreConfigSnapshot {
   let mut candidate = StoreConfigSnapshot {
     credentials: previous.credentials.clone(),
     ..Default::default()
   };
+  // With no previous rule a transient failure leaves the rule unavailable.
+  // Publish confirmed revocations and workload omissions even when an
+  // unrelated lookup also needs a retry.
   let retain = |name: &str, rule: &PreparedRule| {
     rule.resolution_error.is_some()
-      && (previous.sites.contains_key(&format!("{name}.conf"))
-        || previous.streams.contains_key(&format!("{name}.conf")))
+      && rule.can_retain()
+      && !unverified.contains(name)
   };
   for (name, rule) in prepared {
     if retain(name, rule) {
@@ -1809,6 +2063,15 @@ fn materialize_rebuild(
     }
     if let Some(site) = &rule.site {
       candidate.sites.insert(format!("{name}.conf"), site.clone());
+    } else if (unverified.contains(name)
+      || rule.invalid_dependency.is_some()
+      || rule.omitted_workload)
+      && let Some(site) = previous
+        .sites
+        .get(&format!("{name}.conf"))
+        .and_then(|site| deny_site(site))
+    {
+      candidate.sites.insert(format!("{name}.conf"), site);
     }
     if let Some(stream) = &rule.stream {
       candidate
@@ -1856,7 +2119,8 @@ where
 /// still-declared rules with transient resolution failures. Expected omissions,
 /// such as stopped Cargoes, follow normal callback behavior. Identical candidates
 /// need no transaction or reload; operational failures still request a retry.
-/// The previous complete state is restored if nginx rejects a changed candidate.
+/// A rejected candidate rolls back. Rules with definitively invalid TLS can
+/// then be withdrawn in an independent transaction.
 pub(crate) async fn rebuild_rules(
   rules: &[(String, ResourceProxyRule)],
   generation: u64,
@@ -1868,7 +2132,7 @@ pub(crate) async fn rebuild_rules(
   if state.accepted_rules.lock().await.generation != generation {
     return Err(IoError::interrupted(
       "Proxy recovery",
-      "declarations changed while resolving rules",
+      "declarations or dependencies changed while resolving rules",
     ));
   }
   let _fences = admit_fences(&state.store)?;
@@ -1879,15 +2143,37 @@ pub(crate) async fn rebuild_rules(
     })
     .collect::<Vec<_>>();
   let previous = state.store.snapshot_config(&credential_paths).await?;
-  let candidate = materialize_rebuild(&prepared_rules, &previous);
+  let unverified = rules
+    .iter()
+    .filter_map(|(name, rule)| {
+      let site = previous
+        .sites
+        .get(&format!("{name}.conf"))
+        .map(String::as_str);
+      unverified_upstream_tls(rule, site).then_some(name.as_str())
+    })
+    .collect::<BTreeSet<_>>();
+  let candidate = materialize_rebuild(&prepared_rules, &previous, &unverified);
   let changed = candidate != previous
     || !state.store.config_links_match(&candidate).await?;
   finish_rebuild(
     changed,
-    config_transaction(&state.store, &credential_paths, || async {
-      state.store.restore_config(&candidate).await?;
-      self::test(&state.store).await
-    }),
+    async {
+      let result =
+        config_transaction(&state.store, &credential_paths, || async {
+          state.store.restore_config(&candidate).await?;
+          self::test(&state.store).await
+        })
+        .await;
+      if result.is_err() {
+        let invalid = prepared_rules.iter().filter_map(|(name, rule)| {
+          (rule.invalid_dependency.is_some() || unverified.contains(name))
+            .then_some(*name)
+        });
+        withdraw_invalid_rules(invalid, state).await?;
+      }
+      result
+    },
     &state.event_emitter,
     resolution_error,
   )
@@ -2137,7 +2423,7 @@ mod tests {
   }
 
   #[test]
-  fn recovery_retains_transient_routes_and_prunes_deleted_dependencies() {
+  fn tls_reconciliation_rebuild_retains_transients_and_prunes_omissions() {
     let previous = StoreConfigSnapshot {
       sites: BTreeMap::from([
         (
@@ -2162,20 +2448,23 @@ mod tests {
     // Cover both a direct failure (no candidate) and a transient error captured
     // inside preparation after part of the rule was rendered.
     for partial in [None, Some("incomplete replacement".to_owned())] {
-      let prepared = vec![(
+      let mut prepared = vec![(
         "live",
         PreparedRule {
           site: partial,
           stream: None,
           upstreams: Vec::new(),
           files: Vec::new(),
+          omitted_workload: false,
+          invalid_dependency: None,
           resolution_error: Some(IoError::other(
             "Lookup",
             "temporarily unavailable",
           )),
         },
       )];
-      let candidate = materialize_rebuild(&prepared, &previous);
+      let candidate =
+        materialize_rebuild(&prepared, &previous, &BTreeSet::new());
       assert_eq!(
         candidate.sites.get("live.conf"),
         previous.sites.get("live.conf")
@@ -2186,6 +2475,17 @@ mod tests {
       );
       assert!(!candidate.sites.contains_key("deleted.conf"));
       assert!(!candidate.sites.contains_key("deleted-upstream.conf"));
+
+      // Once a target is known to have no serving endpoints, rebuilding
+      // must remove it even if another lookup in the same rule needs retry.
+      prepared[0].1.omitted_workload = true;
+      let candidate =
+        materialize_rebuild(&prepared, &previous, &BTreeSet::new());
+      assert_eq!(
+        candidate.sites.get("live.conf"),
+        prepared[0].1.site.as_ref()
+      );
+      assert!(!candidate.sites.contains_key("global.live-80-cargo.conf"));
     }
   }
 
@@ -2216,6 +2516,8 @@ mod tests {
           stream: None,
           upstreams: Vec::new(),
           files: Vec::new(),
+          omitted_workload: false,
+          invalid_dependency: None,
           resolution_error: Some(IoError::other("Lookup", "unavailable")),
         },
       ),
@@ -2237,11 +2539,13 @@ mod tests {
             path: "certificate".into(),
             data: "new".into(),
           }],
+          omitted_workload: false,
+          invalid_dependency: None,
           resolution_error: None,
         },
       ),
     ];
-    let candidate = materialize_rebuild(&prepared, &previous);
+    let candidate = materialize_rebuild(&prepared, &previous, &BTreeSet::new());
     assert_eq!(
       candidate.streams.get("retained.conf"),
       previous.streams.get("retained.conf")
@@ -2276,6 +2580,8 @@ mod tests {
         NginxRuleKind::Site,
       )],
       files: Vec::new(),
+      omitted_workload: false,
+      invalid_dependency: None,
       resolution_error: None,
     };
     annotate_rule_dependencies(&mut committed).unwrap();
@@ -2305,10 +2611,12 @@ mod tests {
         stream: None,
         upstreams: Vec::new(),
         files: Vec::new(),
+        omitted_workload: false,
+        invalid_dependency: None,
         resolution_error: Some(IoError::other("Lookup", "unavailable")),
       },
     )];
-    let candidate = materialize_rebuild(&prepared, &previous);
+    let candidate = materialize_rebuild(&prepared, &previous, &BTreeSet::new());
     assert_eq!(
       candidate.sites.get("retained.conf"),
       previous.sites.get("retained.conf")
@@ -2348,6 +2656,8 @@ mod tests {
         upstream("z", NginxRuleKind::Site),
       ],
       files: Vec::new(),
+      omitted_workload: false,
+      invalid_dependency: None,
       resolution_error: None,
     };
     annotate_rule_dependencies(&mut prepared).unwrap();
@@ -2441,6 +2751,88 @@ mod tests {
   }
 
   #[ntex::test]
+  async fn tls_reconciliation_hidden_listener_still_checks_workloads() {
+    let state = test_state("unused");
+    for (target, omission) in [
+      (serde_json::json!({"UnixPath": "/unused.sock"}), false),
+      (serde_json::json!({"Key": "invalid", "Port": 443}), true),
+    ] {
+      let rule = serde_json::from_value(serde_json::json!({
+        "Rules": [{
+          "Network": "Local", "Ssl": "unreachable",
+          "Locations": [{"Path": "/", "Target": target}]
+        }]
+      }))
+      .unwrap();
+      let mut retry = Some(IoError::other("Secret", "unreachable"));
+      let mut omitted_workload = false;
+      let prepared = render_rule(
+        "route",
+        &rule,
+        &state,
+        &mut BTreeMap::new(),
+        &mut retry,
+        &mut omitted_workload,
+      )
+      .await
+      .unwrap();
+      assert_eq!(omitted_workload, omission);
+      assert!(retry.is_some());
+      assert!(prepared.files.is_empty() && prepared.upstreams.is_empty());
+      let site = prepared.site.unwrap();
+      assert!(site.contains("ssl_reject_handshake on;"));
+      assert!(!site.contains("proxy_pass "));
+    }
+  }
+
+  #[ntex::test]
+  async fn tls_reconciliation_destroy_blocks_all_uses_of_a_secret() {
+    let rule = serde_json::from_value(serde_json::json!({
+      "Rules": [{
+        "Network": "Local", "Domain": "api.test",
+        "Locations": [
+          {"Path": "/", "Target": {"Url": "http://public.test"}},
+          {"Path": "/private", "Target": {"Key": "invalid", "Port": 443, "Ssl": "removed"}}
+        ]
+      }, {
+        "Network": "Local", "Domain": "tls.test", "Ssl": "removed",
+        "Locations": [{"Path": "/", "Target": {"Url": "http://hidden.test"}}]
+      }, {
+        "Network": "Local", "Domain": "verified.test",
+        "Ssl": {"Certificate": "/self.crt", "CertificateKey": "/self.key",
+                "CertificateClient": "/client-ca.crt", "VerifyClient": true},
+        "Locations": []
+      }, {
+        "Network": "Local", "Protocol": "Tcp", "Port": 8443, "Ssl": "removed",
+        "Target": {"UnixPath": "/unused.sock"}
+      }]
+    }))
+    .unwrap();
+    // The Destroy event settles the secret lookup. An unusable workload key
+    // on the same location must not mask that invalidation.
+    let prepared =
+      prepare_rule("routes", &rule, &test_state("unused"), Some("removed"))
+        .await
+        .unwrap();
+    assert!(prepared.invalid_dependency.is_some());
+    assert!(prepared.resolution_error.is_none());
+    assert!(prepared.files.is_empty());
+    assert!(prepared.upstreams.is_empty());
+    assert!(prepared.stream.is_none());
+    let site = prepared.site.unwrap();
+    assert!(site.contains("location /private { return 503; }"));
+    assert!(site.contains("proxy_pass http://public.test/;"));
+    assert!(site.contains("ssl_reject_handshake on;"));
+    let serving = site.split("server_name verified.test;").nth(1).unwrap();
+    assert!(serving.contains("ssl_certificate         /self.crt;"));
+    assert!(serving.contains("ssl_certificate_key     /self.key;"));
+    assert!(serving.contains("ssl_client_certificate  /client-ca.crt;"));
+    assert!(serving.contains("ssl_verify_client       on;"));
+    assert!(!site.contains("hidden.test"));
+    assert_eq!(site.matches("proxy_pass ").count(), 1);
+  }
+
+  #[ntex::test]
   async fn stream_preparation_honors_tcp_and_udp_protocols() {
     let state = test_state("unused");
     for (protocol, tls, listener) in [
@@ -2464,7 +2856,7 @@ mod tests {
         }],
       }))
       .unwrap();
-      let prepared = prepare_rule("stream", &rule, &state).await.unwrap();
+      let prepared = prepare_rule("stream", &rule, &state, None).await.unwrap();
       let stream = prepared.stream.unwrap();
       let listeners = stream
         .lines()
@@ -2495,7 +2887,7 @@ mod tests {
       }],
     }))
     .unwrap();
-    let error = prepare_rule("stream", &rule, &state)
+    let error = prepare_rule("stream", &rule, &state, None)
       .await
       .err()
       .expect("UDP with TLS must be rejected before preparing a candidate");
@@ -2538,6 +2930,8 @@ mod tests {
       stream: None,
       upstreams: Vec::new(),
       files,
+      omitted_workload: false,
+      invalid_dependency: None,
       resolution_error: None,
     };
     let paths = prepared
@@ -2575,6 +2969,8 @@ mod tests {
       site: None,
       stream: None,
       upstreams: Vec::new(),
+      omitted_workload: false,
+      invalid_dependency: None,
       resolution_error: None,
       files: [old_path, new_path, failed_path]
         .into_iter()

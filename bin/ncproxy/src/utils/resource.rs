@@ -5,7 +5,7 @@ use nanocld_client::{
   NanocldClient,
   stubs::{
     generic::{GenericClause, GenericFilter},
-    proxy::ResourceProxyRule,
+    proxy::{LocationTarget, ProxyRule, ProxySsl, ResourceProxyRule},
     resource::{Resource, ResourcePartial},
   },
 };
@@ -53,35 +53,35 @@ pub(crate) async fn list_all(
   }
 }
 
-pub async fn list_by_secret(
-  name: &str,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  let filter = GenericFilter::new()
-    .r#where("kind", GenericClause::Eq(vars::RULE_KEY.to_owned()))
-    .r#where(
-      "data",
-      GenericClause::Contains(
-        serde_json::json!({ "Rules": [ { "Ssl": name }  ] }),
-      ),
-    );
-  let resources = client.list_resource(Some(&filter)).await.map_err(|err| {
-    err.map_err_context(|| "Unable to list resources from nanocl daemon")
-  })?;
-  if resources.is_empty() {
-    return Err(IoError::not_found(
-      "Resource",
-      &format!("No resources found matching secret {name}"),
-    ));
-  }
-  Ok(resources)
+pub(crate) fn tls_secrets(
+  rule: &ResourceProxyRule,
+) -> impl Iterator<Item = &str> {
+  rule.rules.iter().flat_map(|rule| {
+    let (listener, locations) = match rule {
+      ProxyRule::Http(http) => (&http.ssl, http.locations.as_slice()),
+      ProxyRule::Stream(stream) => (&stream.ssl, &[][..]),
+    };
+    let upstreams =
+      locations
+        .iter()
+        .filter_map(|location| match &location.target {
+          LocationTarget::Upstream(target) => target.ssl.as_ref(),
+          _ => None,
+        });
+    listener
+      .iter()
+      .chain(upstreams)
+      .filter_map(|ssl| match ssl {
+        ProxySsl::Secret(name) => Some(name.as_str()),
+        ProxySsl::Config(_) => None,
+      })
+  })
 }
 
 async fn list_by_workload(
   name: &str,
   namespace: Option<String>,
   kind: &str,
-  kind_name: &str,
   client: &NanocldClient,
 ) -> IoResult<Vec<Resource>> {
   let namespace = namespace.unwrap_or("global".into());
@@ -110,17 +110,7 @@ async fn list_by_workload(
     client.list_resource(Some(&filter)).await.map_err(|err| {
       err.map_err_context(|| "Unable to list resources from nanocl daemon")
     })?;
-  let resources = http_resources
-    .into_iter()
-    .chain(stream_resources)
-    .collect::<Vec<nanocld_client::stubs::resource::Resource>>();
-  if resources.is_empty() {
-    return Err(IoError::not_found(
-      "Resource",
-      &format!("No resources found matching {kind_name} {target_key}"),
-    ));
-  }
-  Ok(resources)
+  Ok(http_resources.into_iter().chain(stream_resources).collect())
 }
 
 pub(crate) async fn list_by_cargo(
@@ -128,7 +118,7 @@ pub(crate) async fn list_by_cargo(
   namespace: Option<String>,
   client: &NanocldClient,
 ) -> IoResult<Vec<Resource>> {
-  list_by_workload(name, namespace, "c", "cargo", client).await
+  list_by_workload(name, namespace, "c", client).await
 }
 
 pub(crate) async fn list_by_vm(
@@ -136,7 +126,7 @@ pub(crate) async fn list_by_vm(
   namespace: Option<String>,
   client: &NanocldClient,
 ) -> IoResult<Vec<Resource>> {
-  list_by_workload(name, namespace, "v", "vm", client).await
+  list_by_workload(name, namespace, "v", client).await
 }
 
 pub(crate) fn serialize(
@@ -174,16 +164,36 @@ pub(crate) async fn refresh_rule(
   rule: &ResourceProxyRule,
   state: &SystemStateRef,
 ) -> IoResult<()> {
+  refresh_rule_for_secret(name, rule, None, state).await
+}
+
+pub(crate) async fn refresh_rule_for_secret(
+  name: &str,
+  rule: &ResourceProxyRule,
+  mut deleted_secret: Option<&str>,
+  state: &SystemStateRef,
+) -> IoResult<()> {
+  let observed_epoch = state.accepted_rules.lock().await.dependency_epoch;
   loop {
     let (generation, current) = {
       let accepted = state.accepted_rules.lock().await;
+      if accepted.dependency_epoch != observed_epoch {
+        // A newer event superseded this deletion hint. Resolve current data.
+        deleted_secret = None;
+      }
       (accepted.generation, accepted.resolve(name, rule))
     };
     let Some(current) = current else {
       return Ok(());
     };
-    if super::nginx::add_rule_if_current(name, &current, generation, state)
-      .await?
+    if super::nginx::add_rule_if_current(
+      name,
+      &current,
+      generation,
+      state,
+      deleted_secret,
+    )
+    .await?
     {
       return Ok(());
     }
@@ -193,7 +203,7 @@ pub(crate) async fn refresh_rule(
 /// Bootstrap persisted declarations once, then resolve the declarations this
 /// controller has accepted. Callbacks precede database publication, so a fresh
 /// database snapshot on reconnect could undo an already accepted update.
-pub(crate) async fn rebuild_all_rules(state: &SystemStateRef) -> IoResult<()> {
+pub(crate) async fn initialize_rules(state: &SystemStateRef) -> IoResult<()> {
   let needs_bootstrap = !state.accepted_rules.lock().await.initialized;
   if needs_bootstrap {
     let resources = list_all(&state.client).await?;
@@ -205,8 +215,14 @@ pub(crate) async fn rebuild_all_rules(state: &SystemStateRef) -> IoResult<()> {
         Ok::<_, IoError>((resource.name, rule))
       })
       .collect::<IoResult<Vec<_>>>()?;
+    let _guard = state.config_lock.lock().await;
     state.accepted_rules.lock().await.initialize(rules);
   }
+  Ok(())
+}
+
+pub(crate) async fn rebuild_all_rules(state: &SystemStateRef) -> IoResult<()> {
+  initialize_rules(state).await?;
   let (generation, rules) = {
     let accepted = state.accepted_rules.lock().await;
     (accepted.generation, accepted.snapshot())

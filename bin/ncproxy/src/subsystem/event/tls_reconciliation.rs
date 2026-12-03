@@ -1,0 +1,629 @@
+//! Exercise the real client, secret event handler, timers and nginx -t against
+//! disposable dependencies. The mock daemon only listens on loopback.
+use std::{
+  cell::Cell, collections::HashMap, fs, process::Command, sync::Mutex,
+};
+
+use futures::channel::{mpsc, oneshot};
+use nanocld_client::{
+  ConnectOpts,
+  stubs::{
+    config::DaemonConfig, proxy::ResourceProxyRule, system::HostInfo,
+    vm::VmInspect,
+  },
+};
+use ntex::{http::StatusCode, web};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::utils::{
+  nginx, resource,
+  tests::{TestConfig, isolated_test_state},
+};
+
+const SECRET: &str = "/secrets/origin/inspect";
+const ORIGIN: &str = "/vms/global.origin/inspect";
+const OTHER: &str = "/vms/global.other/inspect";
+
+#[derive(Default)]
+struct Daemon {
+  replies: HashMap<&'static str, (StatusCode, Value)>,
+  // Capture the next secret response before waiting, as if its reply were in flight.
+  pause_secret: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
+async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
+  let path = request.path().strip_prefix("/v0.0").unwrap();
+  let ((status, body), pause) = {
+    let mut daemon = request
+      .app_state::<Arc<Mutex<Daemon>>>()
+      .unwrap()
+      .lock()
+      .unwrap();
+    let reply = daemon.replies.get(path).cloned().unwrap_or_else(|| {
+      (StatusCode::NOT_FOUND, json!({"msg": "dependency absent"}))
+    });
+    let pause = if path == SECRET {
+      daemon.pause_secret.take()
+    } else {
+      None
+    };
+    (reply, pause)
+  };
+  if let Some((captured, release)) = pause {
+    captured.send(()).unwrap();
+    release.await.unwrap();
+  }
+  web::HttpResponse::builder(status).json(&body)
+}
+
+struct Fixture {
+  daemon: Arc<Mutex<Daemon>>,
+  state: SystemStateRef,
+  directory: TestConfig,
+  _server: web::test::TestServer,
+}
+
+impl Fixture {
+  async fn new() -> Self {
+    let daemon = Arc::new(Mutex::new(Daemon::default()));
+    let daemon_ref = Arc::clone(&daemon);
+    let server = web::test::server(async move |_| {
+      web::App::new()
+        .with_config(web::WebAppConfig::new().set_state(daemon_ref.clone()))
+        .default_service(web::route().to(inspect))
+    });
+    let client = NanocldClient::connect_to(&ConnectOpts {
+      url: format!("http://127.0.0.1:{}", server.addr().port()),
+      version: Some("v0.0".into()),
+      ..Default::default()
+    })
+    .unwrap();
+    let (state, directory) = isolated_test_state(client).await;
+    state.accepted_rules.lock().await.initialize(Vec::new());
+    let fixture = Self {
+      daemon,
+      state,
+      directory,
+      _server: server,
+    };
+    let node = std::env::var("NANOCL_NODE").unwrap_or_else(|_| "node".into());
+    fixture.reply(
+      "/info",
+      StatusCode::OK,
+      json!(HostInfo {
+        docker: Default::default(),
+        network: Default::default(),
+        host_gateway: "127.0.0.1".into(),
+        config: DaemonConfig {
+          hostname: node.clone(),
+          ..Default::default()
+        }
+      }),
+    );
+    for (name, path) in [("origin", ORIGIN), ("other", OTHER)] {
+      let mut vm = VmInspect::default();
+      vm.spec.vm_key = format!("global.{name}");
+      vm.instances.push(serde_json::from_value(json!({
+        "Key": name, "Name": name, "Kind": "vm", "KindKey": vm.spec.vm_key,
+        "NodeName": node, "CreatedAt": "2026-01-01T00:00:00", "UpdatedAt": "2026-01-01T00:00:00",
+        "Data": {"State": {"Status": "running"}, "HostConfig": {"NetworkMode": "host"}}
+      })).unwrap());
+      fixture.reply(path, StatusCode::OK, json!(vm));
+    }
+    fixture
+  }
+
+  fn reply(&self, path: &'static str, status: StatusCode, body: Value) {
+    self
+      .daemon
+      .lock()
+      .unwrap()
+      .replies
+      .insert(path, (status, body));
+  }
+
+  fn secret(&self, data: &Value) {
+    self.reply(SECRET, StatusCode::OK, tls_secret("origin", data));
+  }
+
+  fn issue_certificate(&self) -> Value {
+    let dir = &self.directory.state_dir;
+    let output = Command::new("openssl")
+      .current_dir(dir)
+      .args([
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-subj",
+        "/CN=origin.test",
+        "-days",
+        "1",
+        "-out",
+        "fixture.crt",
+        "-keyout",
+        "fixture.key",
+      ])
+      .output()
+      .unwrap();
+    assert!(
+      output.status.success(),
+      "{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    json!({"Certificate": fs::read_to_string(dir.join("fixture.crt")).unwrap(),
+      "CertificateKey": fs::read_to_string(dir.join("fixture.key")).unwrap()})
+  }
+
+  fn site(&self) -> String {
+    fs::read_to_string(
+      self.directory.state_dir.join("sites-enabled/routing.conf"),
+    )
+    .unwrap()
+  }
+
+  fn active_cert(&self) -> String {
+    fs::read_to_string(self.directory.state_dir.join("secrets/origin.cert"))
+      .unwrap()
+  }
+
+  fn pause_secret(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (captured, wait) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    self.daemon.lock().unwrap().pause_secret = Some((captured, resume));
+    (wait, release)
+  }
+}
+
+fn tls_secret(name: &str, data: &Value) -> Value {
+  json!({
+    "Name": name, "Kind": "nanocl.io/tls", "Immutable": false,
+    "CreatedAt": "2026-01-01T00:00:00", "UpdatedAt": "2026-01-01T00:00:00", "Data": data
+  })
+}
+
+fn declaration(ssl: Option<&str>) -> ResourceProxyRule {
+  serde_json::from_value(json!({"Rules": [{"Network": "Local", "Domain": "routes.test", "Locations": [
+    {"Path": "/", "Target": {"Url": "http://127.0.0.1:8000"}},
+    {"Path": "/private", "Target": {"Key": "global.origin.v", "Port": 8443, "Ssl": ssl}},
+    {"Path": "/other", "Target": {"Key": "global.other.v", "Port": 8080}}
+  ]}]})).unwrap()
+}
+
+fn event(action: NativeEventAction, key: &str) -> Event {
+  serde_json::from_value(json!({
+    "Key": "00000000-0000-0000-0000-000000000000", "CreatedAt": "2026-01-01T00:00:00",
+    "ExpiresAt": "2026-01-01T00:00:00", "ReportingNode": "node", "ReportingController": "nanocl.io/core",
+    "Kind": "normal", "Action": action.to_string(), "Reason": action.to_string(),
+    "Actor": {"Kind": EventActorKind::Secret, "Key": key}
+  })).unwrap()
+}
+
+fn assert_closed(site: &str) {
+  let location = site
+    .split_once("location /private {")
+    .unwrap()
+    .1
+    .split_once('}')
+    .unwrap()
+    .0;
+  assert!(location.contains("return 503;"));
+  assert!(!location.contains("proxy_pass"));
+  assert!(site.contains("proxy_pass http://127.0.0.1:8000"));
+}
+
+#[ntex::test]
+async fn nested_secret_lifecycle_and_validation_rollback() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let rule = declaration(Some("origin"));
+  let first = fixture.issue_certificate();
+  fixture.secret(&first);
+  nginx::add_rule("routing", &rule, state).await.unwrap();
+  let valid = fixture.site();
+  assert!(valid.contains("proxy_pass https://global.origin-8443-vm/;"));
+  assert!(valid.contains("proxy_pass http://global.other-8080-vm/;"));
+  let directives = valid.split_whitespace().collect::<Vec<_>>().join(" ");
+  for (directive, suffix) in [
+    ("proxy_ssl_certificate", "cert"),
+    ("proxy_ssl_certificate_key", "key"),
+  ] {
+    let path = fixture
+      .directory
+      .state_dir
+      .join(format!("secrets/origin.{suffix}"));
+    assert!(directives.contains(&format!("{directive} {};", path.display())));
+  }
+  assert!(!valid.contains("proxy_ssl_verify"));
+  assert!(!valid.contains("proxy_ssl_trusted_certificate"));
+
+  fixture.secret(
+    &json!({"Certificate": "invalid PEM", "CertificateKey": "invalid key"}),
+  );
+  assert!(
+    on_event(&event(NativeEventAction::Update, "origin"), state)
+      .await
+      .is_err()
+  );
+  assert_eq!(fixture.site(), valid);
+  assert_eq!(
+    fixture.active_cert(),
+    first["Certificate"].as_str().unwrap()
+  );
+  let second = fixture.issue_certificate();
+  fixture.secret(&second);
+  on_event(&event(NativeEventAction::Update, "other-secret"), state)
+    .await
+    .unwrap();
+  assert_eq!(
+    fixture.active_cert(),
+    first["Certificate"].as_str().unwrap()
+  );
+  on_event(&event(NativeEventAction::Update, "origin"), state)
+    .await
+    .unwrap();
+  assert_eq!(
+    fixture.active_cert(),
+    second["Certificate"].as_str().unwrap()
+  );
+
+  fixture.secret(&json!({"Certificate": 123}));
+  on_event(&event(NativeEventAction::Update, "origin"), state)
+    .await
+    .unwrap();
+  assert_closed(&fixture.site());
+  fixture.secret(&first);
+  on_event(&event(NativeEventAction::Create, "origin"), state)
+    .await
+    .unwrap();
+  assert_eq!(fixture.site(), valid);
+
+  nginx::add_rule("routing", &declaration(None), state)
+    .await
+    .unwrap();
+  assert!(
+    fixture
+      .site()
+      .contains("proxy_pass http://global.origin-8443-vm/;")
+  );
+  nginx::add_rule("routing", &rule, state).await.unwrap();
+  assert_eq!(fixture.site(), valid);
+
+  fixture.reply(
+    OTHER,
+    StatusCode::SERVICE_UNAVAILABLE,
+    json!({"msg": "retry"}),
+  );
+  fixture.reply(SECRET, StatusCode::NOT_FOUND, json!({"msg": "deleted"}));
+  assert!(
+    on_event(&event(NativeEventAction::Destroy, "origin"), state)
+      .await
+      .is_err()
+  );
+  assert_closed(&fixture.site());
+  assert!(resource::rebuild_all_rules(state).await.is_err());
+  assert_closed(&fixture.site());
+}
+
+#[ntex::test]
+async fn deleted_secret_with_invalid_sibling_pem_withdraws_only_affected_rule()
+{
+  const SIBLING: &str = "/secrets/sibling/inspect";
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let certificate = fixture.issue_certificate();
+  fixture.secret(&certificate);
+  fixture.reply(SIBLING, StatusCode::OK, tls_secret("sibling", &certificate));
+  let mut rule = json!(declaration(Some("origin")));
+  rule["Rules"][0]["Network"] = json!("Public");
+  rule["Rules"][0]["Locations"][2]["Target"]["Ssl"] = json!("sibling");
+  rule["Rules"].as_array_mut().unwrap().push(json!({
+    "Domain": "secure.routes.test", "Network": "Public", "Ssl": "origin",
+    "Locations": [{"Path":"/", "Target":{"Url":"http://127.0.0.1:8002"}}]
+  }));
+  let rule = serde_json::from_value(rule).unwrap();
+  nginx::add_rule("routing", &rule, state).await.unwrap();
+  let unaffected = serde_json::from_value(json!({"Rules":[{
+    "Network":"Local", "Domain":"*.test", "Locations":[
+      {"Path":"/", "Target":{"Url":"http://127.0.0.1:8001"}}
+    ]
+  }]}))
+  .unwrap();
+  nginx::add_rule("unaffected", &unaffected, state)
+    .await
+    .unwrap();
+  let sites = fixture.directory.state_dir.join("sites-enabled");
+  let other = fs::read(sites.join("unaffected.conf")).unwrap();
+  let invalid =
+    json!({"Certificate":"invalid PEM", "CertificateKey":"invalid key"});
+  let info = fixture.daemon.lock().unwrap().replies["/info"].1.clone();
+  for (rebuild, lose_listener) in
+    [(false, false), (true, false), (false, true), (true, true)]
+  {
+    fixture.reply(SECRET, StatusCode::NOT_FOUND, json!({"msg":"deleted"}));
+    fixture.reply(SIBLING, StatusCode::OK, tls_secret("sibling", &invalid));
+    if lose_listener {
+      fixture.reply(
+        "/info",
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"msg":"listener unavailable"}),
+      );
+    }
+    let result = if rebuild {
+      resource::rebuild_all_rules(state).await
+    } else {
+      on_event(&event(NativeEventAction::Destroy, "origin"), state).await
+    };
+    assert!(result.is_err());
+    let denied = fixture.site();
+    assert!(denied.contains("listen 127.0.0.1:80;"));
+    assert!(denied.contains("server_name routes.test;"));
+    assert!(denied.contains("listen 127.0.0.1:443 ssl;"));
+    assert!(denied.contains("server_name secure.routes.test;"));
+    assert!(denied.contains("ssl_reject_handshake on;"));
+    assert!(denied.contains("return 503;"));
+    assert!(!denied.contains("ssl_certificate"));
+    assert!(!denied.contains("proxy_pass"));
+    assert_eq!(fs::read(sites.join("unaffected.conf")).unwrap(), other);
+    fixture.reply(SIBLING, StatusCode::OK, tls_secret("sibling", &certificate));
+    fixture.secret(&certificate);
+    fixture.reply("/info", StatusCode::OK, info.clone());
+    on_event(&event(NativeEventAction::Create, "origin"), state)
+      .await
+      .unwrap();
+    assert!(
+      fixture
+        .site()
+        .contains("proxy_pass https://global.origin-8443-vm/;")
+    );
+  }
+}
+
+#[ntex::test]
+async fn upgrade_does_not_retain_unverified_legacy_site_on_tls_lookup_failure()
+{
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let rule = declaration(Some("origin"));
+  fixture.secret(&fixture.issue_certificate());
+  nginx::add_rule("routing", &rule, state).await.unwrap();
+  let generated = fixture.site();
+  // Model an existing site from a controller predating TLS-intent metadata.
+  let (_, old_format) = generated.split_once("# ncproxy-upstreams: ").unwrap();
+  let old_site = format!("# ncproxy-upstreams: {old_format}").replace(
+    "proxy_pass https://global.origin-8443-vm",
+    "proxy_pass http://global.origin-8443-vm",
+  );
+  assert!(old_site.contains("proxy_pass http://global.origin-8443-vm"));
+  fixture.reply(
+    SECRET,
+    StatusCode::SERVICE_UNAVAILABLE,
+    json!({"msg":"retry"}),
+  );
+  for rebuild in [false, true] {
+    fs::write(
+      fixture
+        .directory
+        .state_dir
+        .join("sites-enabled/routing.conf"),
+      &old_site,
+    )
+    .unwrap();
+    let result = if rebuild {
+      resource::rebuild_all_rules(state).await
+    } else {
+      resource::refresh_rule("routing", &rule, state).await
+    };
+    assert!(result.is_err());
+    let denied = fixture.site();
+    assert!(!denied.contains("proxy_pass http://global.origin-8443-vm"));
+    assert!(denied.contains("server_name routes.test;"));
+    assert!(denied.contains("return 503;"));
+  }
+}
+
+#[ntex::test]
+async fn transient_refresh_retries_resolution_with_no_new_event() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let rule = declaration(Some("origin"));
+  fixture.reply(
+    SECRET,
+    StatusCode::SERVICE_UNAVAILABLE,
+    json!({"msg": "retry"}),
+  );
+  assert!(nginx::add_rule("new", &rule, state).await.is_err());
+  assert!(state.accepted_rules.lock().await.snapshot().is_empty());
+  assert!(
+    !fixture
+      .directory
+      .state_dir
+      .join("sites-enabled/new.conf")
+      .exists()
+  );
+  // After restart the inventory can contain an accepted declaration before
+  // this controller has any previous site files to retain.
+  state
+    .accepted_rules
+    .lock()
+    .await
+    .apply("routing".into(), rule.clone());
+  assert!(resource::rebuild_all_rules(state).await.is_err());
+  assert!(
+    !fixture
+      .directory
+      .state_dir
+      .join("sites-enabled/routing.conf")
+      .exists()
+  );
+  let first = fixture.issue_certificate();
+  fixture.secret(&first);
+  resource::rebuild_all_rules(state).await.unwrap();
+  let valid = fixture.site();
+  let second = fixture.issue_certificate();
+  let (sender, events) = mpsc::unbounded();
+  sender
+    .unbounded_send(Ok::<_, IoError>(event(
+      NativeEventAction::Update,
+      "origin",
+    )))
+    .unwrap();
+  let recoveries = Cell::new(0);
+  let refresh = async |event| {
+    fixture.reply(
+      SECRET,
+      StatusCode::SERVICE_UNAVAILABLE,
+      json!({"msg": "retry"}),
+    );
+    let result = on_event(&event, state).await;
+    assert!(result.is_err());
+    assert_eq!(fixture.site(), valid);
+    assert_eq!(
+      fixture.active_cert(),
+      first["Certificate"].as_str().unwrap()
+    );
+    fixture.secret(&second);
+    result
+  };
+  let recover = || async {
+    resource::rebuild_all_rules(state).await?;
+    recoveries.set(recoveries.get() + 1);
+    if recoveries.get() == 2 {
+      sender.close_channel();
+    }
+    Ok(())
+  };
+  ntex::time::timeout(
+    Duration::from_secs(8),
+    consume_events(
+      events,
+      refresh,
+      recover,
+      Duration::from_millis(5),
+      Duration::from_millis(10),
+    ),
+  )
+  .await
+  .unwrap();
+  assert_eq!(recoveries.get(), 2);
+  assert_eq!(
+    fixture.active_cert(),
+    second["Certificate"].as_str().unwrap()
+  );
+}
+
+#[ntex::test]
+async fn stale_preparation_cannot_restore_previous_secret_or_removed_rule() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let rule = declaration(Some("origin"));
+  fixture.secret(&fixture.issue_certificate());
+  nginx::add_rule("routing", &rule, state).await.unwrap();
+  for remove in [false, true] {
+    let generation = state.accepted_rules.lock().await.generation;
+    let (captured, release) = fixture.pause_secret();
+    let old = async {
+      if remove {
+        assert!(nginx::add_rule("routing", &rule, state).await.is_err());
+      } else {
+        assert!(
+          !nginx::add_rule_if_current(
+            "routing", &rule, generation, state, None
+          )
+          .await
+          .unwrap()
+        );
+      }
+    };
+    let next = async {
+      captured.await.unwrap();
+      if remove {
+        nginx::del_rule("routing", state).await.unwrap();
+      } else {
+        let second = fixture.issue_certificate();
+        fixture.secret(&second);
+        on_event(&event(NativeEventAction::Update, "origin"), state)
+          .await
+          .unwrap();
+      }
+      let current = fixture.active_cert();
+      release.send(()).unwrap();
+      current
+    };
+    let ((), current) = ntex::time::timeout(
+      Duration::from_secs(8),
+      futures::future::join(old, next),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.active_cert(), current);
+    assert_eq!(
+      fixture
+        .directory
+        .state_dir
+        .join("sites-enabled/routing.conf")
+        .exists(),
+      !remove
+    );
+  }
+}
+
+#[ntex::test]
+async fn rejected_replacement_is_never_replayed() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let plain = declaration(None);
+  nginx::add_rule("routing", &plain, state).await.unwrap();
+  let valid = fixture.site();
+  assert!(valid.contains("proxy_pass http://global.origin-8443-vm/;"));
+  let proposal = declaration(Some("origin"));
+  assert!(nginx::add_rule("routing", &proposal, state).await.is_err());
+  assert_eq!(fixture.site(), valid);
+  fixture.secret(&fixture.issue_certificate());
+  resource::rebuild_all_rules(state).await.unwrap();
+  assert_eq!(fixture.site(), valid);
+}
+
+#[ntex::test]
+async fn stopped_or_empty_workloads_expire_even_with_an_unavailable_sibling() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let plain = declaration(None);
+  nginx::add_rule("routing", &plain, state).await.unwrap();
+  let origin = fixture.daemon.lock().unwrap().replies[ORIGIN].1.clone();
+  let other = fixture.daemon.lock().unwrap().replies[OTHER].1.clone();
+  let mut stopped = origin.clone();
+  stopped["Instances"][0]["Data"]["State"]["Status"] = json!("exited");
+  for (rebuild, vm) in [(false, stopped), (true, json!(VmInspect::default()))] {
+    assert!(
+      fixture
+        .site()
+        .contains("proxy_pass http://global.origin-8443-vm/;")
+    );
+    fixture.reply(ORIGIN, StatusCode::OK, vm);
+    fixture.reply(
+      OTHER,
+      StatusCode::SERVICE_UNAVAILABLE,
+      json!({"msg":"unavailable"}),
+    );
+    let result = if rebuild {
+      resource::rebuild_all_rules(state).await
+    } else {
+      resource::refresh_rule("routing", &plain, state).await
+    };
+    assert!(result.is_err());
+    assert!(!fixture.site().contains("global.origin-8443-vm"));
+    // The omission alone completes without retrying when the sibling returns.
+    fixture.reply(OTHER, StatusCode::OK, other.clone());
+    resource::rebuild_all_rules(state).await.unwrap();
+    let site = fixture.site();
+    assert!(!site.contains("global.origin-8443-vm"));
+    assert!(site.contains("proxy_pass http://global.other-8080-vm/;"));
+    fixture.reply(ORIGIN, StatusCode::OK, origin.clone());
+    resource::rebuild_all_rules(state).await.unwrap();
+  }
+}

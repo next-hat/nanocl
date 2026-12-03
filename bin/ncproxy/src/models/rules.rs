@@ -7,16 +7,33 @@ use nanocld_client::stubs::proxy::ResourceProxyRule;
 #[derive(Default)]
 pub(crate) struct AcceptedRules {
   pub(crate) initialized: bool,
+  /// Changes whenever a declaration or an observed dependency changes.
   pub(crate) generation: u64,
-  rules: BTreeMap<String, ResourceProxyRule>,
+  pub(crate) dependency_epoch: u64,
+  last_removal: u64,
+  rules: BTreeMap<String, (u64, ResourceProxyRule)>,
   removed_before_init: BTreeSet<String>,
 }
 
 impl AcceptedRules {
+  pub(crate) fn dependency_changed(&mut self) {
+    self.generation = self.generation.wrapping_add(1);
+    self.dependency_epoch = self.generation;
+  }
+
+  /// Existing names carry their own revision. A removal also fences proposals
+  /// for absent names without keeping a tombstone for every historical rule.
+  pub(crate) fn proposal_version(&self, name: &str) -> (bool, u64) {
+    self
+      .rules
+      .get(name)
+      .map_or((false, self.last_removal), |(version, _)| (true, *version))
+  }
+
   pub(crate) fn apply(&mut self, name: String, rule: ResourceProxyRule) {
     self.removed_before_init.remove(&name);
-    self.rules.insert(name, rule);
     self.generation = self.generation.wrapping_add(1);
+    self.rules.insert(name, (self.generation, rule));
   }
 
   pub(crate) fn remove(&mut self, name: &str) {
@@ -25,25 +42,31 @@ impl AcceptedRules {
       self.removed_before_init.insert(name.to_owned());
     }
     self.generation = self.generation.wrapping_add(1);
+    self.last_removal = self.generation;
   }
 
   pub(crate) fn initialize(&mut self, rules: Vec<(String, ResourceProxyRule)>) {
     if self.initialized {
       return;
     }
+    self.generation = self.generation.wrapping_add(1);
     for (name, rule) in rules {
       if !self.removed_before_init.contains(&name) {
-        self.rules.entry(name).or_insert(rule);
+        self.rules.entry(name).or_insert((self.generation, rule));
       }
     }
     self.removed_before_init.clear();
     self.initialized = true;
-    self.generation = self.generation.wrapping_add(1);
+  }
+
+  pub(crate) fn iter(
+    &self,
+  ) -> impl Iterator<Item = (&String, &ResourceProxyRule)> {
+    self.rules.iter().map(|(name, (_, rule))| (name, rule))
   }
 
   pub(crate) fn snapshot(&self) -> Vec<(String, ResourceProxyRule)> {
     self
-      .rules
       .iter()
       .map(|(name, rule)| (name.clone(), rule.clone()))
       .collect()
@@ -55,10 +78,14 @@ impl AcceptedRules {
     name: &str,
     fallback: &ResourceProxyRule,
   ) -> Option<ResourceProxyRule> {
-    self.rules.get(name).cloned().or_else(|| {
-      (!self.initialized && !self.removed_before_init.contains(name))
-        .then(|| fallback.clone())
-    })
+    self
+      .rules
+      .get(name)
+      .map(|(_, rule)| rule.clone())
+      .or_else(|| {
+        (!self.initialized && !self.removed_before_init.contains(name))
+          .then(|| fallback.clone())
+      })
   }
 }
 

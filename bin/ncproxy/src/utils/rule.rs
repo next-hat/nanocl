@@ -12,7 +12,7 @@ use nanocld_client::{
     network::{Network, gen_network_key},
     process::Process,
     proxy::{
-      Hsts, HstsConfig, ProxySsl, ProxySslConfig, StreamTarget, UnixTarget,
+      Hsts, HstsConfig, ProxySslConfig, StreamTarget, UnixTarget,
       UpstreamTarget,
     },
     system::ObjPsStatusKind,
@@ -779,56 +779,48 @@ pub async fn gen_hsts_config(hsts: Option<Hsts>) -> Option<HstsConfig> {
   Some(config)
 }
 
-pub async fn gen_ssl_config(
-  ssl: &ProxySsl,
+pub async fn prepare_tls_secret(
+  name: &str,
   state: &SystemStateRef,
 ) -> IoResult<PreparedSsl> {
-  match ssl {
-    ProxySsl::Config(ssl_config) => Ok(PreparedSsl {
-      config: ssl_config.clone(),
-      files: Vec::new(),
-    }),
-    ProxySsl::Secret(secret) => {
-      let secret = state.client.inspect_secret(secret).await?;
-      let mut ssl_config =
-        serde_json::from_value::<ProxySslConfig>(secret.data).map_err(
-          |err| err.map_err_context(|| "Unable to deserialize ProxySslConfig"),
-        )?;
-      let secret_path = format!("{}/secrets/{}", state.store.dir, secret.name);
-      let cert_path = format!("{secret_path}.cert");
-      let mut files = vec![PreparedFile {
-        path: cert_path.clone(),
-        data: ssl_config.certificate.clone(),
-      }];
-      let key_path = format!("{secret_path}.key");
-      files.push(PreparedFile {
-        path: key_path.clone(),
-        data: ssl_config.certificate_key.clone(),
-      });
-      if let Some(certificate_client) = ssl_config.certificate_client {
-        let certificate_client_path = format!("{secret_path}.ca");
-        files.push(PreparedFile {
-          path: certificate_client_path.clone(),
-          data: certificate_client,
-        });
-        ssl_config.certificate_client = Some(certificate_client_path);
-      }
-      if let Some(dh_param) = ssl_config.dhparam {
-        let dh_param_path = format!("{secret_path}.pem");
-        files.push(PreparedFile {
-          path: dh_param_path.clone(),
-          data: dh_param,
-        });
-        ssl_config.dhparam = Some(dh_param_path);
-      }
-      ssl_config.certificate = cert_path;
-      ssl_config.certificate_key = key_path;
-      Ok(PreparedSsl {
-        config: ssl_config,
-        files,
-      })
-    }
+  let secret = state.client.inspect_secret(name).await?;
+  let mut ssl_config = serde_json::from_value::<ProxySslConfig>(secret.data)
+    .map_err(|err| {
+      err.map_err_context(|| "Unable to deserialize ProxySslConfig")
+    })?;
+  let secret_path = format!("{}/secrets/{}", state.store.dir, secret.name);
+  let cert_path = format!("{secret_path}.cert");
+  let mut files = vec![PreparedFile {
+    path: cert_path.clone(),
+    data: ssl_config.certificate.clone(),
+  }];
+  let key_path = format!("{secret_path}.key");
+  files.push(PreparedFile {
+    path: key_path.clone(),
+    data: ssl_config.certificate_key.clone(),
+  });
+  if let Some(certificate_client) = ssl_config.certificate_client {
+    let certificate_client_path = format!("{secret_path}.ca");
+    files.push(PreparedFile {
+      path: certificate_client_path.clone(),
+      data: certificate_client,
+    });
+    ssl_config.certificate_client = Some(certificate_client_path);
   }
+  if let Some(dh_param) = ssl_config.dhparam {
+    let dh_param_path = format!("{secret_path}.pem");
+    files.push(PreparedFile {
+      path: dh_param_path.clone(),
+      data: dh_param,
+    });
+    ssl_config.dhparam = Some(dh_param_path);
+  }
+  ssl_config.certificate = cert_path;
+  ssl_config.certificate_key = key_path;
+  Ok(PreparedSsl {
+    config: ssl_config,
+    files,
+  })
 }
 
 pub async fn gen_upstream(
