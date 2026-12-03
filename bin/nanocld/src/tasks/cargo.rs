@@ -915,6 +915,7 @@ fn operation_failure_diagnostic(
     Some("CargoRuntime") => "Unable to prepare the Cargo runtime configuration",
     Some("Secret" | "CargoSecrets") => "Invalid secret data for the Cargo",
     Some("CargoSecretMaterialization") => "Unable to verify or replace the Cargo container's secret configuration",
+    Some("CargoReplacementImage") => "Unable to verify that the replacement container image is available locally",
     Some("CreateTlsSecrets") => "Unable to prepare TLS secrets for the Cargo",
     _ => "Accepted Cargo operation failed; inspect the observed runtime before retrying",
   }

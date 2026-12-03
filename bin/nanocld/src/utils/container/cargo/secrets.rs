@@ -6,7 +6,10 @@ use bollard_next::{
 };
 use nanocl_error::io::{FromIo, IoError, IoResult};
 use nanocl_stubs::cargo_spec::Config as DockerConfig;
-use tokio::fs;
+use tokio::{
+  fs,
+  io::{AsyncBufReadExt, BufReader},
+};
 
 use crate::{
   models::{CargoRuntimeContext, CargoRuntimeError},
@@ -16,6 +19,38 @@ use crate::{
 const SECRET_MOUNT: &str = "/opt/nanocl.io/secrets";
 pub(super) const SECRET_BIND_SUFFIX: &str = ":/opt/nanocl.io/secrets:ro";
 const CONTEXT: &str = "CargoSecretMaterialization";
+
+async fn same_tls_file(current: &Path, prior: &Path) -> IoResult<bool> {
+  let mut options = fs::OpenOptions::new();
+  options
+    .read(true)
+    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+  let current = options.open(current).await?;
+  let prior = options.open(prior).await?;
+  let current_meta = current.metadata().await?;
+  let prior_meta = prior.metadata().await?;
+  if !current_meta.is_file()
+    || !prior_meta.is_file()
+    || current_meta.len() != prior_meta.len()
+  {
+    return Ok(false);
+  }
+  let mut current = BufReader::new(current);
+  let mut prior = BufReader::new(prior);
+  loop {
+    let expected = current.fill_buf().await?;
+    let mounted = prior.fill_buf().await?;
+    if expected.is_empty() || mounted.is_empty() {
+      return Ok(expected.is_empty() && mounted.is_empty());
+    }
+    let n = expected.len().min(mounted.len());
+    if expected[..n] != mounted[..n] {
+      return Ok(false);
+    }
+    current.consume(n);
+    prior.consume(n);
+  }
+}
 
 /// Compare only files in a prior daemon-created attempt directory. A missing
 /// directory or a removed optional CA is a change, as is a byte change.
@@ -39,12 +74,9 @@ async fn same_tls_files(current: &Path, prior: &Path) -> IoResult<bool> {
   let mut mounted = fs::read_dir(prior).await?;
   while let Some(file) = mounted.next_entry().await? {
     let name = file.file_name();
-    if !names.remove(&name) || !file.file_type().await?.is_file() {
-      return Ok(false);
-    }
-    let expected = fs::read(current.join(name)).await?;
-    if file.metadata().await?.len() != expected.len() as u64
-      || fs::read(file.path()).await? != expected
+    if !names.remove(&name)
+      || !file.file_type().await?.is_file()
+      || !same_tls_file(&current.join(name), &file.path()).await?
     {
       return Ok(false);
     }
@@ -169,6 +201,20 @@ pub(super) async fn can_reuse(
       "An active Cargo container requires an owned secret refresh",
     ));
   }
+  // An unchanged container can start after its image tag disappears. Prove
+  // this slot's replacement image exists before discarding its writable layer.
+  let image = desired.image.as_deref().ok_or_else(|| {
+    IoError::invalid_data(
+      "CargoReplacementImage",
+      "Missing replacement container image",
+    )
+  })?;
+  state
+    .inner
+    .docker_api
+    .inspect_image(image)
+    .await
+    .map_err(|error| error.map_err_context(|| "CargoReplacementImage"))?;
   Ok(false)
 }
 

@@ -231,7 +231,7 @@ teardown() {
     nanocl cargo rm -yf "$E2E_DIAGNOSTIC_CARGO" global.e2e-secret-observer >/dev/null 2>&1 || true
     nanocl secret rm -y e2e-shared-env e2e-app-tls e2e-init-env \
       e2e-app-pull e2e-init-pull >/dev/null 2>&1 || true
-    docker image rm localhost/e2e-secret-refresh:local >/dev/null 2>&1 || true
+    docker image rm localhost/e2e-secret-refresh:local localhost/e2e-secret-init:local >/dev/null 2>&1 || true
   fi
   cleanup_nanocl_artifacts
   [ "$recovery_failed" -eq 0 ]
@@ -318,6 +318,7 @@ create_secret_refresh_cargo() {
   # This tag only exists on the runner. A forced pull would fail.
   docker image inspect alpine:latest >/dev/null 2>&1 || docker pull alpine:latest
   docker image tag alpine:latest localhost/e2e-secret-refresh:local
+  docker image tag alpine:latest localhost/e2e-secret-init:local
   nanocl secret create e2e-shared-env env SHARED=v1 RETIRED=v1
   nanocl secret create e2e-app-tls tls --certificate cert-v1 --certificate-key key-v1
   nanocl secret create e2e-init-env env INIT_INPUT=v1
@@ -330,7 +331,7 @@ create_secret_refresh_cargo() {
   "Name": "e2e-secret-refresh",
   "Secrets": ["e2e-shared-env"],
   "InitContainers": [{
-    "Name": "prepare", "Image": "localhost/e2e-secret-refresh:local",
+    "Name": "prepare", "Image": "localhost/e2e-secret-init:local",
     "ImagePullPolicy": "Never", "ImagePullSecret": "e2e-init-pull",
     "Secrets": ["e2e-init-env"],
     "Cmd": ["sh", "-c", "echo \"$SHARED/$INIT_INPUT\""]
@@ -427,6 +428,15 @@ assert_no_secret_refresh_starts() {
   [[ "$output" == *e2e-init-env*"does not exist"* ]]
   assert_no_secret_refresh_starts "$since"
   nanocl secret create e2e-init-env env INIT_INPUT=repaired
+  # Never permits an unchanged init to be reused without its image tag.
+  # A changed init needs that tag before its old writable layer can be discarded.
+  docker image rm localhost/e2e-secret-init:local
+  run nanocl cargo start "$key"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"replacement container image"* ]]
+  [ "$(secret_refresh_init_id)" = "$init" ]
+  [ "$(docker inspect --format '{{.State.StartedAt}}' "$init")" = "$init_start" ]
+  docker image tag alpine:latest localhost/e2e-secret-init:local
   nanocl cargo start "$key"
   app="$(running_cargo_container "$key" app app)"
   [ "$(docker exec "$app" printenv SHARED)" = v3 ]
