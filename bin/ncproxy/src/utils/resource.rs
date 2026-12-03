@@ -104,30 +104,18 @@ pub(crate) fn serialize(
 
 pub(crate) async fn refresh_rule(
   name: &str,
-  mut deleted_secret: Option<&str>,
   state: &SystemStateRef,
 ) -> IoResult<()> {
-  let observed_epoch = state.accepted_rules.lock().await.dependency_epoch;
   loop {
     let (generation, current) = {
       let accepted = state.accepted_rules.lock().await;
-      if accepted.dependency_epoch != observed_epoch {
-        // A newer event superseded this deletion hint. Resolve current data.
-        deleted_secret = None;
-      }
       (accepted.generation, accepted.get(name).cloned())
     };
     let Some(current) = current else {
       return Ok(());
     };
-    if super::nginx::add_rule_if_current(
-      name,
-      &current,
-      generation,
-      state,
-      deleted_secret,
-    )
-    .await?
+    if super::nginx::add_rule_if_current(name, &current, generation, state)
+      .await?
     {
       return Ok(());
     }
@@ -164,7 +152,12 @@ pub(crate) async fn rebuild_all_rules(
     let accepted = state.accepted_rules.lock().await;
     (accepted.generation, accepted.snapshot())
   };
-  super::nginx::rebuild_rules(&rules, generation, state, retry).await
+  super::nginx::rebuild_rules(&rules, generation, state, retry).await?;
+  let mut accepted = state.accepted_rules.lock().await;
+  if accepted.generation == generation {
+    accepted.pending_secret_deletions.clear();
+  }
+  Ok(())
 }
 
 #[cfg(test)]

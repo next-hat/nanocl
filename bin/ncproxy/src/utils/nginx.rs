@@ -1364,7 +1364,7 @@ pub async fn add_rule(
     )
   };
   for _ in 0..MAX_PREPARATIONS {
-    let mut prepared = prepare_rule(name, rule, state, None).await?;
+    let mut prepared = prepare_rule(name, rule, state).await?;
     let _guard = state.config_lock.lock().await;
     {
       let accepted = state.accepted_rules.lock().await;
@@ -1409,9 +1409,8 @@ pub(crate) async fn add_rule_if_current(
   rule: &ResourceProxyRule,
   generation: u64,
   state: &SystemStateRef,
-  deleted_secret: Option<&str>,
 ) -> IoResult<bool> {
-  let prepared = prepare_rule(name, rule, state, deleted_secret).await;
+  let prepared = prepare_rule(name, rule, state).await;
   let _guard = state.config_lock.lock().await;
   if state.accepted_rules.lock().await.generation != generation {
     return Ok(false);
@@ -1422,8 +1421,11 @@ pub(crate) async fn add_rule_if_current(
     Ok(prepared) => prepared,
     Err(err) => {
       if unverified {
-        let _fences = admit_fences(&state.store)?;
-        withdraw_invalid_rules([name], state).await?;
+        let report = |withdrawal| withdrawal_error(&err, withdrawal);
+        let _fences = admit_fences(&state.store).map_err(report)?;
+        withdraw_invalid_rules([name], state)
+          .await
+          .map_err(report)?;
       }
       return Err(err);
     }
@@ -1432,7 +1434,10 @@ pub(crate) async fn add_rule_if_current(
     && prepared.can_retain()
     && let Some(err) = prepared.resolution_error.take()
   {
-    return Err(err);
+    if previous.is_some() || state.store.has_rule(name).await? {
+      return Err(err);
+    }
+    prepared.resolution_error = Some(err);
   }
   if prepared.site.is_none() && (unverified || !prepared.can_retain()) {
     prepared.site = previous.as_deref().and_then(deny_site);
@@ -1440,8 +1445,10 @@ pub(crate) async fn add_rule_if_current(
   let _fences = admit_fences(&state.store)?;
   let result = commit_rule(name, &prepared, state).await;
   if let Err(err) = result {
-    if unverified || prepared.invalid_dependency.is_some() {
-      withdraw_invalid_rules([name], state).await?;
+    if unverified || !prepared.can_retain() {
+      withdraw_invalid_rules([name], state)
+        .await
+        .map_err(|withdrawal| withdrawal_error(&err, withdrawal))?;
     }
     return Err(err);
   }
@@ -1497,8 +1504,19 @@ fn deny_site(previous: &str) -> Option<String> {
   (!denied.is_empty()).then(|| format!("{UPSTREAM_TLS_INTENT}{denied}"))
 }
 
-/// A separate validation failure can roll back a candidate that also revoked
-/// TLS. Withdraw just the known-invalid rules in a second checked transaction.
+fn withdrawal_error(candidate: &IoError, mut withdrawal: IoError) -> IoError {
+  let mut context =
+    format!("candidate failed: {candidate}; safety withdrawal failed");
+  if let Some(operation) = &withdrawal.context {
+    context.push_str(" in ");
+    context.push_str(operation);
+  }
+  withdrawal.context = Some(context);
+  withdrawal
+}
+
+/// A separate validation failure can roll back a confirmed TLS revocation or
+/// workload omission. Withdraw the affected rules in a second checked transaction.
 /// The caller still owns the config lock and nginx admission fences.
 async fn withdraw_invalid_rules<'a>(
   names: impl IntoIterator<Item = &'a str>,
@@ -1635,7 +1653,6 @@ async fn prepare_rule(
   name: &str,
   rule: &ResourceProxyRule,
   state: &SystemStateRef,
-  deleted_secret: Option<&str>,
 ) -> IoResult<PreparedRule> {
   // Validate before resolving upstreams or preparing any credential files.
   if rule.rules.iter().any(|rule| {
@@ -1654,7 +1671,13 @@ async fn prepare_rule(
   let mut invalid_dependency = None;
   let mut omitted_workload = false;
   for secret in super::resource::tls_secrets(rule).collect::<BTreeSet<_>>() {
-    let result = if deleted_secret == Some(secret) {
+    let deleted = state
+      .accepted_rules
+      .lock()
+      .await
+      .pending_secret_deletions
+      .contains(secret);
+    let result = if deleted {
       Err(IoError::not_found("TLS secret", secret))
     } else {
       super::rule::prepare_tls_secret(secret, state).await
@@ -1985,7 +2008,7 @@ async fn prepare_rebuild<'a>(
   let mut prepared_rules = Vec::with_capacity(rules.len());
   let mut resolution_error = None;
   for (name, rule) in rules {
-    let prepared = match prepare_rule(name, rule, state, None).await {
+    let prepared = match prepare_rule(name, rule, state).await {
       Ok(prepared) => prepared,
       Err(err) => {
         log::warn!("nginx::recovery: unable to prepare rule {name}: {err}");
@@ -2052,13 +2075,17 @@ fn materialize_rebuild(
     credentials: previous.credentials.clone(),
     ..Default::default()
   };
-  // With no previous rule a transient failure leaves the rule unavailable.
-  // Publish confirmed revocations and workload omissions even when an
-  // unrelated lookup also needs a retry.
+  // Retain validated output through a transient. On first publication the
+  // prepared candidate can serve healthy paths and reserve unavailable ones.
   let retain = |name: &str, rule: &PreparedRule| {
-    rule.resolution_error.is_some()
-      && rule.can_retain()
-      && !unverified.contains(name)
+    if rule.resolution_error.is_none()
+      || !rule.can_retain()
+      || unverified.contains(name)
+    {
+      return false;
+    }
+    let path = format!("{name}.conf");
+    previous.sites.contains_key(&path) || previous.streams.contains_key(&path)
   };
   for (name, rule) in prepared {
     if retain(name, rule) {
@@ -2072,9 +2099,7 @@ fn materialize_rebuild(
     }
     if let Some(site) = &rule.site {
       candidate.sites.insert(format!("{name}.conf"), site.clone());
-    } else if (unverified.contains(name)
-      || rule.invalid_dependency.is_some()
-      || rule.omitted_workload)
+    } else if (unverified.contains(name) || !rule.can_retain())
       && let Some(site) = previous
         .sites
         .get(&format!("{name}.conf"))
@@ -2156,8 +2181,8 @@ where
 /// still-declared rules with transient resolution failures. Expected omissions,
 /// such as stopped Cargoes, follow normal callback behavior. Identical candidates
 /// need no transaction or reload; operational failures still request a retry.
-/// A rejected candidate rolls back. Rules with definitively invalid TLS can
-/// then be withdrawn in an independent transaction.
+/// A rejected candidate rolls back. An independent checked transaction then
+/// withdraws superseded forwarding for invalid TLS or confirmed workload omissions.
 pub(crate) async fn rebuild_rules(
   rules: &[(String, ResourceProxyRule)],
   generation: u64,
@@ -2206,7 +2231,7 @@ pub(crate) async fn rebuild_rules(
           result
         })
         .await;
-      if result.is_err() {
+      if let Err(err) = &result {
         let mut invalid = Vec::new();
         for (name, rule) in &prepared_rules {
           if unverified.contains(name)
@@ -2215,12 +2240,14 @@ pub(crate) async fn rebuild_rules(
             if validation_failed {
               retry.insert((*name).to_owned());
             }
-            if rule.invalid_dependency.is_some() || unverified.contains(name) {
+            if unverified.contains(name) || !rule.can_retain() {
               invalid.push(*name);
             }
           }
         }
-        withdraw_invalid_rules(invalid, state).await?;
+        withdraw_invalid_rules(invalid, state)
+          .await
+          .map_err(|withdrawal| withdrawal_error(err, withdrawal))?;
       }
       result
     },
@@ -2252,6 +2279,22 @@ mod tests {
 
   const GENERATION: &str = "0123456789abcdef0123456789abcdef";
   const NEXT_GENERATION: &str = "abcdef0123456789abcdef0123456789";
+
+  #[test]
+  fn failed_safety_withdrawal_reports_both_errors() {
+    let candidate = IoError::invalid_data("nginx -t", "candidate rejected");
+    let source = std::io::Error::from_raw_os_error(libc::EACCES);
+    let withdrawal = IoError::with_context("config fence", source);
+    let reported = withdrawal_error(&candidate, withdrawal);
+    assert_eq!(reported.inner.raw_os_error(), Some(libc::EACCES));
+    let message = reported.to_string();
+    assert!(message.contains("nginx -t: Candidate rejected"));
+    assert!(
+      message.contains(
+        "safety withdrawal failed in config fence: Permission denied"
+      )
+    );
+  }
 
   fn test_state(dir: &str) -> SystemStateRef {
     let (sender, _) = futures::channel::mpsc::unbounded();
@@ -2525,6 +2568,13 @@ mod tests {
       );
       assert!(!candidate.sites.contains_key("deleted.conf"));
       assert!(!candidate.sites.contains_key("deleted-upstream.conf"));
+
+      let first = materialize_rebuild(
+        &prepared,
+        &StoreConfigSnapshot::default(),
+        &BTreeSet::new(),
+      );
+      assert_eq!(first.sites.get("live.conf"), prepared[0].1.site.as_ref());
 
       // Once a target is known to have no serving endpoints, rebuilding
       // must remove it even if another lookup in the same rule needs retry.
@@ -2862,10 +2912,14 @@ mod tests {
     .unwrap();
     // The Destroy event settles the secret lookup. An unusable workload key
     // on the same location must not mask that invalidation.
-    let prepared =
-      prepare_rule("routes", &rule, &test_state("unused"), Some("removed"))
-        .await
-        .unwrap();
+    let state = test_state("unused");
+    state
+      .accepted_rules
+      .lock()
+      .await
+      .pending_secret_deletions
+      .insert("removed".to_owned());
+    let prepared = prepare_rule("routes", &rule, &state).await.unwrap();
     assert!(prepared.invalid_dependency.is_some());
     assert!(prepared.resolution_error.is_none());
     assert!(prepared.files.is_empty());
@@ -2908,7 +2962,7 @@ mod tests {
         }],
       }))
       .unwrap();
-      let prepared = prepare_rule("stream", &rule, &state, None).await.unwrap();
+      let prepared = prepare_rule("stream", &rule, &state).await.unwrap();
       let stream = prepared.stream.unwrap();
       let listeners = stream
         .lines()
@@ -2939,7 +2993,7 @@ mod tests {
       }],
     }))
     .unwrap();
-    let error = prepare_rule("stream", &rule, &state, None)
+    let error = prepare_rule("stream", &rule, &state)
       .await
       .err()
       .expect("UDP with TLS must be rejected before preparing a candidate");

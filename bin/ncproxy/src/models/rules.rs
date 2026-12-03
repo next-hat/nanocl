@@ -45,6 +45,8 @@ pub(crate) struct AcceptedRules {
   /// Changes whenever a declaration or an observed dependency changes.
   pub(crate) generation: u64,
   pub(crate) dependency_epoch: u64,
+  /// Destroy events awaiting reconciliation of every accepted consumer.
+  pub(crate) pending_secret_deletions: BTreeSet<String>,
   pending_proposals: PendingProposals,
   rules: BTreeMap<String, ResourceProxyRule>,
   removed_before_init: BTreeSet<String>,

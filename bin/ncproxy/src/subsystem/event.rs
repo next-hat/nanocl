@@ -114,7 +114,6 @@ async fn update_workload_rules(
   let key = utils::resource::workload_target_key(name, namespace, kind)?;
   refresh_consumers(
     |rule| utils::resource::targets_workload(rule, &key),
-    None,
     state,
     pending,
   )
@@ -123,7 +122,6 @@ async fn update_workload_rules(
 
 async fn refresh_consumers(
   matches: impl Fn(&ResourceProxyRule) -> bool,
-  deleted_secret: Option<&str>,
   state: &SystemStateRef,
   pending: &RefCell<BTreeSet<String>>,
 ) -> IoResult<()> {
@@ -131,7 +129,7 @@ async fn refresh_consumers(
   // unavailable. Reconcile those consumers and retry the inventory separately.
   let inventory = utils::resource::initialize_rules(state).await;
   let consumers = consumer_names(state, matches).await;
-  refresh_rules(consumers, deleted_secret, state, pending).await?;
+  refresh_rules(consumers, state, pending).await?;
   inventory
 }
 
@@ -151,15 +149,13 @@ async fn consumer_names(
 
 async fn refresh_rules(
   names: impl IntoIterator<Item = String>,
-  deleted_secret: Option<&str>,
   state: &SystemStateRef,
   pending: &RefCell<BTreeSet<String>>,
 ) -> IoResult<()> {
   let mut updates = names
     .into_iter()
     .map(|name| async move {
-      let result =
-        utils::resource::refresh_rule(&name, deleted_secret, state).await;
+      let result = utils::resource::refresh_rule(&name, state).await;
       (name, result)
     })
     .collect::<FuturesUnordered<_>>();
@@ -187,7 +183,7 @@ async fn reconcile(
   // Include changes rolled back by nginx, even at startup before any event.
   // Each retry resolves the current accepted declaration and dependencies.
   if result.is_err()
-    && let Err(err) = refresh_rules(names, None, state, pending).await
+    && let Err(err) = refresh_rules(names, state, pending).await
   {
     log::warn!("event::loop: rule refresh failed: {err}");
   }
@@ -251,14 +247,31 @@ async fn on_event(
       let Some(secret) = actor.key.as_deref() else {
         return Ok(());
       };
-      observe_dependency(state).await;
+      let destroyed = action == NativeEventAction::Destroy;
+      let epoch = {
+        let _guard = state.config_lock.lock().await;
+        let mut accepted = state.accepted_rules.lock().await;
+        accepted.dependency_changed();
+        if destroyed {
+          accepted.pending_secret_deletions.insert(secret.to_owned());
+        } else {
+          accepted.pending_secret_deletions.remove(secret);
+        }
+        accepted.dependency_epoch
+      };
       refresh_consumers(
         |rule| utils::resource::tls_secrets(rule).any(|name| name == secret),
-        (action == NativeEventAction::Destroy).then_some(secret),
         state,
         pending,
       )
-      .await
+      .await?;
+      if destroyed {
+        let mut accepted = state.accepted_rules.lock().await;
+        if accepted.dependency_epoch == epoch {
+          accepted.pending_secret_deletions.remove(secret);
+        }
+      }
+      Ok(())
     }
     _ => Ok(()),
   }
