@@ -114,14 +114,14 @@ jobs:
       # Cache Rust
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ inputs.runner || 'ubuntu-24.04' }}-${{ hashFiles('./Cargo.lock') }}
+          key: ${{ inputs.runner || 'ubuntu-24.04' }}-ncproxy-tls-v1-${{ hashFiles('./Cargo.lock') }}
       - name: Build development image
         run: docker buildx build --load --cache-from type=local,src=~/buildx-cache --cache-to type=local,dest=~/buildx-cache -t ghcr.io/next-hat/nanocl-dev:dev -f ./scripts/dev.Dockerfile .
       - name: Test ncproxy TLS reconciliation
         run: |
           docker run --rm --cpus=2 \
-            -e CARGO_BUILD_JOBS=2 -e CARGO_TARGET_DIR=/tmp/target \
-            -e CARGO_PROFILE_TEST_DEBUG=0 -v "$PWD:/project" \
+            -e CARGO_BUILD_JOBS=2 -e CARGO_TARGET_DIR=/project/target \
+            -v "$PWD:/project" \
             -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
             ghcr.io/next-hat/nanocl-dev:dev \
             test --locked -p ncproxy --features test tls_reconciliation -- --test-threads=1

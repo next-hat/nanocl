@@ -182,16 +182,14 @@ async fn reconcile(
   state: &SystemStateRef,
   pending: &RefCell<BTreeSet<String>>,
 ) -> IoResult<()> {
-  let result = utils::resource::rebuild_all_rules(state).await;
-  if result.is_ok() {
-    pending.borrow_mut().clear();
-  } else {
-    // A rejected inventory candidate must not starve independent refreshes.
-    // Retry only their names; look up the current declaration and dependencies.
-    let names = pending.take();
-    if let Err(err) = refresh_rules(names, None, state, pending).await {
-      log::warn!("event::loop: rule refresh failed: {err}");
-    }
+  let mut names = pending.take();
+  let result = utils::resource::rebuild_all_rules(state, &mut names).await;
+  // Include changes rolled back by nginx, even at startup before any event.
+  // Each retry resolves the current accepted declaration and dependencies.
+  if result.is_err()
+    && let Err(err) = refresh_rules(names, None, state, pending).await
+  {
+    log::warn!("event::loop: rule refresh failed: {err}");
   }
   result
 }

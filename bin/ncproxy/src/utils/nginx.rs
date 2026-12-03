@@ -1354,17 +1354,21 @@ pub async fn add_rule(
   rule: &ResourceProxyRule,
   state: &SystemStateRef,
 ) -> IoResult<()> {
-  let (version, mut epoch) = {
+  const MAX_PREPARATIONS: usize = 3;
+  let (proposal, previously_accepted, mut epoch) = {
     let accepted = state.accepted_rules.lock().await;
-    (accepted.proposal_version(name), accepted.dependency_epoch)
+    (
+      accepted.begin_proposal(name),
+      accepted.get(name).is_some(),
+      accepted.dependency_epoch,
+    )
   };
-  let (previously_accepted, _) = version;
-  loop {
+  for _ in 0..MAX_PREPARATIONS {
     let mut prepared = prepare_rule(name, rule, state, None).await?;
     let _guard = state.config_lock.lock().await;
     {
       let accepted = state.accepted_rules.lock().await;
-      if accepted.proposal_version(name) != version {
+      if !proposal.is_current() {
         return Err(IoError::interrupted(
           "Proxy rule",
           "declaration superseded",
@@ -1394,6 +1398,10 @@ pub async fn add_rule(
       .apply(name.to_owned(), rule.clone());
     return Ok(());
   }
+  Err(IoError::interrupted(
+    "Proxy rule",
+    "dependencies kept changing during preparation",
+  ))
 }
 
 pub(crate) async fn add_rule_if_current(
@@ -2095,6 +2103,34 @@ fn materialize_rebuild(
   candidate
 }
 
+/// Identify the accepted rule's changes that a rejected bulk transaction
+/// would roll back, including rotations that leave the nginx text unchanged.
+fn rule_changed_in_rebuild(
+  name: &str,
+  rule: &PreparedRule,
+  previous: &StoreConfigSnapshot,
+  candidate: &StoreConfigSnapshot,
+) -> bool {
+  let path = format!("{name}.conf");
+  previous.sites.get(&path) != candidate.sites.get(&path)
+    || previous.streams.get(&path) != candidate.streams.get(&path)
+    || rule.upstreams.iter().any(|(upstream, kind)| {
+      let path = format!("{}.conf", upstream.key);
+      match kind {
+        NginxRuleKind::Site => {
+          previous.sites.get(&path) != candidate.sites.get(&path)
+        }
+        NginxRuleKind::Stream => {
+          previous.streams.get(&path) != candidate.streams.get(&path)
+        }
+      }
+    })
+    || rule.files.iter().any(|file| {
+      previous.credentials.get(&file.path)
+        != candidate.credentials.get(&file.path)
+    })
+}
+
 async fn finish_rebuild<C>(
   changed: bool,
   commit: C,
@@ -2126,6 +2162,7 @@ pub(crate) async fn rebuild_rules(
   rules: &[(String, ResourceProxyRule)],
   generation: u64,
   state: &SystemStateRef,
+  retry: &mut BTreeSet<String>,
 ) -> IoResult<()> {
   let (prepared_rules, resolution_error) =
     prepare_rebuild(rules, state).await?;
@@ -2160,17 +2197,29 @@ pub(crate) async fn rebuild_rules(
   finish_rebuild(
     changed,
     async {
+      let mut validation_failed = false;
       let result =
         config_transaction(&state.store, &credential_paths, || async {
           state.store.restore_config(&candidate).await?;
-          self::test(&state.store).await
+          let result = self::test(&state.store).await;
+          validation_failed = result.is_err();
+          result
         })
         .await;
       if result.is_err() {
-        let invalid = prepared_rules.iter().filter_map(|(name, rule)| {
-          (rule.invalid_dependency.is_some() || unverified.contains(name))
-            .then_some(*name)
-        });
+        let mut invalid = Vec::new();
+        for (name, rule) in &prepared_rules {
+          if unverified.contains(name)
+            || rule_changed_in_rebuild(name, rule, &previous, &candidate)
+          {
+            if validation_failed {
+              retry.insert((*name).to_owned());
+            }
+            if rule.invalid_dependency.is_some() || unverified.contains(name) {
+              invalid.push(*name);
+            }
+          }
+        }
         withdraw_invalid_rules(invalid, state).await?;
       }
       result
@@ -2707,7 +2756,9 @@ mod tests {
     }
     // Empty preparation performs no I/O; rejecting this generation must happen
     // before touching the deliberately nonexistent store directory.
-    let error = rebuild_rules(&[], generation, &state).await.unwrap_err();
+    let error = rebuild_rules(&[], generation, &state, &mut BTreeSet::new())
+      .await
+      .unwrap_err();
     assert_eq!(error.inner.kind(), std::io::ErrorKind::Interrupted);
     assert_eq!(error.context.as_deref(), Some("Proxy recovery"));
   }

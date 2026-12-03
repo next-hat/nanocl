@@ -779,15 +779,73 @@ pub async fn gen_hsts_config(hsts: Option<Hsts>) -> Option<HstsConfig> {
   Some(config)
 }
 
+fn tls_leaf_certificate(pem: &str) -> IoResult<openssl::x509::X509> {
+  const CERT: &str = "-----BEGIN CERTIFICATE-----";
+  const OLD_CERT: &str = "-----BEGIN X509 CERTIFICATE-----";
+  const TRUSTED: &str = "-----BEGIN TRUSTED CERTIFICATE-----";
+  let first = pem
+    .lines()
+    .map(str::trim_end)
+    .find(|line| matches!(*line, CERT | OLD_CERT | TRUSTED));
+  // nginx reads the leaf using PEM_read_bio_X509_AUX. The Rust binding's
+  // ordinary X509 reader skips the trusted envelope, potentially selecting
+  // the next certificate in the chain. Expose the leaf to its identity check;
+  // nginx receives the original bytes, including any auxiliary trust data.
+  let normalized;
+  let pem = if first == Some(TRUSTED) {
+    normalized = pem.replacen(TRUSTED, CERT, 1).replacen(
+      "-----END TRUSTED CERTIFICATE-----",
+      "-----END CERTIFICATE-----",
+      1,
+    );
+    normalized.as_str()
+  } else {
+    pem
+  };
+  openssl::x509::X509::stack_from_pem(pem.as_bytes())
+    .map_err(|_| {
+      IoError::invalid_input("TLS secret", "Invalid certificate chain")
+    })?
+    .into_iter()
+    .next()
+    .ok_or_else(|| {
+      IoError::invalid_input("TLS secret", "Missing leaf certificate")
+    })
+}
+
 pub async fn prepare_tls_secret(
   name: &str,
   state: &SystemStateRef,
 ) -> IoResult<PreparedSsl> {
   let secret = state.client.inspect_secret(name).await?;
-  let mut ssl_config = serde_json::from_value::<ProxySslConfig>(secret.data)
-    .map_err(|err| {
-      err.map_err_context(|| "Unable to deserialize ProxySslConfig")
-    })?;
+  let mut ssl_config = ntex::rt::spawn_blocking(move || {
+    let config = serde_json::from_value::<ProxySslConfig>(secret.data)
+      .map_err(|err| {
+        err.map_err_context(|| "Unable to deserialize ProxySslConfig")
+      })?;
+    let public_key = tls_leaf_certificate(&config.certificate)?
+      .public_key()
+      .map_err(|_| {
+        IoError::invalid_input("TLS secret", "Missing certificate public key")
+      })?;
+    // nginx has no password source for named keys. Never prompt on stdin.
+    let key = openssl::pkey::PKey::private_key_from_pem_callback(
+      config.certificate_key.as_bytes(),
+      |_| Ok(0),
+    )
+    .map_err(|_| IoError::invalid_input("TLS secret", "Invalid private key"))?;
+    if !public_key.public_eq(&key) {
+      return Err(IoError::invalid_input(
+        "TLS secret",
+        "Certificate and private key do not match",
+      ));
+    }
+    Ok(config)
+  })
+  .await
+  .map_err(|err| {
+    IoError::interrupted("TLS secret validation", &err.to_string())
+  })??;
   let secret_path = format!("{}/secrets/{}", state.store.dir, secret.name);
   let cert_path = format!("{secret_path}.cert");
   let mut files = vec![PreparedFile {
@@ -937,6 +995,29 @@ mod tests {
   };
 
   use super::*;
+
+  #[test]
+  fn tls_reconciliation_recognizes_trusted_leaf_before_ordinary_chain() {
+    let certificate = openssl::x509::X509::from_pem(include_bytes!(
+      "../../../../tests/server.crt"
+    ))
+    .unwrap();
+    let mut der = certificate.to_der().unwrap();
+    // OpenSSL's X509_CERT_AUX sequence containing the serverAuth trust OID.
+    der.extend_from_slice(
+      b"\x30\x0c\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01",
+    );
+    let encoded = openssl::base64::encode_block(&der);
+    let mut trusted = String::from("-----BEGIN TRUSTED CERTIFICATE-----\n");
+    for line in encoded.as_bytes().chunks(64) {
+      trusted.push_str(std::str::from_utf8(line).unwrap());
+      trusted.push('\n');
+    }
+    trusted.push_str("-----END TRUSTED CERTIFICATE-----\n");
+    assert_eq!(tls_leaf_certificate(&trusted).unwrap(), certificate);
+    trusted.push_str(include_str!("../../../../tests/ca.crt"));
+    assert_eq!(tls_leaf_certificate(&trusted).unwrap(), certificate);
+  }
 
   #[test]
   fn cargo_lifecycle_classification_requires_reserved_suffixes() {

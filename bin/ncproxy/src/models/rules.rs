@@ -1,6 +1,41 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::{Arc, Mutex},
+};
 
 use nanocld_client::stubs::proxy::ResourceProxyRule;
+
+#[derive(Default)]
+struct ProposalRevision {
+  revision: u64,
+  active: usize,
+}
+
+type PendingProposals = Arc<Mutex<BTreeMap<String, ProposalRevision>>>;
+
+/// Keep a name's revision only while a PUT can still publish an older result.
+pub(crate) struct RuleProposal<'a> {
+  name: &'a str,
+  revision: u64,
+  pending: PendingProposals,
+}
+
+impl RuleProposal<'_> {
+  pub(crate) fn is_current(&self) -> bool {
+    self.pending.lock().unwrap()[self.name].revision == self.revision
+  }
+}
+
+impl Drop for RuleProposal<'_> {
+  fn drop(&mut self) {
+    let mut pending = self.pending.lock().unwrap();
+    let entry = pending.get_mut(self.name).unwrap();
+    entry.active -= 1;
+    if entry.active == 0 {
+      pending.remove(self.name);
+    }
+  }
+}
 
 /// Declarations accepted by this controller process, before nanocld publishes
 /// their resource revision. Reconnects resolve these declarations again.
@@ -10,8 +45,8 @@ pub(crate) struct AcceptedRules {
   /// Changes whenever a declaration or an observed dependency changes.
   pub(crate) generation: u64,
   pub(crate) dependency_epoch: u64,
-  last_removal: u64,
-  rules: BTreeMap<String, (u64, ResourceProxyRule)>,
+  pending_proposals: PendingProposals,
+  rules: BTreeMap<String, ResourceProxyRule>,
   removed_before_init: BTreeSet<String>,
 }
 
@@ -21,19 +56,28 @@ impl AcceptedRules {
     self.dependency_epoch = self.generation;
   }
 
-  /// Existing names carry their own revision. A removal also fences proposals
-  /// for absent names without keeping a tombstone for every historical rule.
-  pub(crate) fn proposal_version(&self, name: &str) -> (bool, u64) {
-    self
-      .rules
-      .get(name)
-      .map_or((false, self.last_removal), |(version, _)| (true, *version))
+  pub(crate) fn begin_proposal<'a>(&self, name: &'a str) -> RuleProposal<'a> {
+    let mut pending = self.pending_proposals.lock().unwrap();
+    let entry = pending.entry(name.to_owned()).or_default();
+    entry.active += 1;
+    RuleProposal {
+      name,
+      revision: entry.revision,
+      pending: Arc::clone(&self.pending_proposals),
+    }
+  }
+
+  fn supersede_proposals(&self, name: &str) {
+    if let Some(entry) = self.pending_proposals.lock().unwrap().get_mut(name) {
+      entry.revision = self.generation;
+    }
   }
 
   pub(crate) fn apply(&mut self, name: String, rule: ResourceProxyRule) {
     self.removed_before_init.remove(&name);
     self.generation = self.generation.wrapping_add(1);
-    self.rules.insert(name, (self.generation, rule));
+    self.supersede_proposals(&name);
+    self.rules.insert(name, rule);
   }
 
   pub(crate) fn remove(&mut self, name: &str) {
@@ -42,7 +86,7 @@ impl AcceptedRules {
       self.removed_before_init.insert(name.to_owned());
     }
     self.generation = self.generation.wrapping_add(1);
-    self.last_removal = self.generation;
+    self.supersede_proposals(name);
   }
 
   pub(crate) fn initialize(&mut self, rules: Vec<(String, ResourceProxyRule)>) {
@@ -51,9 +95,13 @@ impl AcceptedRules {
     }
     self.generation = self.generation.wrapping_add(1);
     for (name, rule) in rules {
-      if !self.removed_before_init.contains(&name) {
-        self.rules.entry(name).or_insert((self.generation, rule));
+      if self.removed_before_init.contains(&name)
+        || self.rules.contains_key(&name)
+      {
+        continue;
       }
+      self.supersede_proposals(&name);
+      self.rules.insert(name, rule);
     }
     self.removed_before_init.clear();
     self.initialized = true;
@@ -62,7 +110,7 @@ impl AcceptedRules {
   pub(crate) fn iter(
     &self,
   ) -> impl Iterator<Item = (&String, &ResourceProxyRule)> {
-    self.rules.iter().map(|(name, (_, rule))| (name, rule))
+    self.rules.iter()
   }
 
   pub(crate) fn snapshot(&self) -> Vec<(String, ResourceProxyRule)> {
@@ -73,7 +121,7 @@ impl AcceptedRules {
   }
 
   pub(crate) fn get(&self, name: &str) -> Option<&ResourceProxyRule> {
-    self.rules.get(name).map(|(_, rule)| rule)
+    self.rules.get(name)
   }
 }
 
@@ -111,6 +159,25 @@ mod tests {
         serde_json::to_value(expected_rule).unwrap()
       );
     }
+  }
+
+  #[test]
+  fn proposal_revisions_expire_with_the_last_in_flight_put() {
+    let mut rules = AcceptedRules::default();
+    let old = rules.begin_proposal("same");
+    let cancelled = rules.begin_proposal("same");
+    drop(cancelled);
+    rules.remove("other");
+    assert!(old.is_current());
+    rules.initialize(vec![("same".into(), rule(8080))]);
+    assert!(!old.is_current());
+    let current = rules.begin_proposal("same");
+    drop(old);
+    assert!(current.is_current());
+    rules.remove("same");
+    assert!(!current.is_current());
+    drop(current);
+    assert!(rules.pending_proposals.lock().unwrap().is_empty());
   }
 
   #[test]

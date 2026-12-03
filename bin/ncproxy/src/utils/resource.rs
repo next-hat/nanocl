@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use nanocl_error::io::{FromIo, IoError, IoResult};
 
 use nanocld_client::{
@@ -153,13 +155,16 @@ pub(crate) async fn initialize_rules(state: &SystemStateRef) -> IoResult<()> {
   Ok(())
 }
 
-pub(crate) async fn rebuild_all_rules(state: &SystemStateRef) -> IoResult<()> {
+pub(crate) async fn rebuild_all_rules(
+  state: &SystemStateRef,
+  retry: &mut BTreeSet<String>,
+) -> IoResult<()> {
   initialize_rules(state).await?;
   let (generation, rules) = {
     let accepted = state.accepted_rules.lock().await;
     (accepted.generation, accepted.snapshot())
   };
-  super::nginx::rebuild_rules(&rules, generation, state).await
+  super::nginx::rebuild_rules(&rules, generation, state, retry).await
 }
 
 #[cfg(test)]
