@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@novnc/novnc": "1.7.0",
-    "ws": "8.22.0"
+    "ws": "8.23.0"
   },
   "engines": {
     "node": ">=22"
