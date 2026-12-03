@@ -1,9 +1,15 @@
 # Ubuntu 26.04 runner migration
 
-GitHub's [runner-images announcement](https://github.com/actions/runner-images/issues/14748)
-sets the `ubuntu-latest` migration window to October 19–November 19, 2026.
-Tests, E2E, Clippy and Fmt are pinned to `ubuntu-24.04` while compatibility is
-being validated. The required `ubuntu_test` check keeps its existing name.
+Atlas runs Clippy and Fmt on Ubuntu 26.04. Tests and E2E use Ubuntu 24.04
+for their normal runs and Ubuntu 26.04 for the compatibility probe.
+The required `ubuntu_test` check keeps its existing name.
+
+The Linux x64 workers carry `atlas-nanocl`, `atlas-nanocl-public-ci` and
+their Ubuntu version label. Workers available to this public repository
+must isolate each job, including fork contributions, from other jobs and
+from Atlas credentials. Tests and E2E additionally select `nanocl-system-vm`.
+Each job needs its own disposable VM because it installs and restarts the
+system Docker daemon and bind-mounts the checkout into containers.
 
 ## Probe
 
@@ -31,8 +37,8 @@ the experiment changes the runner host, not the VM fixture.
 - Compare failures with the 24.04 Tests and E2E jobs on the same commit. Fix only
   demonstrated host-specific failures; retain the pin if either path fails or
   cannot be run. An unrelated failure is not proof of incompatibility or success.
-- Before lifting the pin, run Clippy and Fmt on 26.04 as well, then deliberately
-  change all four normal jobs to `ubuntu-26.04` in a reviewed migration PR.
+- Before lifting the Tests and E2E pin, confirm that the 26.04 probe, Clippy
+  and Fmt pass, then update the normal Tests and E2E selectors in a migration PR.
 - Rerun normal Tests and E2E after that change. Remove the temporary probe once
   the new host is established. Keep the 24.04 guest fixture unless its own
   migration is being tested separately.

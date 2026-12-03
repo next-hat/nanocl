@@ -21,13 +21,8 @@ jobs:
     name: Clippy
     strategy:
       fail-fast: true
-    # Configure the label only after runner access is restricted to trusted
-    # workflows and refs for this public repository.
-    runs-on: &lint-runner >-
-      ${{ github.repository == 'next-hat/nanocl' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
-          vars.ATLAS_RUNNER_LABEL || 'ubuntu-24.04' }}
+    # Every runner available to this public repository must isolate fork code.
+    runs-on: &lint-runner [self-hosted, linux, x64, atlas-nanocl, atlas-nanocl-public-ci, ubuntu-26.04]
 
     steps:
       - name: Checkout repository code
@@ -36,7 +31,6 @@ jobs:
           persist-credentials: false
 
       - name: Install PostgreSQL development files on Atlas
-        if: runner.environment == 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends libpq-dev
@@ -44,6 +38,7 @@ jobs:
       # Cache Rust
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: atlas-nanocl-ubuntu-26.04
           key: ${{ hashFiles('./Cargo.lock') }}
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
