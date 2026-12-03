@@ -15,7 +15,7 @@ use nanocl_stubs::{
 
 use crate::{
   models::{
-    AcceptedCargoOperation, CargoDb, CargoOperationLease,
+    AcceptedCargoOperation, CargoAdmission, CargoDb, CargoOperationLease,
     CargoReplicaAssignment, CargoReplicaDb, CargoRuntimeContext,
     CargoRuntimeError, EventDb, NodeDb, ObjPsStatusDb, ObjPsStatusUpdate,
     OperationDb, OperationOwner, ProcessDb, RuntimeError, SystemState,
@@ -146,21 +146,6 @@ fn validate_local_action<'a>(
   Ok(())
 }
 
-pub(crate) async fn accept_task<P, F>(
-  key: &str,
-  action: NativeEventAction,
-  state: &SystemState,
-  prepare: P,
-) -> HttpResult<Cargo>
-where
-  P: FnOnce(OperationOwner, CargoOperationLease) -> F + 'static,
-  F: Future<Output = HttpResult<AcceptedCargoOperation>> + 'static,
-{
-  accept_task_with_operation(key, action, state, prepare)
-    .await
-    .map(|(cargo, _)| cargo)
-}
-
 pub(crate) async fn accept_task_with_operation<P, F>(
   key: &str,
   action: NativeEventAction,
@@ -172,8 +157,16 @@ where
   F: Future<Output = HttpResult<AcceptedCargoOperation>> + 'static,
 {
   let phase = action_name(&action)?;
-  let (cargo, operation) =
-    accept_owned(key, phase, action, state, prepare, None, false).await?;
+  let (cargo, operation) = accept_owned(
+    key,
+    phase,
+    action,
+    state,
+    prepare,
+    None,
+    CargoAdmission::Required,
+  )
+  .await?;
   let operation = operation.ok_or_else(|| {
     HttpError::internal_server_error("Cargo mutation returned no operation")
   })?;
@@ -187,15 +180,19 @@ async fn accept_owned<P, F>(
   state: &SystemState,
   prepare: P,
   target: Option<(String, Option<String>)>,
-  allow_unchanged: bool,
+  admission: CargoAdmission,
 ) -> HttpResult<(Cargo, Option<uuid::Uuid>)>
 where
   P: FnOnce(OperationOwner, CargoOperationLease) -> F + 'static,
   F: Future<Output = HttpResult<AcceptedCargoOperation>> + 'static,
 {
-  let guard = utils::container::cargo::lifecycle_lock(key)
-    .try_lock_owned()
-    .map_err(|_| HttpError::conflict("A Cargo lifecycle action is active"))?;
+  let lock = utils::container::cargo::lifecycle_lock(key);
+  let guard = match admission {
+    CargoAdmission::SecretRefresh { .. } => lock.lock_owned().await,
+    _ => lock
+      .try_lock_owned()
+      .map_err(|_| HttpError::conflict("A Cargo lifecycle action is active"))?,
+  };
   let key = key.to_owned();
   let state = state.clone();
   let (reply, response) = tokio::sync::oneshot::channel();
@@ -220,11 +217,10 @@ where
         return;
       }
     };
-    if allow_unchanged
-      && let Some(unchanged) =
-        unchanged_current(&key, phase, incarnation, &state)
-          .await
-          .transpose()
+    if let Some(unchanged) =
+      unchanged_current(&key, phase, admission, incarnation, &state)
+        .await
+        .transpose()
     {
       let cleanup = CargoDb::delete_mutex(&mutex.key, &state).await;
       drop(guard);
@@ -430,14 +426,31 @@ fn unchanged_status_matches(cargo: &Cargo, action: &str) -> bool {
 async fn unchanged_current(
   key: &str,
   action: &str,
+  admission: CargoAdmission,
   incarnation: uuid::Uuid,
   state: &SystemState,
 ) -> HttpResult<Option<Cargo>> {
-  let cargo = CargoDb::transform_read_by_pk(key, &state.inner.pool).await?;
-  if CargoDb::incarnation(key, &state.inner.pool).await? != incarnation {
+  if matches!(admission, CargoAdmission::Required) {
+    return Ok(None);
+  }
+  let row = CargoDb::read_by_pk(key, &state.inner.pool).await?;
+  if row.0.incarnation_key != incarnation {
     return Err(HttpError::conflict(
       "Cargo incarnation changed during admission",
     ));
+  }
+  let cargo = CargoDb::transform(row)?;
+  if let CargoAdmission::SecretRefresh { spec } = admission {
+    // A stop or replacement may have completed while the secret event waited.
+    // The local lifecycle lock and exact distributed mutex now fence admission.
+    if cargo.spec.key != spec {
+      return Err(HttpError::conflict(
+        "Cargo revision changed before secret refresh",
+      ));
+    }
+    return Ok(
+      (cargo.status.wanted != ObjPsStatusKind::Start).then_some(cargo),
+    );
   }
   let operation = OperationDb::current("Cargo", key, &state.inner.pool).await?;
   if operation
@@ -535,7 +548,11 @@ async fn accept_current(
       .map_err(http_error)
     },
     None,
-    matches!(phase, "start" | "stop"),
+    if matches!(phase, "start" | "stop") {
+      CargoAdmission::IfChanged
+    } else {
+      CargoAdmission::Required
+    },
   )
   .await
   .map(|(_, operation)| operation)
@@ -567,34 +584,26 @@ pub(crate) async fn stop_operation(
 }
 
 pub(crate) async fn refresh(
-  key: &str,
-  expected_spec: uuid::Uuid,
+  cargo: &Cargo,
   state: &SystemState,
 ) -> HttpResult<()> {
-  let prepare_key = key.to_owned();
+  let expected = cargo.clone();
   let prepare_state = state.clone();
-  accept_task(
-    key,
+  accept_owned(
+    &cargo.spec.cargo_key,
+    "update",
     NativeEventAction::Updating,
     state,
     move |owner, lease| async move {
-      let cargo =
-        CargoDb::transform_read_by_pk(&prepare_key, &prepare_state.inner.pool)
-          .await?;
-      if cargo.spec.key != expected_spec {
-        return Err(HttpError::conflict(
-          "Cargo revision changed before secret refresh",
-        ));
-      }
       let operation = OperationDb::new(
         &owner,
         "Cargo",
-        &prepare_key,
-        expected_spec,
+        &expected.spec.cargo_key,
+        expected.spec.key,
         "update",
       );
       CargoDb::accept_operation(
-        &cargo,
+        &expected,
         None,
         operation,
         lease,
@@ -602,6 +611,10 @@ pub(crate) async fn refresh(
       )
       .await
       .map_err(http_error)
+    },
+    None,
+    CargoAdmission::SecretRefresh {
+      spec: cargo.spec.key,
     },
   )
   .await
@@ -655,7 +668,7 @@ pub(crate) async fn process_action(
       .map_err(http_error)
     },
     Some((id.to_owned(), signal.map(str::to_owned))),
-    false,
+    CargoAdmission::Required,
   )
   .await
   .map(|_| ())
@@ -900,6 +913,8 @@ fn operation_failure_diagnostic(
   match error.context() {
     Some("CargoCompiler") => "Unable to compile the Cargo container configuration",
     Some("CargoRuntime") => "Unable to prepare the Cargo runtime configuration",
+    Some("Secret" | "CargoSecrets") => "Invalid secret data for the Cargo",
+    Some("CargoSecretMaterialization") => "Unable to verify or replace the Cargo container's secret configuration",
     Some("CreateTlsSecrets") => "Unable to prepare TLS secrets for the Cargo",
     _ => "Accepted Cargo operation failed; inspect the observed runtime before retrying",
   }
@@ -1509,6 +1524,14 @@ mod tests {
       ),
     );
     assert!(!pending.contains(&diagnostic));
+
+    for context in ["Secret", "CargoSecrets"] {
+      let invalid = IoError::invalid_data(context, "secret value=private");
+      assert_eq!(
+        operation_failure_diagnostic(&invalid, None),
+        "Invalid secret data for the Cargo"
+      );
+    }
 
     for error in [
       IoError::invalid_data("Secret", "secret value=private"),

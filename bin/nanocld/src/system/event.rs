@@ -110,12 +110,7 @@ async fn update(
             .task_manager
             .wait_task(&format!("Cargo@{}", cargo.spec.cargo_key))
             .await;
-          if let Err(error) = crate::tasks::cargo::refresh(
-            &cargo.spec.cargo_key,
-            cargo.spec.key,
-            &state,
-          )
-          .await
+          if let Err(error) = crate::tasks::cargo::refresh(&cargo, &state).await
           {
             log::warn!(
               "unable to refresh Cargo {} after secret change: {error}",
@@ -315,8 +310,10 @@ mod tests {
     cargo.spec.containers[0].image_pull_secret = Some("registry".to_owned());
     cargo.spec.init_containers = vec![container("migrate")];
     cargo.spec.init_containers[0].secrets = vec!["init-env".to_owned()];
+    cargo.spec.init_containers[0].image_pull_secret =
+      Some("init-registry".to_owned());
 
-    for key in ["shared", "app-env", "registry", "init-env"] {
+    for key in ["shared", "app-env", "registry", "init-env", "init-registry"] {
       assert!(cargo_references_secret(&cargo, key));
     }
     assert!(!cargo_references_secret(&cargo, "unrelated"));

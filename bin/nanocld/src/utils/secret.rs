@@ -12,7 +12,7 @@ use nanocl_stubs::{
 use tokio::fs;
 
 use crate::{
-  models::{SecretDb, SystemState},
+  models::{ResolvedSecrets, SecretDb, SystemState},
   repositories::generic::*,
 };
 
@@ -78,13 +78,7 @@ async fn write_secret_file(
   Ok(())
 }
 
-#[derive(Default)]
-struct ResolvedSecrets {
-  env: Vec<String>,
-  tls: Vec<(String, ProxySslConfig)>,
-}
-
-fn env_name(value: &str) -> &str {
+pub(crate) fn env_name(value: &str) -> &str {
   value.split_once('=').map_or(value, |(name, _)| name)
 }
 
@@ -135,7 +129,7 @@ fn overlay_env(
   }
 }
 
-async fn resolve_secrets(
+pub(crate) async fn resolve_secrets(
   secrets: &Option<Vec<String>>,
   state: &SystemState,
 ) -> IoResult<ResolvedSecrets> {
@@ -167,7 +161,10 @@ async fn resolve_secrets(
       .ok_or_else(|| missing_secret_reference(name))?;
     match secret.kind.as_str() {
       "nanocl.io/env" => {
-        let values = serde_json::from_value::<Vec<String>>(secret.data)?;
+        let values = serde_json::from_value::<Vec<String>>(secret.data)
+          .map_err(|_| {
+            IoError::invalid_data("Secret", "Invalid environment secret data")
+          })?;
         let mut names = HashSet::new();
         for value in values {
           let variable = env_name(&value);
@@ -186,7 +183,9 @@ async fn resolve_secrets(
         validate_secret_path_component(&secret.name)?;
         resolved.tls.push((
           secret.name,
-          serde_json::from_value::<ProxySslConfig>(secret.data)?,
+          serde_json::from_value::<ProxySslConfig>(secret.data).map_err(
+            |_| IoError::invalid_data("Secret", "Invalid TLS secret data"),
+          )?,
         ));
       }
       kind => {
@@ -198,16 +197,6 @@ async fn resolve_secrets(
     }
   }
   Ok(resolved)
-}
-
-/// Validate that every referenced secret exists, has a supported kind, and can
-/// be decoded without materializing files or changing a running container's
-/// secret view.
-pub async fn validate_tls_secrets(
-  secrets: &Option<Vec<String>>,
-  state: &SystemState,
-) -> IoResult<()> {
-  resolve_secrets(secrets, state).await.map(|_| ())
 }
 
 /// Transform and optional vector of secrets to a vector of envs from the database
@@ -227,11 +216,19 @@ pub async fn create_tls_secrets(
   secrets: &Option<Vec<String>>,
   state: &SystemState,
 ) -> IoResult<String> {
+  let resolved = resolve_secrets(secrets, state).await?;
+  write_tls_secrets(key, kind, resolved.tls, state).await
+}
+
+pub(crate) async fn write_tls_secrets(
+  key: &str,
+  kind: &ProcessKind,
+  tls: Vec<(String, ProxySslConfig)>,
+  state: &SystemState,
+) -> IoResult<String> {
   let secret_dir =
     prepare_secret_directory(&state.inner.config.state_dir, kind, key).await?;
-  resolve_secrets(secrets, state)
-    .await?
-    .tls
+  tls
     .into_iter()
     .map(|(name, tls)| {
       let secrets_dir = secret_dir.clone();

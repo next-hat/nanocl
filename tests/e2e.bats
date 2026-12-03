@@ -318,7 +318,7 @@ create_secret_refresh_cargo() {
   # This tag only exists on the runner. A forced pull would fail.
   docker image inspect alpine:latest >/dev/null 2>&1 || docker pull alpine:latest
   docker image tag alpine:latest localhost/e2e-secret-refresh:local
-  nanocl secret create e2e-shared-env env SHARED=v1
+  nanocl secret create e2e-shared-env env SHARED=v1 RETIRED=v1
   nanocl secret create e2e-app-tls tls --certificate cert-v1 --certificate-key key-v1
   nanocl secret create e2e-init-env env INIT_INPUT=v1
   nanocl secret create e2e-app-pull container-registry fixture app-v1
@@ -430,6 +430,8 @@ assert_no_secret_refresh_starts() {
   nanocl cargo start "$key"
   app="$(running_cargo_container "$key" app app)"
   [ "$(docker exec "$app" printenv SHARED)" = v3 ]
+  run docker exec "$app" printenv RETIRED
+  [ "$status" -eq 1 ]
   [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.crt)" = cert-v3 ]
   [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.key)" = key-v3 ]
   [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.ca)" = ca-v3 ]

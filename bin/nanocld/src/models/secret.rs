@@ -7,6 +7,13 @@ use nanocl_stubs::secret::{Secret, SecretPartial, SecretUpdate};
 
 use crate::schema::secrets;
 
+/// Environment and TLS material read together from one secret query.
+#[derive(Default)]
+pub(crate) struct ResolvedSecrets {
+  pub(crate) env: Vec<String>,
+  pub(crate) tls: Vec<(String, nanocl_stubs::proxy::ProxySslConfig)>,
+}
+
 /// This structure represent the secret in the database.
 /// A secret is a key/value pair that can be used by the user to store
 /// sensitive data. It is stored as a json object in the database.

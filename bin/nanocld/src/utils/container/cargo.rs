@@ -30,7 +30,7 @@ use crate::{
     CargoReplicaProcessDb, CargoReplicaProcessRole, CargoRuntimeContext,
     CargoRuntimeError, CompileDeclaredOpts, EnsureExistingSlotOpts,
     NewCargoReplicaProcessDb, NodeDb, ObjPsStatusDb, ObjPsStatusUpdate,
-    ProcessDb, ProcessUpdateDb, RuntimeError, SystemState,
+    ProcessDb, ProcessUpdateDb, ResolvedSecrets, RuntimeError, SystemState,
   },
   repositories::generic::*,
   utils,
@@ -53,6 +53,7 @@ mod replacement;
 mod restart;
 #[cfg(test)]
 pub(crate) mod rollback_fault;
+mod secrets;
 
 pub(crate) use lifecycle::{
   ensure_current, lifecycle_lock, observe, process_action,
@@ -195,14 +196,14 @@ fn overlay_environment(base: Vec<String>, overlay: Vec<String>) -> Vec<String> {
   values
 }
 
-async fn validated_secret_env(
+async fn validated_secrets(
   cargo: &Cargo,
   declared: &ContainerSpec,
   state: &SystemState,
-) -> IoResult<(Option<Vec<String>>, Vec<String>)> {
+) -> IoResult<ResolvedSecrets> {
   let secrets = Some(effective_secret_refs(cargo, declared));
-  let secret_env = utils::secret::load_env_secrets(&secrets, state).await?;
-  if let Some(variable) = secret_env.iter().find_map(|value| {
+  let resolved = utils::secret::resolve_secrets(&secrets, state).await?;
+  if let Some(variable) = resolved.env.iter().find_map(|value| {
     let variable = value.split_once('=').map_or(value.as_str(), |item| item.0);
     variable.starts_with("NANOCL_").then_some(variable)
   }) {
@@ -214,8 +215,7 @@ async fn validated_secret_env(
       ),
     ));
   }
-  utils::secret::validate_tls_secrets(&secrets, state).await?;
-  Ok((secrets, secret_env))
+  Ok(resolved)
 }
 
 async fn inject_secrets(
@@ -227,10 +227,9 @@ async fn inject_secrets(
   mut config: DockerConfig,
   state: &SystemState,
 ) -> IoResult<DockerConfig> {
-  let (secrets, secret_env) =
-    validated_secret_env(cargo, declared, state).await?;
+  let resolved = validated_secrets(cargo, declared, state).await?;
   config.env = Some(overlay_environment(
-    secret_env,
+    resolved.env,
     config.env.take().unwrap_or_default(),
   ));
 
@@ -242,16 +241,16 @@ async fn inject_secrets(
     role,
     runtime_path_component(&declared.name)
   );
-  let secret_dir = utils::secret::create_tls_secrets(
+  let secret_dir = utils::secret::write_tls_secrets(
     &secret_key,
     &ProcessKind::Cargo,
-    &secrets,
+    resolved.tls,
     state,
   )
   .await?;
   let mut host_config = config.host_config.take().unwrap_or_default();
   let mut binds = host_config.binds.take().unwrap_or_default();
-  binds.push(format!("{secret_dir}:/opt/nanocl.io/secrets:ro"));
+  binds.push(format!("{secret_dir}{}", secrets::SECRET_BIND_SUFFIX));
   host_config.binds = Some(binds);
   config.host_config = Some(host_config);
   Ok(config)
@@ -475,7 +474,7 @@ async fn preflight_replica(
       &gateway,
       state,
     )?;
-    validated_secret_env(cargo, declared, state).await?;
+    validated_secrets(cargo, declared, state).await?;
   }
   for declared in &cargo.spec.containers {
     let _ = compile_declared_base(
@@ -487,7 +486,7 @@ async fn preflight_replica(
       &gateway,
       state,
     )?;
-    validated_secret_env(cargo, declared, state).await?;
+    validated_secrets(cargo, declared, state).await?;
   }
   Ok(())
 }
@@ -891,26 +890,36 @@ async fn ensure_existing_slot(
     container_name,
     essential,
     config,
+    uses_runtime_secrets,
     state,
   } = opts;
-  let process = match mapped_process(&mapping, state).await? {
-    Some(process) => {
-      let identity = process_identity(&process)?;
-      if identity.replica_key != task.key
-        || identity.ordinal != task.ordinal
-        || identity.role != role
-        || identity.container_name != container_name
-      {
-        return Err(IoError::other(
-          "CargoRuntimeIdentity",
-          &format!(
-            "Cargo mapping {} does not match attached process {} identity",
-            mapping.key, process.key
-          ),
-        ));
-      }
-      process
+  let mut existing = mapped_process(&mapping, state).await?;
+  if let Some(process) = &existing {
+    let identity = process_identity(process)?;
+    if identity.replica_key != task.key
+      || identity.ordinal != task.ordinal
+      || identity.role != role
+      || identity.container_name != container_name
+    {
+      return Err(IoError::other(
+        "CargoRuntimeIdentity",
+        &format!(
+          "Cargo mapping {} does not match attached process {} identity",
+          mapping.key, process.key
+        ),
+      ));
     }
+    if uses_runtime_secrets
+      && !secrets::can_reuse(&process.key, config, state).await?
+    {
+      // Docker refuses non-forced removal of an active container. Running
+      // generations are replaced only by the owned update/rollback path.
+      lifecycle::delete_instance(&process.key, None, state).await?;
+      existing = None;
+    }
+  }
+  let process = match existing {
+    Some(process) => process,
     None => {
       let process =
         create_process(cargo, task, role, container_name, config, false, state)
@@ -958,6 +967,7 @@ async fn reconcile_replica(
       container_name: SANDBOX_LOGICAL_NAME,
       essential: true,
       config: &config,
+      uses_runtime_secrets: false,
       state,
     })
     .await?;
@@ -1000,6 +1010,8 @@ async fn reconcile_replica(
       container_name: &declared.name,
       essential: declared.essential,
       config: &config,
+      uses_runtime_secrets: !cargo.spec.secrets.is_empty()
+        || !declared.secrets.is_empty(),
       state,
     })
     .await?;

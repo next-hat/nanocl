@@ -57,6 +57,8 @@ pub(super) async fn reconcile_containers(
       container_name: &declared.name,
       essential: true,
       config: &config,
+      uses_runtime_secrets: !cargo.spec.secrets.is_empty()
+        || !declared.secrets.is_empty(),
       state,
     })
     .await?;

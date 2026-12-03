@@ -36,6 +36,12 @@ pub(crate) struct AcceptedCargoOperation {
   pub operation: super::OperationDb,
 }
 
+pub(crate) enum CargoAdmission {
+  Required,
+  IfChanged,
+  SecretRefresh { spec: uuid::Uuid },
+}
+
 /// Versioned node observation carried in the existing HTTP error message.
 /// It is never authoritative for operation settlement.
 #[derive(serde::Serialize, serde::Deserialize)]
