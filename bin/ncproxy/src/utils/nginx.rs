@@ -1797,8 +1797,8 @@ async fn render_rule(
         for location in &http_rule.locations {
           match &location.target {
             LocationTarget::Upstream(upstream) => {
-              // Keep this path reserved even when it cannot forward. Dropping
-              // a specific TLS location could expose a broader HTTP route.
+              // Keep failed locations from falling through to a broader route
+              // when another dependency change requires a partial commit.
               let unavailable = || LocationTemplate {
                 path: location.path.clone(),
                 unavailable: true,
@@ -1811,10 +1811,11 @@ async fn render_rule(
                       "Unable to resolve upstream {} for {name}: {err}",
                       upstream.key
                     );
-                    if !record_resolution_error(err, resolution_error) {
+                    let retry = record_resolution_error(err, resolution_error);
+                    if !retry {
                       *omitted_workload = true;
                     }
-                    if !hide_upstream && upstream.ssl.is_some() {
+                    if !hide_upstream && (retry || upstream.ssl.is_some()) {
                       locations.push(unavailable());
                     }
                     continue;

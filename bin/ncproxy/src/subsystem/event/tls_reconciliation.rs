@@ -203,9 +203,9 @@ fn event(action: NativeEventAction, key: &str) -> Event {
   })).unwrap()
 }
 
-fn assert_closed(site: &str) {
+fn assert_closed(site: &str, path: &str) {
   let location = site
-    .split_once("location /private {")
+    .split_once(&format!("location {path} {{"))
     .unwrap()
     .1
     .split_once('}')
@@ -275,7 +275,7 @@ async fn nested_secret_lifecycle_and_validation_rollback() {
   on_event(&event(NativeEventAction::Update, "origin"), state)
     .await
     .unwrap();
-  assert_closed(&fixture.site());
+  assert_closed(&fixture.site(), "/private");
   fixture.secret(&first);
   on_event(&event(NativeEventAction::Create, "origin"), state)
     .await
@@ -304,9 +304,9 @@ async fn nested_secret_lifecycle_and_validation_rollback() {
       .await
       .is_err()
   );
-  assert_closed(&fixture.site());
+  assert_closed(&fixture.site(), "/private");
   assert!(resource::rebuild_all_rules(state).await.is_err());
-  assert_closed(&fixture.site());
+  assert_closed(&fixture.site(), "/private");
 }
 
 #[ntex::test]
@@ -416,7 +416,7 @@ async fn upgrade_does_not_retain_unverified_legacy_site_on_tls_lookup_failure()
     let result = if rebuild {
       resource::rebuild_all_rules(state).await
     } else {
-      resource::refresh_rule("routing", &rule, state).await
+      resource::refresh_rule("routing", &rule, None, state).await
     };
     assert!(result.is_err());
     let denied = fixture.site();
@@ -613,10 +613,18 @@ async fn stopped_or_empty_workloads_expire_even_with_an_unavailable_sibling() {
     let result = if rebuild {
       resource::rebuild_all_rules(state).await
     } else {
-      resource::refresh_rule("routing", &plain, state).await
+      // The rule callback has succeeded but the daemon has not published a
+      // Resource. This event must still find its consumer in the accepted rules.
+      let mut stop = event(NativeEventAction::Stop, "global.origin");
+      let actor = stop.actor.as_mut().unwrap();
+      actor.kind = EventActorKind::Vm;
+      actor.attributes = Some(json!({"Name":"origin", "Namespace":"global"}));
+      on_event(&stop, state).await
     };
     assert!(result.is_err());
-    assert!(!fixture.site().contains("global.origin-8443-vm"));
+    let site = fixture.site();
+    assert!(!site.contains("global.origin-8443-vm"));
+    assert_closed(&site, "/other");
     // The omission alone completes without retrying when the sibling returns.
     fixture.reply(OTHER, StatusCode::OK, other.clone());
     resource::rebuild_all_rules(state).await.unwrap();

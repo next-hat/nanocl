@@ -1,18 +1,19 @@
-use futures::{StreamExt, stream::FuturesUnordered};
 use nanocl_error::io::{FromIo, IoError, IoResult};
 
 use nanocld_client::{
   NanocldClient,
   stubs::{
     generic::{GenericClause, GenericFilter},
-    proxy::{LocationTarget, ProxyRule, ProxySsl, ResourceProxyRule},
+    proxy::{
+      LocationTarget, ProxyRule, ProxySsl, ResourceProxyRule, StreamTarget,
+    },
     resource::{Resource, ResourcePartial},
   },
 };
 
 use crate::{models::SystemStateRef, vars};
 
-fn workload_target_key(
+pub(crate) fn workload_target_key(
   name: &str,
   namespace: &str,
   kind: &str,
@@ -78,55 +79,15 @@ pub(crate) fn tls_secrets(
   })
 }
 
-async fn list_by_workload(
-  name: &str,
-  namespace: Option<String>,
-  kind: &str,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  let namespace = namespace.unwrap_or("global".into());
-  let target_key = workload_target_key(name, &namespace, kind)?;
-  let filter = GenericFilter::new()
-  .r#where("kind", GenericClause::Eq(vars::RULE_KEY.to_owned()))
-  .r#where(
-    "data",
-    GenericClause::Contains(
-      serde_json::json!({ "Rules": [ { "Locations": [ { "Target": { "Key": target_key } } ] }  ] }),
-    ),
-  );
-  let http_resources =
-    client.list_resource(Some(&filter)).await.map_err(|err| {
-      err.map_err_context(|| "Unable to list resources from nanocl daemon")
-    })?;
-  let filter = GenericFilter::new()
-  .r#where("kind", GenericClause::Eq(vars::RULE_KEY.to_owned()))
-  .r#where(
-    "data",
-    GenericClause::Contains(
-      serde_json::json!({ "Rules": [ {  "Target": { "Key": target_key } } ] }),
-    ),
-  );
-  let stream_resources =
-    client.list_resource(Some(&filter)).await.map_err(|err| {
-      err.map_err_context(|| "Unable to list resources from nanocl daemon")
-    })?;
-  Ok(http_resources.into_iter().chain(stream_resources).collect())
-}
-
-pub(crate) async fn list_by_cargo(
-  name: &str,
-  namespace: Option<String>,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  list_by_workload(name, namespace, "c", client).await
-}
-
-pub(crate) async fn list_by_vm(
-  name: &str,
-  namespace: Option<String>,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  list_by_workload(name, namespace, "v", client).await
+pub(crate) fn targets_workload(rule: &ResourceProxyRule, key: &str) -> bool {
+  rule.rules.iter().any(|entry| match entry {
+    ProxyRule::Http(http) => http.locations.iter().any(|location| {
+      matches!(&location.target, LocationTarget::Upstream(target) if target.key == key)
+    }),
+    ProxyRule::Stream(stream) => {
+      matches!(&stream.target, StreamTarget::Upstream(target) if target.key == key)
+    }
+  })
 }
 
 pub(crate) fn serialize(
@@ -139,35 +100,7 @@ pub(crate) fn serialize(
   Ok(resource)
 }
 
-pub(crate) async fn update_rules(
-  resources: &[Resource],
-  state: &SystemStateRef,
-) -> IoResult<()> {
-  resources
-    .iter()
-    .map(|resource| async move {
-      let resource: ResourcePartial = resource.clone().into();
-      let rule = serialize(&resource.data)?;
-      refresh_rule(&resource.name, &rule, state).await?;
-      Ok::<_, IoError>(())
-    })
-    .collect::<FuturesUnordered<_>>()
-    .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, IoError>>()?;
-  Ok(())
-}
-
 pub(crate) async fn refresh_rule(
-  name: &str,
-  rule: &ResourceProxyRule,
-  state: &SystemStateRef,
-) -> IoResult<()> {
-  refresh_rule_for_secret(name, rule, None, state).await
-}
-
-pub(crate) async fn refresh_rule_for_secret(
   name: &str,
   rule: &ResourceProxyRule,
   mut deleted_secret: Option<&str>,
@@ -232,7 +165,24 @@ pub(crate) async fn rebuild_all_rules(state: &SystemStateRef) -> IoResult<()> {
 
 #[cfg(test)]
 mod tests {
-  use super::workload_target_key;
+  use super::{targets_workload, workload_target_key};
+
+  #[test]
+  fn workload_events_match_accepted_http_and_stream_targets() {
+    let rule = serde_json::from_value(serde_json::json!({"Rules": [
+      {"Network": "All", "Locations": [
+        {"Path": "/", "Target": {"Key": "global.api.c", "Port": 8080}},
+        {"Path": "/literal", "Target": {"Url": "http://global.other.c"}}
+      ]},
+      {"Protocol": "Tcp", "Port": 443, "Network": "Local",
+       "Target": {"Key": "private.database.v", "Port": 443}}
+    ]}))
+    .unwrap();
+    assert!(targets_workload(&rule, "global.api.c"));
+    assert!(targets_workload(&rule, "private.database.v"));
+    assert!(!targets_workload(&rule, "private.api.c"));
+    assert!(!targets_workload(&rule, "global.other.c"));
+  }
 
   #[test]
   fn workload_target_keys_use_the_expected_kind_suffix() {

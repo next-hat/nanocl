@@ -13,6 +13,7 @@ use nanocl_utils::versioning;
 use nanocld_client::{
   NanocldClient,
   stubs::{
+    proxy::ResourceProxyRule,
     resource_kind::{ResourceKindPartial, ResourceKindSpec},
     system::Event,
     system::{EventActorKind, EventKind, NativeEventAction},
@@ -87,37 +88,24 @@ async fn observe_dependency(state: &SystemStateRef) {
   state.accepted_rules.lock().await.dependency_changed();
 }
 
-async fn update_cargo_rule(
+async fn update_workload_rules(
   name: &str,
   namespace: &str,
+  kind: &str,
   state: &SystemStateRef,
 ) -> IoResult<()> {
-  let resources = utils::resource::list_by_cargo(
-    name,
-    Some(namespace.to_owned()),
-    &state.client,
+  let key = utils::resource::workload_target_key(name, namespace, kind)?;
+  refresh_consumers(
+    |rule| utils::resource::targets_workload(rule, &key),
+    None,
+    state,
   )
-  .await?;
-  utils::resource::update_rules(&resources, state).await
+  .await
 }
 
-async fn update_vm_rule(
-  name: &str,
-  namespace: &str,
-  state: &SystemStateRef,
-) -> IoResult<()> {
-  let resources = utils::resource::list_by_vm(
-    name,
-    Some(namespace.to_owned()),
-    &state.client,
-  )
-  .await?;
-  utils::resource::update_rules(&resources, state).await
-}
-
-async fn update_secret_rules(
-  secret: &str,
-  deleted: bool,
+async fn refresh_consumers(
+  matches: impl Fn(&ResourceProxyRule) -> bool,
+  deleted_secret: Option<&str>,
   state: &SystemStateRef,
 ) -> IoResult<()> {
   // Callbacks can have accepted rules even while the initial inventory is
@@ -128,20 +116,13 @@ async fn update_secret_rules(
     .lock()
     .await
     .iter()
-    .filter(|(_, rule)| {
-      utils::resource::tls_secrets(rule).any(|name| name == secret)
-    })
+    .filter(|(_, rule)| matches(rule))
     .map(|(name, rule)| (name.clone(), rule.clone()))
     .collect::<Vec<_>>();
   let results = consumers
     .iter()
     .map(|(name, rule)| {
-      utils::resource::refresh_rule_for_secret(
-        name,
-        rule,
-        deleted.then_some(secret),
-        state,
-      )
+      utils::resource::refresh_rule(name, rule, deleted_secret, state)
     })
     .collect::<FuturesUnordered<_>>()
     .collect::<Vec<_>>()
@@ -170,7 +151,7 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
       if cargo_event_should_refresh_route(&name, &namespace, &action, state)
         .await?
       {
-        update_cargo_rule(&name, &namespace, state).await?;
+        update_workload_rules(&name, &namespace, "c", state).await?;
       }
       Ok(())
     }
@@ -185,7 +166,7 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
     | (EventActorKind::Cargo, NativeEventAction::Destroy) => {
       observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      update_cargo_rule(&name, &namespace, state).await
+      update_workload_rules(&name, &namespace, "c", state).await
     }
     (EventActorKind::Vm, NativeEventAction::Start)
     | (EventActorKind::Vm, NativeEventAction::Update)
@@ -193,7 +174,7 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
     | (EventActorKind::Vm, NativeEventAction::Destroy) => {
       observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      update_vm_rule(&name, &namespace, state).await
+      update_workload_rules(&name, &namespace, "v", state).await
     }
     (
       EventActorKind::Secret,
@@ -205,8 +186,12 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
         return Ok(());
       };
       observe_dependency(state).await;
-      update_secret_rules(secret, action == NativeEventAction::Destroy, state)
-        .await
+      refresh_consumers(
+        |rule| utils::resource::tls_secrets(rule).any(|name| name == secret),
+        (action == NativeEventAction::Destroy).then_some(secret),
+        state,
+      )
+      .await
     }
     _ => Ok(()),
   }
