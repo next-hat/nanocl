@@ -9,6 +9,9 @@ on:
     branches: ["nightly"]
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/nightly' }}
@@ -18,11 +21,25 @@ jobs:
     name: Clippy
     strategy:
       fail-fast: true
-    runs-on: ubuntu-24.04
+    # Configure the label only after runner access is restricted to trusted
+    # workflows and refs for this public repository.
+    runs-on: &lint-runner >-
+      ${{ github.repository == 'next-hat/nanocl' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          vars.ATLAS_RUNNER_LABEL || 'ubuntu-24.04' }}
 
     steps:
       - name: Checkout repository code
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install PostgreSQL development files on Atlas
+        if: runner.environment == 'self-hosted'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libpq-dev
 
       # Cache Rust
       - uses: Swatinem/rust-cache@v2
@@ -42,10 +59,12 @@ jobs:
 
   fmt:
     name: Fmt
-    runs-on: ubuntu-24.04
+    runs-on: *lint-runner
 
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: 1.99.0
