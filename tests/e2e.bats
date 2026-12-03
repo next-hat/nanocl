@@ -138,8 +138,26 @@ assert_no_cargo_role_containers() {
   return 1
 }
 
+cleanup_secret_refresh_fixture() {
+  local fixture="$1" deadline=$((SECONDS + 60)) image
+  # A previous interrupted run can still own the Cargo during rollout.
+  until timeout 30s nanocl cargo rm -yf "global.$fixture" >/dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 1
+  done
+  nanocl secret rm -y "$fixture-shared-env" "$fixture-app-tls" "$fixture-init-env" \
+    "$fixture-app-pull" "$fixture-init-pull" >/dev/null || return 1
+  for image in "localhost/$fixture:app" "localhost/$fixture:init"; do
+    if docker image inspect "$image" >/dev/null 2>&1; then
+      docker image rm "$image" >/dev/null || return 1
+    fi
+  done
+}
+
 setup_file() {
   cleanup_nanocl_artifacts
+  cleanup_secret_refresh_fixture e2e-secret-stopped
+  cleanup_secret_refresh_fixture e2e-secret-never-started
 }
 
 wait_unix_health() {
@@ -228,10 +246,7 @@ teardown() {
     fi
   fi
   if [ -n "${secret_fixture:-}" ]; then
-    nanocl cargo rm -yf "$E2E_DIAGNOSTIC_CARGO" >/dev/null 2>&1 || true
-    nanocl secret rm -y "$secret_fixture-shared-env" "$secret_fixture-app-tls" "$secret_fixture-init-env" \
-      "$secret_fixture-app-pull" "$secret_fixture-init-pull" >/dev/null 2>&1 || true
-    docker image rm "localhost/$secret_fixture:app" "localhost/$secret_fixture:init" >/dev/null 2>&1 || true
+    cleanup_secret_refresh_fixture "$secret_fixture" || recovery_failed=1
   fi
   cleanup_nanocl_artifacts
   [ "$recovery_failed" -eq 0 ]
@@ -313,6 +328,16 @@ teardown_file() {
   [ "$status" -eq 0 ]
 }
 
+build_secret_refresh_init_image() {
+  # Use the engine's local base and a distinct image configuration so removing
+  # this init image by ID cannot remove the application or shared Alpine image.
+  docker buildx build --builder default --pull=false --provenance=false --load \
+    --tag "localhost/$secret_fixture:init" - <<DOCKERFILE
+FROM localhost/$secret_fixture:app
+LABEL nanocl.test.init="$secret_fixture"
+DOCKERFILE
+}
+
 create_secret_refresh_cargo() {
   secret_fixture="e2e-secret-$1"
   E2E_DIAGNOSTIC_CARGO="global.$secret_fixture"
@@ -320,7 +345,7 @@ create_secret_refresh_cargo() {
   # This tag only exists on the runner. A forced pull would fail.
   docker image inspect alpine:latest >/dev/null 2>&1 || docker pull alpine:latest
   docker image tag alpine:latest "localhost/$secret_fixture:app"
-  docker image tag alpine:latest "localhost/$secret_fixture:init"
+  build_secret_refresh_init_image
   nanocl secret create "$secret_fixture-shared-env" env SHARED=v1 RETIRED=v1
   nanocl secret create "$secret_fixture-app-tls" tls --certificate cert-v1 --certificate-key key-v1
   nanocl secret create "$secret_fixture-init-env" env INIT_INPUT=v1
@@ -390,7 +415,7 @@ assert_no_secret_refresh_starts() {
 @test "secret rotation keeps a stopped Cargo down and materializes current secrets after daemon restart" {
   [ "${NANOCL_E2E_DOCKER_RESTART:-0}" = "1" ] || skip "requires a disposable daemon"
   create_secret_refresh_cargo stopped
-  local key="$E2E_DIAGNOSTIC_CARGO" app init init_start since rotated version
+  local key="$E2E_DIAGNOSTIC_CARGO" app init init_start init_image since rotated version
   nanocl cargo start "$key"
   app="$(running_cargo_container "$key" app app)"
   init="$(secret_refresh_init_id)"
@@ -399,6 +424,12 @@ assert_no_secret_refresh_starts() {
   running_cargo_container "$key" sandbox _sandbox >/dev/null
 
   nanocl cargo stop "$key"
+  init_image="$(docker image inspect --format '{{.Id}}' "localhost/$secret_fixture:init")"
+  [ "$init_image" != "$(docker image inspect --format '{{.Id}}' "localhost/$secret_fixture:app")" ]
+  docker image rm --force --no-prune "$init_image"
+  run docker image inspect "localhost/$secret_fixture:init"
+  [ "$status" -ne 0 ]
+  # An unchanged, completed Never init needs no image for this start.
   nanocl cargo start "$key"
   [ "$(running_cargo_container "$key" app app)" = "$app" ]
   [ "$(secret_refresh_init_id)" = "$init" ]
@@ -429,15 +460,13 @@ assert_no_secret_refresh_starts() {
   [[ "$output" == *"$secret_fixture-init-env"*"does not exist"* ]]
   assert_no_secret_refresh_starts "$since"
   nanocl secret create "$secret_fixture-init-env" env INIT_INPUT=repaired
-  # Never permits an unchanged init to be reused without its image tag.
-  # A changed init needs that tag before its old writable layer can be discarded.
-  docker image rm "localhost/$secret_fixture:init"
+  # The same absent image is required now that the init's inputs changed.
   run nanocl cargo start "$key"
   [ "$status" -ne 0 ]
   [[ "$output" == *"replacement container image"* ]]
   [ "$(secret_refresh_init_id)" = "$init" ]
   [ "$(docker inspect --format '{{.State.StartedAt}}' "$init")" = "$init_start" ]
-  docker image tag alpine:latest "localhost/$secret_fixture:init"
+  build_secret_refresh_init_image
   nanocl cargo start "$key"
   app="$(running_cargo_container "$key" app app)"
   [ "$(docker exec "$app" printenv SHARED)" = v3 ]

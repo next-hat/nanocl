@@ -113,16 +113,37 @@ fn same_environment(
   expected == actual
 }
 
-async fn materialization_matches(
+fn matches_compiled_prefix(compiled: &[String], actual: &[String]) -> bool {
+  // The compiler appends this reserved variable after all declared and
+  // secret variables. Docker appends inherited image variables after it.
+  let Some(last) = compiled.last() else {
+    return false;
+  };
+  let Some(prefix) = actual.get(..compiled.len()) else {
+    return false;
+  };
+  env_name(last) == "NANOCL_CARGO_INSTANCE"
+    && prefix.last() == Some(last)
+    && (compiled == prefix || same_environment(compiled, &[], prefix))
+}
+
+async fn environment_matches(
   observed: &ContainerInspectResponse,
-  desired: &DockerConfig,
+  compiled: &[String],
   state: &CargoRuntimeContext,
 ) -> IoResult<bool> {
+  let actual = observed
+    .config
+    .as_ref()
+    .and_then(|cfg| cfg.env.as_deref())
+    .unwrap_or_default();
+  if matches_compiled_prefix(compiled, actual) {
+    return Ok(true);
+  }
   let Some(image) = observed.image.as_deref() else {
     return Ok(false);
   };
-  // Docker persists image defaults alongside explicit variables. Merging
-  // from the immutable image ID also detects variables removed by rotation.
+  // Other orderings and older layouts require the original image defaults.
   let image = match state.inner.docker_api.inspect_image(image).await {
     Ok(image) => image,
     Err(DockerError::DockerResponseServerError {
@@ -130,19 +151,29 @@ async fn materialization_matches(
     }) => return Ok(false),
     Err(error) => return Err(*error.map_err_context(|| CONTEXT)),
   };
-  if !same_environment(
-    desired.env.as_deref().unwrap_or_default(),
+  Ok(same_environment(
+    compiled,
     image
       .config
       .as_ref()
       .and_then(|cfg| cfg.env.as_deref())
       .unwrap_or_default(),
-    observed
-      .config
-      .as_ref()
-      .and_then(|cfg| cfg.env.as_deref())
-      .unwrap_or_default(),
-  ) {
+    actual,
+  ))
+}
+
+async fn materialization_matches(
+  observed: &ContainerInspectResponse,
+  desired: &DockerConfig,
+  state: &CargoRuntimeContext,
+) -> IoResult<bool> {
+  if !environment_matches(
+    observed,
+    desired.env.as_deref().unwrap_or_default(),
+    state,
+  )
+  .await?
+  {
     return Ok(false);
   }
 
@@ -229,6 +260,38 @@ pub(super) async fn reusable_container(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn proves_unchanged_compiled_environment_without_the_image() {
+    let compiled =
+      ["TOKEN=current", "NANOCL_CARGO_INSTANCE=0"].map(str::to_owned);
+    let actual = ["TOKEN=current", "NANOCL_CARGO_INSTANCE=0", "PATH=/bin"]
+      .map(str::to_owned);
+    assert!(matches_compiled_prefix(&compiled, &actual));
+    let reordered = ["LIMIT=4", "TOKEN=current", "NANOCL_CARGO_INSTANCE=0"]
+      .map(str::to_owned);
+    let before_reorder = [
+      "TOKEN=current",
+      "LIMIT=4",
+      "NANOCL_CARGO_INSTANCE=0",
+      "PATH=/bin",
+    ]
+    .map(str::to_owned);
+    assert!(matches_compiled_prefix(&reordered, &before_reorder));
+    for stale in [
+      ["TOKEN=old", "NANOCL_CARGO_INSTANCE=0", "PATH=/bin"],
+      ["TOKEN=current", "REMOVED=old", "NANOCL_CARGO_INSTANCE=0"],
+    ] {
+      assert!(!matches_compiled_prefix(
+        &compiled,
+        &stale.map(str::to_owned)
+      ));
+    }
+    // Without the compiler's delimiter a matching prefix cannot distinguish
+    // an inherited image variable from a removed secret variable.
+    assert!(!matches_compiled_prefix(&compiled[..1], &actual));
+    assert!(!matches_compiled_prefix(&[], &actual));
+  }
 
   #[test]
   fn compares_removed_secret_variables_and_image_defaults() {
