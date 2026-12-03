@@ -3,6 +3,8 @@ pub mod resource;
 pub mod rule;
 pub mod server;
 
+const MAX_RULE_PREPARATIONS: usize = 3;
+
 #[cfg(test)]
 pub(crate) mod tests {
   use std::{
@@ -182,8 +184,9 @@ pub(crate) mod tests {
     Ok(rule)
   }
 
-  pub async fn gen_default_test_client() -> (TestClient, TestConfig) {
-    before();
+  pub async fn isolated_test_state(
+    client: NanocldClient,
+  ) -> (Arc<SystemState>, TestConfig) {
     let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
     let state_dir = std::env::temp_dir()
       .join(format!("ncproxy-http-test-{}-{id}", std::process::id()));
@@ -196,11 +199,7 @@ pub(crate) mod tests {
     // Direct handler rules are not persisted Resources. A daemon event loop
     // would reconcile them away, and CI's live proxy owns its own directory.
     let system_state = Arc::new(SystemState {
-      client: NanocldClient::connect_to(&ConnectOpts {
-        url: "http://nanocl.internal:8585".into(),
-        ..Default::default()
-      })
-      .unwrap(),
+      client,
       event_emitter: EventEmitter(Arc::new(sender)),
       store: Store::isolated(config.state_dir.to_str().unwrap()),
       nginx_dir: "/etc/nginx".to_owned(),
@@ -209,6 +208,17 @@ pub(crate) mod tests {
       _controller_locks: None,
     });
     super::nginx::ensure_conf(&system_state).await.unwrap();
+    (system_state, config)
+  }
+
+  pub async fn gen_default_test_client() -> (TestClient, TestConfig) {
+    before();
+    let client = NanocldClient::connect_to(&ConnectOpts {
+      url: "http://nanocl.internal:8585".into(),
+      ..Default::default()
+    })
+    .unwrap();
+    let (system_state, config) = isolated_test_state(client).await;
     // Create test server
     let srv = ntex::web::test::server(async move |_| {
       ntex::web::App::new()

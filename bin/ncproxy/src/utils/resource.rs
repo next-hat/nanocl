@@ -1,18 +1,21 @@
-use futures::{StreamExt, stream::FuturesUnordered};
+use std::collections::BTreeSet;
+
 use nanocl_error::io::{FromIo, IoError, IoResult};
 
 use nanocld_client::{
   NanocldClient,
   stubs::{
     generic::{GenericClause, GenericFilter},
-    proxy::ResourceProxyRule,
+    proxy::{
+      LocationTarget, ProxyRule, ProxySsl, ResourceProxyRule, StreamTarget,
+    },
     resource::{Resource, ResourcePartial},
   },
 };
 
 use crate::{models::SystemStateRef, vars};
 
-fn workload_target_key(
+pub(crate) fn workload_target_key(
   name: &str,
   namespace: &str,
   kind: &str,
@@ -53,90 +56,40 @@ pub(crate) async fn list_all(
   }
 }
 
-pub async fn list_by_secret(
-  name: &str,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  let filter = GenericFilter::new()
-    .r#where("kind", GenericClause::Eq(vars::RULE_KEY.to_owned()))
-    .r#where(
-      "data",
-      GenericClause::Contains(
-        serde_json::json!({ "Rules": [ { "Ssl": name }  ] }),
-      ),
-    );
-  let resources = client.list_resource(Some(&filter)).await.map_err(|err| {
-    err.map_err_context(|| "Unable to list resources from nanocl daemon")
-  })?;
-  if resources.is_empty() {
-    return Err(IoError::not_found(
-      "Resource",
-      &format!("No resources found matching secret {name}"),
-    ));
-  }
-  Ok(resources)
+pub(crate) fn tls_secrets(
+  rule: &ResourceProxyRule,
+) -> impl Iterator<Item = &str> {
+  rule.rules.iter().flat_map(|rule| {
+    let (listener, locations) = match rule {
+      ProxyRule::Http(http) => (&http.ssl, http.locations.as_slice()),
+      ProxyRule::Stream(stream) => (&stream.ssl, &[][..]),
+    };
+    let upstreams =
+      locations
+        .iter()
+        .filter_map(|location| match &location.target {
+          LocationTarget::Upstream(target) => target.ssl.as_ref(),
+          _ => None,
+        });
+    listener
+      .iter()
+      .chain(upstreams)
+      .filter_map(|ssl| match ssl {
+        ProxySsl::Secret(name) => Some(name.as_str()),
+        ProxySsl::Config(_) => None,
+      })
+  })
 }
 
-async fn list_by_workload(
-  name: &str,
-  namespace: Option<String>,
-  kind: &str,
-  kind_name: &str,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  let namespace = namespace.unwrap_or("global".into());
-  let target_key = workload_target_key(name, &namespace, kind)?;
-  let filter = GenericFilter::new()
-  .r#where("kind", GenericClause::Eq(vars::RULE_KEY.to_owned()))
-  .r#where(
-    "data",
-    GenericClause::Contains(
-      serde_json::json!({ "Rules": [ { "Locations": [ { "Target": { "Key": target_key } } ] }  ] }),
-    ),
-  );
-  let http_resources =
-    client.list_resource(Some(&filter)).await.map_err(|err| {
-      err.map_err_context(|| "Unable to list resources from nanocl daemon")
-    })?;
-  let filter = GenericFilter::new()
-  .r#where("kind", GenericClause::Eq(vars::RULE_KEY.to_owned()))
-  .r#where(
-    "data",
-    GenericClause::Contains(
-      serde_json::json!({ "Rules": [ {  "Target": { "Key": target_key } } ] }),
-    ),
-  );
-  let stream_resources =
-    client.list_resource(Some(&filter)).await.map_err(|err| {
-      err.map_err_context(|| "Unable to list resources from nanocl daemon")
-    })?;
-  let resources = http_resources
-    .into_iter()
-    .chain(stream_resources)
-    .collect::<Vec<nanocld_client::stubs::resource::Resource>>();
-  if resources.is_empty() {
-    return Err(IoError::not_found(
-      "Resource",
-      &format!("No resources found matching {kind_name} {target_key}"),
-    ));
-  }
-  Ok(resources)
-}
-
-pub(crate) async fn list_by_cargo(
-  name: &str,
-  namespace: Option<String>,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  list_by_workload(name, namespace, "c", "cargo", client).await
-}
-
-pub(crate) async fn list_by_vm(
-  name: &str,
-  namespace: Option<String>,
-  client: &NanocldClient,
-) -> IoResult<Vec<Resource>> {
-  list_by_workload(name, namespace, "v", "vm", client).await
+pub(crate) fn targets_workload(rule: &ResourceProxyRule, key: &str) -> bool {
+  rule.rules.iter().any(|entry| match entry {
+    ProxyRule::Http(http) => http.locations.iter().any(|location| {
+      matches!(&location.target, LocationTarget::Upstream(target) if target.key == key)
+    }),
+    ProxyRule::Stream(stream) => {
+      matches!(&stream.target, StreamTarget::Upstream(target) if target.key == key)
+    }
+  })
 }
 
 pub(crate) fn serialize(
@@ -149,35 +102,14 @@ pub(crate) fn serialize(
   Ok(resource)
 }
 
-pub(crate) async fn update_rules(
-  resources: &[Resource],
-  state: &SystemStateRef,
-) -> IoResult<()> {
-  resources
-    .iter()
-    .map(|resource| async move {
-      let resource: ResourcePartial = resource.clone().into();
-      let rule = serialize(&resource.data)?;
-      refresh_rule(&resource.name, &rule, state).await?;
-      Ok::<_, IoError>(())
-    })
-    .collect::<FuturesUnordered<_>>()
-    .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, IoError>>()?;
-  Ok(())
-}
-
 pub(crate) async fn refresh_rule(
   name: &str,
-  rule: &ResourceProxyRule,
   state: &SystemStateRef,
 ) -> IoResult<()> {
-  loop {
+  for _ in 0..super::MAX_RULE_PREPARATIONS {
     let (generation, current) = {
       let accepted = state.accepted_rules.lock().await;
-      (accepted.generation, accepted.resolve(name, rule))
+      (accepted.generation, accepted.get(name).cloned())
     };
     let Some(current) = current else {
       return Ok(());
@@ -188,12 +120,16 @@ pub(crate) async fn refresh_rule(
       return Ok(());
     }
   }
+  Err(IoError::interrupted(
+    "Proxy rule",
+    "declarations or dependencies kept changing during refresh",
+  ))
 }
 
 /// Bootstrap persisted declarations once, then resolve the declarations this
 /// controller has accepted. Callbacks precede database publication, so a fresh
 /// database snapshot on reconnect could undo an already accepted update.
-pub(crate) async fn rebuild_all_rules(state: &SystemStateRef) -> IoResult<()> {
+pub(crate) async fn initialize_rules(state: &SystemStateRef) -> IoResult<()> {
   let needs_bootstrap = !state.accepted_rules.lock().await.initialized;
   if needs_bootstrap {
     let resources = list_all(&state.client).await?;
@@ -205,18 +141,49 @@ pub(crate) async fn rebuild_all_rules(state: &SystemStateRef) -> IoResult<()> {
         Ok::<_, IoError>((resource.name, rule))
       })
       .collect::<IoResult<Vec<_>>>()?;
+    let _guard = state.config_lock.lock().await;
     state.accepted_rules.lock().await.initialize(rules);
   }
+  Ok(())
+}
+
+pub(crate) async fn rebuild_all_rules(
+  state: &SystemStateRef,
+  retry: &mut BTreeSet<String>,
+) -> IoResult<()> {
+  initialize_rules(state).await?;
   let (generation, rules) = {
     let accepted = state.accepted_rules.lock().await;
     (accepted.generation, accepted.snapshot())
   };
-  super::nginx::rebuild_rules(&rules, generation, state).await
+  super::nginx::rebuild_rules(&rules, generation, state, retry).await?;
+  let mut accepted = state.accepted_rules.lock().await;
+  if accepted.generation == generation {
+    accepted.pending_secret_deletions.clear();
+  }
+  Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-  use super::workload_target_key;
+  use super::{targets_workload, workload_target_key};
+
+  #[test]
+  fn workload_events_match_accepted_http_and_stream_targets() {
+    let rule = serde_json::from_value(serde_json::json!({"Rules": [
+      {"Network": "All", "Locations": [
+        {"Path": "/", "Target": {"Key": "global.api.c", "Port": 8080}},
+        {"Path": "/literal", "Target": {"Url": "http://global.other.c"}}
+      ]},
+      {"Protocol": "Tcp", "Port": 443, "Network": "Local",
+       "Target": {"Key": "private.database.v", "Port": 443}}
+    ]}))
+    .unwrap();
+    assert!(targets_workload(&rule, "global.api.c"));
+    assert!(targets_workload(&rule, "private.database.v"));
+    assert!(!targets_workload(&rule, "private.api.c"));
+    assert!(!targets_workload(&rule, "global.other.c"));
+  }
 
   #[test]
   fn workload_target_keys_use_the_expected_kind_suffix() {
