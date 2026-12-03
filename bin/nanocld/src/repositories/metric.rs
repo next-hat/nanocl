@@ -115,7 +115,8 @@ impl MetricDb {
     // Extract values outside of the blocking closure to avoid lifetime issues
     let cpu_opt: Option<f32> = query.cpu_cores_required.map(|x| x as f32);
     let mem_opt: Option<i64> = query.mem_bytes_required.map(|x| x as i64);
-    let cpu_cap_opt: Option<f32> = query.cpu_utilization_cap;
+    // Let SQL parse the cap's shortest decimal spelling (e.g. 0.7) as double.
+    let cpu_cap_opt = query.cpu_utilization_cap.map(|cap| cap.to_string());
     let mem_cap_opt: Option<f32> = query.mem_utilization_cap;
     let (w_cpu, w_mem) = match &query.weights {
       Some(BalanceWeights {
@@ -156,11 +157,12 @@ impl MetricDb {
           ), Stats AS (
             SELECT
               node_name,
-              jsonb_array_length(data->'Cpus') AS cores,
+              GREATEST(jsonb_array_length(data->'Cpus'), 1)::double precision AS cores,
               (
-                SELECT AVG((c->>'Usage')::double precision)
+                -- Average metrs percentages in decimal before rounding the ratio.
+                SELECT (AVG((c->>'Usage')::numeric) / 100.0)::double precision
                 FROM jsonb_array_elements(data->'Cpus') c
-              ) AS avg_cpu,
+              ) AS avg_cpu_ratio,
               (data->'Memory'->>'Total')::bigint AS mem_total,
               (data->'Memory'->>'Used')::bigint AS mem_used,
               (
@@ -173,7 +175,7 @@ impl MetricDb {
             SELECT
               node_name,
               cores,
-              avg_cpu,
+              avg_cpu_ratio,
               mem_total,
               mem_used,
               disks_avail_total,
@@ -186,9 +188,10 @@ impl MetricDb {
           FROM Enriched e
           JOIN nodes n ON n.name = e.node_name
           WHERE
-            ($1::double precision IS NULL OR ((1.0 - COALESCE(avg_cpu, 0.0)) * GREATEST(cores, 1)::double precision) >= $1::double precision)
+            -- Subtract whole cores before dividing so exact fits stay eligible.
+            ($1::double precision IS NULL OR COALESCE(avg_cpu_ratio, 0.0) <= (cores - $1::double precision) / cores)
             AND ($2::bigint IS NULL OR (mem_total IS NOT NULL AND mem_used IS NOT NULL AND (mem_total - mem_used) >= $2::bigint))
-            AND ($3::double precision IS NULL OR COALESCE(avg_cpu, 0.0) <= $3::double precision)
+            AND ($3::double precision IS NULL OR COALESCE(avg_cpu_ratio, 0.0) <= $3::double precision)
             AND (
               $4::double precision IS NULL OR (
                 mem_total IS NOT NULL AND mem_total > 0 AND
@@ -205,21 +208,21 @@ impl MetricDb {
       // Order and limit
       sql_txt.push_str(
         "\n          ORDER BY
-            (COALESCE(avg_cpu, 0.0) * $5::double precision)
+            (COALESCE(avg_cpu_ratio, 0.0) * $5::double precision)
             + (COALESCE(mem_used_ratio, 0.0) * $6::double precision) ASC,
-            avg_cpu ASC
+            avg_cpu_ratio ASC
           LIMIT $7",
       );
   // Debug: log the generated SQL for troubleshooting (no parameters included)
   log::debug!("[balanced] capacity SQL:\n{}", sql_txt);
   let sql = sql_query(sql_txt);
       let mut conn = utils::store::get_pool_conn(&pool_ptr)?;
-      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable};
+      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable, Text};
       // Static binds
       let sql = sql
         .bind::<Nullable<Float>, _>(cpu_opt)
         .bind::<Nullable<BigInt>, _>(mem_opt)
-        .bind::<Nullable<Float>, _>(cpu_cap_opt)
+        .bind::<Nullable<Text>, _>(cpu_cap_opt)
         .bind::<Nullable<Float>, _>(mem_cap_opt)
         .bind::<Float, _>(w_cpu)
         .bind::<Float, _>(w_mem)
@@ -246,7 +249,8 @@ impl MetricDb {
     // Extract values outside of the blocking closure to avoid lifetime issues
     let cpu_opt: Option<f32> = query.cpu_cores_required.map(|x| x as f32);
     let mem_opt: Option<i64> = query.mem_bytes_required.map(|x| x as i64);
-    let cpu_cap_opt: Option<f32> = query.cpu_utilization_cap;
+    // Let SQL parse the cap's shortest decimal spelling (e.g. 0.7) as double.
+    let cpu_cap_opt = query.cpu_utilization_cap.map(|cap| cap.to_string());
     let mem_cap_opt: Option<f32> = query.mem_utilization_cap;
     let limit_i64: i64 = query.limit as i64;
     let recency = query.recency_seconds;
@@ -269,10 +273,10 @@ impl MetricDb {
     let node_names = ntex::rt::spawn_blocking(move || {
       // SQL notes:
       // - Latest picks last metric row per node for kind 'nanocl.io/metrs'
-      // - Stats computes cores, average CPU usage across cores, and optional memory stats
-      // - Filter ensures enough free CPU headroom: (1 - avg_cpu) >= cpu_required/cores
+      // - Stats computes cores, average CPU utilization ratio, and optional memory stats
+      // - Filter ensures enough free CPU headroom for the requested whole cores
       // - Filter ensures enough free memory if provided
-      // - Order by least loaded (avg_cpu ASC) and limit to requested number
+      // - Order by least loaded (avg_cpu_ratio ASC) and limit to requested number
       let mut sql_txt = String::from(
         "
           WITH Latest AS (
@@ -284,11 +288,12 @@ impl MetricDb {
           ), Stats AS (
             SELECT
               node_name,
-              jsonb_array_length(data->'Cpus') AS cores,
+              GREATEST(jsonb_array_length(data->'Cpus'), 1)::double precision AS cores,
               (
-                SELECT AVG((c->>'Usage')::double precision)
+                -- Average metrs percentages in decimal before rounding the ratio.
+                SELECT (AVG((c->>'Usage')::numeric) / 100.0)::double precision
                 FROM jsonb_array_elements(data->'Cpus') c
-              ) AS avg_cpu,
+              ) AS avg_cpu_ratio,
               (data->'Memory'->>'Total')::bigint AS mem_total,
               (data->'Memory'->>'Used')::bigint AS mem_used,
               (
@@ -302,10 +307,10 @@ impl MetricDb {
           FROM Stats s
           JOIN nodes n ON n.name = s.node_name
           WHERE
-            -- CPU headroom condition (skipped when $1 is NULL)
+            -- Subtract whole cores before dividing so exact fits stay eligible.
             (
               $1::double precision IS NULL OR
-              ((1.0 - COALESCE(avg_cpu, 0.0)) * GREATEST(cores, 1)::double precision) >= $1::double precision
+              COALESCE(avg_cpu_ratio, 0.0) <= (cores - $1::double precision) / cores
             )
             AND
             -- Memory free condition (skipped when $2 is NULL)
@@ -316,7 +321,7 @@ impl MetricDb {
             AND
             -- CPU utilization cap (skipped when $3 is NULL)
             (
-              $3::double precision IS NULL OR COALESCE(avg_cpu, 0.0) <= $3::double precision
+              $3::double precision IS NULL OR COALESCE(avg_cpu_ratio, 0.0) <= $3::double precision
             )
             AND
             -- Memory utilization cap (skipped when $4 is NULL)
@@ -334,17 +339,17 @@ impl MetricDb {
         "\n            AND NOT EXISTS (\n              SELECT 1 FROM jsonb_array_elements($8::jsonb) c\n              WHERE NOT (\n                COALESCE((n.metadata #>> ARRAY(SELECT jsonb_array_elements_text(c->'path'))) = (c->>'value'), FALSE)\n                OR COALESCE(((n.metadata #> ARRAY(SELECT jsonb_array_elements_text(c->'path'))) ? (c->>'value')), FALSE)\n              )\n            )\n            AND NOT EXISTS (\n              SELECT 1 FROM jsonb_array_elements($9::jsonb) c\n              WHERE NOT (\n                COALESCE((n.metadata #>> ARRAY(SELECT jsonb_array_elements_text(c->'path'))) IS DISTINCT FROM (c->>'value'), TRUE)\n                AND COALESCE(NOT ((n.metadata #> ARRAY(SELECT jsonb_array_elements_text(c->'path'))) ? (c->>'value')), TRUE)\n              )\n            )",
       );
       // Order and limit
-      sql_txt.push_str("\n          ORDER BY avg_cpu ASC NULLS LAST\n          LIMIT $5");
+      sql_txt.push_str("\n          ORDER BY avg_cpu_ratio ASC NULLS LAST\n          LIMIT $5");
   // Debug: log the generated SQL for troubleshooting (no parameters included)
   log::debug!("[least-loaded] capacity SQL:\n{}", sql_txt);
   let sql = sql_query(sql_txt);
       let mut conn = utils::store::get_pool_conn(&pool_ptr)?;
-      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable};
+      use diesel::sql_types::{BigInt, Float, Jsonb, Nullable, Text};
       // Static binds first in order
       let sql = sql
         .bind::<Nullable<Float>, _>(cpu_opt)
         .bind::<Nullable<BigInt>, _>(mem_opt)
-        .bind::<Nullable<Float>, _>(cpu_cap_opt)
+        .bind::<Nullable<Text>, _>(cpu_cap_opt)
         .bind::<Nullable<Float>, _>(mem_cap_opt)
         .bind::<BigInt, _>(limit_i64)
         .bind::<Nullable<BigInt>, _>(storage_opt)
@@ -420,13 +425,167 @@ mod tests {
     assert!(order_capacity_nodes(Vec::new(), ordered).is_empty());
   }
 
-  // Database/daemon regression: compile locally, execute with CI infrastructure.
-  #[ntex::test]
-  async fn capacity_selection_hydrates_only_ranked_eligible_nodes_beyond_one_page()
-   {
+  fn capacity_query(group: &str, limit: usize) -> CapacityQuery {
+    CapacityQuery {
+      cpu_cores_required: None,
+      mem_bytes_required: None,
+      storage_bytes_required: None,
+      cpu_utilization_cap: None,
+      mem_utilization_cap: None,
+      recency_seconds: Some(300),
+      limit,
+      weights: None,
+      require_constraints_eq: vec![(
+        vec!["capacity_test".to_owned()],
+        group.to_owned(),
+      )],
+      require_constraints_ne: Vec::new(),
+    }
+  }
+
+  async fn selected_names(
+    query: &CapacityQuery,
+    pool: &Pool,
+    balanced: bool,
+  ) -> Vec<String> {
+    let nodes = if balanced {
+      MetricDb::select_nodes_for_capacity_balanced(query, pool).await
+    } else {
+      MetricDb::select_nodes_for_capacity(query, pool).await
+    }
+    .unwrap();
+    nodes.into_iter().map(|node| node.name).collect()
+  }
+
+  async fn insert_cpu_fixture(
+    name: &str,
+    group: &str,
+    cpu_percentages: &[f64],
+    memory_used: u64,
+    pool: &Pool,
+  ) {
+    let mut record = node(name, chrono::Utc::now().naive_utc());
+    record.metadata = Some(serde_json::json!({ "capacity_test": group }));
+    NodeDb::create_from(record, pool).await.unwrap();
+    let cpus = cpu_percentages
+      .iter()
+      .map(|usage| serde_json::json!({ "Usage": usage }))
+      .collect::<Vec<_>>();
+    MetricDb::create_from(
+      &crate::models::MetricNodePartial {
+        node_name: name.to_owned(),
+        kind: "nanocl.io/metrs".to_owned(),
+        data: serde_json::json!({
+          "Cpus": cpus,
+          "Memory": { "Total": 100, "Used": memory_used },
+          "Disks": [],
+        }),
+        note: None,
+      },
+      pool,
+    )
+    .await
+    .unwrap();
+  }
+
+  async fn delete_fixtures(names: Vec<String>, pool: &Pool) {
     use crate::repositories::operation::run_query_owned;
     use crate::schema::nodes;
 
+    run_query_owned(pool, (), move |conn| {
+      diesel::delete(metrics::table.filter(metrics::node_name.eq_any(&names)))
+        .execute(conn)
+        .map_err(MetricDb::map_err)?;
+      diesel::delete(nodes::table.filter(nodes::name.eq_any(names)))
+        .execute(conn)
+        .map_err(NodeDb::map_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  }
+
+  #[ntex::test]
+  async fn capacity_selection_applies_cpu_headroom_and_caps_to_percentages() {
+    let system = crate::utils::tests::gen_default_test_system().await;
+    let pool = &system.state.inner.pool;
+    let mut inserted = Vec::new();
+    for (cpus, cores, cap, eligible) in [
+      (&[20.0; 8][..], Some(6), None, true),
+      (&[20.0; 8], Some(7), None, false),
+      (&[80.0; 8], Some(1), None, true),
+      (&[80.0; 8], Some(2), None, false),
+      (&[80.0; 5], Some(1), None, true),
+      (&[100.0; 8], Some(1), None, false),
+      (&[0.0; 8], Some(8), None, true),
+      (&[0.5; 8], Some(7), None, true),
+      (&[0.0, 100.0], Some(1), None, true),
+      (&[0.0, 100.0], Some(2), None, false),
+      (&[100.0, 100.0, 0.0], Some(1), None, true),
+      (&[50.0; 8], None, Some(0.5), true),
+      (&[50.0, 50.000004], None, Some(0.5), false),
+      (&[50.1; 8], None, Some(0.5), false),
+      (&[69.9; 8], None, Some(0.7), true),
+      (&[70.0; 8], None, Some(0.7), true),
+      (&[70.1; 8], None, Some(0.7), false),
+      (&[89.9; 8], None, Some(0.9), true),
+      (&[90.0; 8], None, Some(0.9), true),
+      (&[90.1; 8], None, Some(0.9), false),
+      (&[0.0; 8], None, Some(0.0), true),
+      (&[0.5; 8], None, Some(0.0), false),
+      (&[100.0; 8], None, Some(1.0), true),
+      (&[0.5; 8], None, Some(0.01), true),
+      (&[1.0; 8], None, Some(0.01), true),
+      (&[0.5; 8], None, Some(0.001), false),
+    ] {
+      let name = format!("capacity-{}", uuid::Uuid::new_v4());
+      insert_cpu_fixture(&name, &name, cpus, 0, pool).await;
+      let mut query = capacity_query(&name, 1);
+      query.cpu_cores_required = cores;
+      query.cpu_utilization_cap = cap;
+      let expected = if eligible { vec![name.clone()] } else { vec![] };
+      for balanced in [false, true] {
+        assert_eq!(
+          selected_names(&query, pool, balanced).await,
+          expected,
+          "balanced={balanced}, cpu percentages={cpus:?}, cores={cores:?}, cap={cap:?}"
+        );
+      }
+      inserted.push(name);
+    }
+    delete_fixtures(inserted, pool).await;
+    system.state.wait_event_loop().await;
+  }
+
+  #[ntex::test]
+  async fn capacity_selection_ranks_cpu_and_memory_in_the_same_units() {
+    let system = crate::utils::tests::gen_default_test_system().await;
+    let pool = &system.state.inner.pool;
+    let group = format!("capacity-{}", uuid::Uuid::new_v4());
+    let a = format!("{group}-a");
+    let b = format!("{group}-b");
+    insert_cpu_fixture(&a, &group, &[20.0; 8], 80, pool).await;
+    insert_cpu_fixture(&b, &group, &[40.0; 8], 10, pool).await;
+    let mut query = capacity_query(&group, 2);
+    let cpu_order = [a.as_str(), b.as_str()];
+    let memory_order = [b.as_str(), a.as_str()];
+    assert_eq!(selected_names(&query, pool, false).await, cpu_order);
+    for (cpu_weight, mem_weight, expected) in
+      [(0.5, 0.5, memory_order), (0.9, 0.1, cpu_order)]
+    {
+      query.weights = Some(BalanceWeights {
+        cpu_weight,
+        mem_weight,
+      });
+      assert_eq!(selected_names(&query, pool, true).await, expected);
+    }
+    delete_fixtures(vec![a, b], pool).await;
+    system.state.wait_event_loop().await;
+  }
+
+  #[ntex::test]
+  async fn capacity_selection_hydrates_only_ranked_eligible_nodes_beyond_one_page()
+   {
     let system = crate::utils::tests::gen_default_test_system().await;
     let pool = &system.state.inner.pool;
     let group = format!("capacity-{}", uuid::Uuid::new_v4());
@@ -451,7 +610,7 @@ mod tests {
           kind: "nanocl.io/metrs".to_owned(),
           note: None,
           data: serde_json::json!({
-            "Cpus": [{"Usage": index as f64 / 200.0}],
+            "Cpus": [{"Usage": index as f64 / 2.0}],
             "Memory": {"Total": 1000000, "Used": 1000},
             "Disks": [{"AvailableSpace": 1000000}],
           }),
@@ -465,79 +624,23 @@ mod tests {
         expected.push(name);
       }
     }
-    let mut query = CapacityQuery {
-      cpu_cores_required: None,
-      mem_bytes_required: None,
-      storage_bytes_required: None,
-      cpu_utilization_cap: None,
-      mem_utilization_cap: None,
-      recency_seconds: Some(300),
-      limit: 103,
-      weights: None,
-      require_constraints_eq: vec![(
-        vec!["capacity_test".to_owned()],
-        group.clone(),
-      )],
-      require_constraints_ne: Vec::new(),
-    };
+    let mut query = capacity_query(&group, 103);
     for balanced in [false, true] {
-      let selected = if balanced {
-        MetricDb::select_nodes_for_capacity_balanced(&query, pool).await
-      } else {
-        MetricDb::select_nodes_for_capacity(&query, pool).await
-      }
-      .unwrap();
-      assert_eq!(
-        selected
-          .into_iter()
-          .map(|node| node.name)
-          .collect::<Vec<_>>(),
-        expected
-      );
+      assert_eq!(selected_names(&query, pool, balanced).await, expected);
     }
     // A sole eligible old node must not disappear behind the newest 100 rows.
     query.cpu_utilization_cap = Some(0.001);
     for balanced in [false, true] {
-      let selected = if balanced {
-        MetricDb::select_nodes_for_capacity_balanced(&query, pool).await
-      } else {
-        MetricDb::select_nodes_for_capacity(&query, pool).await
-      }
-      .unwrap();
       assert_eq!(
-        selected
-          .into_iter()
-          .map(|node| node.name)
-          .collect::<Vec<_>>(),
-        vec![expected[0].clone()]
+        selected_names(&query, pool, balanced).await,
+        [expected[0].as_str()]
       );
     }
     query.require_constraints_eq[0].1 = format!("{group}-absent");
-    assert!(
-      MetricDb::select_nodes_for_capacity(&query, pool)
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    assert!(
-      MetricDb::select_nodes_for_capacity_balanced(&query, pool)
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    run_query_owned(pool, (), move |conn| {
-      diesel::delete(
-        metrics::table.filter(metrics::node_name.eq_any(&inserted)),
-      )
-      .execute(conn)
-      .map_err(MetricDb::map_err)?;
-      diesel::delete(nodes::table.filter(nodes::name.eq_any(inserted)))
-        .execute(conn)
-        .map_err(NodeDb::map_err)?;
-      Ok(())
-    })
-    .await
-    .unwrap();
+    for balanced in [false, true] {
+      assert!(selected_names(&query, pool, balanced).await.is_empty());
+    }
+    delete_fixtures(inserted, pool).await;
     system.state.wait_event_loop().await;
   }
 }
