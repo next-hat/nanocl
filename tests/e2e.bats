@@ -227,6 +227,12 @@ teardown() {
       echo "No matching Cargo containers remain" >&2
     fi
   fi
+  if [ "${E2E_DIAGNOSTIC_CARGO:-}" = global.e2e-secret-refresh ]; then
+    nanocl cargo rm -yf "$E2E_DIAGNOSTIC_CARGO" global.e2e-secret-observer >/dev/null 2>&1 || true
+    nanocl secret rm -y e2e-shared-env e2e-app-tls e2e-init-env \
+      e2e-app-pull e2e-init-pull >/dev/null 2>&1 || true
+    docker image rm localhost/e2e-secret-refresh:local >/dev/null 2>&1 || true
+  fi
   cleanup_nanocl_artifacts
   [ "$recovery_failed" -eq 0 ]
 }
@@ -305,6 +311,175 @@ teardown_file() {
 
   run nanocl state rm -ys ./examples/job_example.yml
   [ "$status" -eq 0 ]
+}
+
+create_secret_refresh_cargo() {
+  E2E_DIAGNOSTIC_CARGO=global.e2e-secret-refresh
+  # This tag only exists on the runner. A forced pull would fail.
+  docker image inspect alpine:latest >/dev/null 2>&1 || docker pull alpine:latest
+  docker image tag alpine:latest localhost/e2e-secret-refresh:local
+  nanocl secret create e2e-shared-env env SHARED=v1
+  nanocl secret create e2e-app-tls tls --certificate cert-v1 --certificate-key key-v1
+  nanocl secret create e2e-init-env env INIT_INPUT=v1
+  nanocl secret create e2e-app-pull container-registry fixture app-v1
+  nanocl secret create e2e-init-pull container-registry fixture init-v1
+  curl --unix-socket /run/nanocl/nanocl.sock --fail --silent --show-error \
+    --header 'Content-Type: application/json' --data-binary @- \
+    http://localhost/v0.18.0/cargoes >/dev/null <<'JSON'
+{
+  "Name": "e2e-secret-refresh",
+  "Secrets": ["e2e-shared-env"],
+  "InitContainers": [{
+    "Name": "prepare", "Image": "localhost/e2e-secret-refresh:local",
+    "ImagePullPolicy": "Never", "ImagePullSecret": "e2e-init-pull",
+    "Secrets": ["e2e-init-env"],
+    "Cmd": ["sh", "-c", "echo \"$SHARED/$INIT_INPUT\""]
+  }],
+  "Containers": [{
+    "Name": "app", "Image": "localhost/e2e-secret-refresh:local",
+    "ImagePullPolicy": "IfNotPresent", "ImagePullSecret": "e2e-app-pull",
+    "Secrets": ["e2e-app-tls"], "Cmd": ["sleep", "600"]
+  }, {
+    "Name": "peer", "Image": "localhost/e2e-secret-refresh:local", "Cmd": ["sleep", "600"]
+  }]
+}
+JSON
+  # A running subscriber to the shared secret provides a positive barrier:
+  # its new environment is only observable after the daemon handles the event.
+  curl --unix-socket /run/nanocl/nanocl.sock --fail --silent --show-error \
+    --header 'Content-Type: application/json' --data-binary @- \
+    http://localhost/v0.18.0/cargoes >/dev/null <<'JSON'
+{
+  "Name": "e2e-secret-observer", "Secrets": ["e2e-shared-env"],
+  "Containers": [{"Name": "observer", "Image": "localhost/e2e-secret-refresh:local", "Cmd": ["sleep", "600"]}]
+}
+JSON
+  nanocl cargo start global.e2e-secret-observer
+}
+
+wait_for_shared_secret_rotation() {
+  local deadline=$((SECONDS + 60)) id
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if id="$(running_cargo_container global.e2e-secret-observer app observer 2>/dev/null)" &&
+      [ "$(docker exec "$id" printenv SHARED)" = "$1" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Running observer did not receive shared secret revision $1" >&2
+  return 1
+}
+
+secret_refresh_init_id() {
+  docker ps --all --no-trunc --quiet --filter "label=io.nanocl.c=$E2E_DIAGNOSTIC_CARGO" \
+    --filter label=io.nanocl.cargo.role=init
+}
+
+assert_no_secret_refresh_starts() {
+  # Container IDs can change on a rollout. The Cargo label includes transient
+  # candidates as well as all three roles of the retained generation.
+  run timeout 10s docker events --since "$1" --until "$(date -u -d '+2 seconds' +%FT%T.%NZ)" \
+    --filter type=container --filter "label=io.nanocl.c=$E2E_DIAGNOSTIC_CARGO" \
+    --filter event=start --filter event=restart --filter event=unpause --format '{{.Action}} {{.ID}}'
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "secret rotation keeps a stopped Cargo down and materializes current secrets after daemon restart" {
+  [ "${NANOCL_E2E_DOCKER_RESTART:-0}" = "1" ] || skip "requires a disposable daemon"
+  create_secret_refresh_cargo
+  local key="$E2E_DIAGNOSTIC_CARGO" app init init_start since daemon version
+  nanocl cargo start "$key"
+  app="$(running_cargo_container "$key" app app)"
+  init="$(secret_refresh_init_id)"
+  init_start="$(docker inspect --format '{{.State.StartedAt}}' "$init")"
+  [ "$(docker logs "$init")" = v1/v1 ]
+  running_cargo_container "$key" sandbox _sandbox >/dev/null
+
+  nanocl cargo stop "$key"
+  nanocl cargo start "$key"
+  [ "$(running_cargo_container "$key" app app)" = "$app" ]
+  [ "$(secret_refresh_init_id)" = "$init" ]
+  [ "$(docker inspect --format '{{.State.StartedAt}}' "$init")" = "$init_start" ]
+  nanocl cargo stop "$key"
+  since="$(date -u +%FT%T.%NZ)"
+  for version in v2 v3; do
+    nanocl secret patch e2e-app-tls tls --certificate "cert-$version" \
+      --certificate-key "key-$version" --certificate-client "ca-$version"
+    nanocl secret patch e2e-init-env env "INIT_INPUT=$version"
+    nanocl secret patch e2e-shared-env env "SHARED=$version"
+    wait_for_shared_secret_rotation "$version"
+  done
+  assert_no_secret_refresh_starts "$since"
+  nanocl cargo inspect --display json "$key" | jq -e '.Status | .Wanted == "stop" and .Actual == "stop"'
+
+  daemon="$(running_installer_cargo system.ndaemon)"
+  timeout 40s docker restart --timeout 10 "$daemon"
+  wait_unix_health /run/nanocl/nanocl.sock http://localhost/v0.0/version
+  assert_no_secret_refresh_starts "$since"
+  nanocl cargo inspect --display json "$key" | jq -e '.Status | .Wanted == "stop" and .Actual == "stop"'
+
+  # Fail an explicit start after a rotation. Restoring the missing reference
+  # must permit retry even though the old mapped containers still exist.
+  nanocl secret rm -y e2e-init-env
+  run nanocl cargo start "$key"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *e2e-init-env*"does not exist"* ]]
+  assert_no_secret_refresh_starts "$since"
+  nanocl secret create e2e-init-env env INIT_INPUT=repaired
+  nanocl cargo start "$key"
+  app="$(running_cargo_container "$key" app app)"
+  [ "$(docker exec "$app" printenv SHARED)" = v3 ]
+  [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.crt)" = cert-v3 ]
+  [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.key)" = key-v3 ]
+  [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.ca)" = ca-v3 ]
+  [ "$(docker logs "$(secret_refresh_init_id)")" = v3/repaired ]
+
+  # Only the app's TLS input changes, including dropping its optional CA.
+  init="$(secret_refresh_init_id)"
+  init_start="$(docker inspect --format '{{.State.StartedAt}}' "$init")"
+  nanocl cargo stop "$key"
+  since="$(date -u +%FT%T.%NZ)"
+  nanocl secret patch e2e-app-tls tls --certificate cert-v4 --certificate-key key-v4
+  assert_no_secret_refresh_starts "$since"
+  nanocl cargo start "$key"
+  app="$(running_cargo_container "$key" app app)"
+  [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.crt)" = cert-v4 ]
+  [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.key)" = key-v4 ]
+  docker exec "$app" test ! -e /opt/nanocl.io/secrets/e2e-app-tls.ca
+  [ "$(secret_refresh_init_id)" = "$init" ]
+  [ "$(docker inspect --format '{{.State.StartedAt}}' "$init")" = "$init_start" ]
+}
+
+@test "secret rotation preserves never-started intent and refreshes running Cargoes" {
+  create_secret_refresh_cargo
+  local key="$E2E_DIAGNOSTIC_CARGO" since app old secret deadline
+  since="$(date -u +%FT%T.%NZ)"
+  nanocl secret patch e2e-shared-env env SHARED=first-start
+  wait_for_shared_secret_rotation first-start
+  assert_no_secret_refresh_starts "$since"
+  nanocl cargo inspect --display json "$key" | jq -e '.Status | .Wanted == "create" and .Actual == "create"'
+  nanocl cargo start "$key"
+  app="$(running_cargo_container "$key" app app)"
+  [ "$(docker exec "$app" printenv SHARED)" = first-start ]
+  [ "$(docker logs "$(secret_refresh_init_id)")" = first-start/v1 ]
+
+  # Rotate each reference separately to exercise event discovery as well as
+  # the production rollout. A completed rollout removes the retained app.
+  for secret in e2e-app-pull e2e-init-pull e2e-app-tls e2e-init-env; do
+    old="$app"
+    case "$secret" in
+      *-pull) nanocl secret patch "$secret" container-registry fixture rotated ;;
+      *-tls) nanocl secret patch "$secret" tls --certificate live-cert --certificate-key live-key ;;
+      *-env) nanocl secret patch "$secret" env INIT_INPUT=live ;;
+    esac
+    deadline=$((SECONDS + 60))
+    while docker inspect "$old" >/dev/null 2>&1 && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+    app="$(running_cargo_container "$key" app app)"
+    [ "$app" != "$old" ]
+  done
+  [ "$(docker exec "$app" cat /opt/nanocl.io/secrets/e2e-app-tls.crt)" = live-cert ]
+  [ "$(docker logs "$(secret_refresh_init_id)")" = first-start/live ]
 }
 
 @test "nanocl runs one Cargo replica with shared default networking and published ports" {
