@@ -1,4 +1,7 @@
-use std::{future::Future, str::FromStr, sync::Arc, time::Duration};
+use std::{
+  cell::RefCell, collections::BTreeSet, future::Future, str::FromStr,
+  sync::Arc, time::Duration,
+};
 
 use futures::{
   Stream, StreamExt,
@@ -55,11 +58,24 @@ async fn cargo_event_should_refresh_route(
   namespace: &str,
   action: &NativeEventAction,
   state: &SystemStateRef,
+  pending: &RefCell<BTreeSet<String>>,
 ) -> IoResult<bool> {
   let key =
     nanocld_client::stubs::resource_key::ResourceKey::new(name, namespace)
       .map_err(|err| IoError::invalid_input("Cargo key", &err.to_string()))?;
-  let cargo = state.client.inspect_cargo(key.as_str()).await?;
+  let cargo = match state.client.inspect_cargo(key.as_str()).await {
+    Ok(cargo) => cargo,
+    Err(err) => {
+      // This readiness lookup precedes the ordinary rule refresh.
+      let target = format!("{key}.c");
+      let names = consumer_names(state, |rule| {
+        utils::resource::targets_workload(rule, &target)
+      })
+      .await;
+      pending.borrow_mut().extend(names);
+      return Err(err.into());
+    }
+  };
   Ok(cargo_event_refreshes_route(&cargo, action))
 }
 
@@ -93,12 +109,14 @@ async fn update_workload_rules(
   namespace: &str,
   kind: &str,
   state: &SystemStateRef,
+  pending: &RefCell<BTreeSet<String>>,
 ) -> IoResult<()> {
   let key = utils::resource::workload_target_key(name, namespace, kind)?;
   refresh_consumers(
     |rule| utils::resource::targets_workload(rule, &key),
     None,
     state,
+    pending,
   )
   .await
 }
@@ -107,35 +125,83 @@ async fn refresh_consumers(
   matches: impl Fn(&ResourceProxyRule) -> bool,
   deleted_secret: Option<&str>,
   state: &SystemStateRef,
+  pending: &RefCell<BTreeSet<String>>,
 ) -> IoResult<()> {
   // Callbacks can have accepted rules even while the initial inventory is
   // unavailable. Reconcile those consumers and retry the inventory separately.
   let inventory = utils::resource::initialize_rules(state).await;
-  let consumers = state
+  let consumers = consumer_names(state, matches).await;
+  refresh_rules(consumers, deleted_secret, state, pending).await?;
+  inventory
+}
+
+async fn consumer_names(
+  state: &SystemStateRef,
+  matches: impl Fn(&ResourceProxyRule) -> bool,
+) -> Vec<String> {
+  state
     .accepted_rules
     .lock()
     .await
     .iter()
     .filter(|(_, rule)| matches(rule))
-    .map(|(name, rule)| (name.clone(), rule.clone()))
-    .collect::<Vec<_>>();
-  let results = consumers
-    .iter()
-    .map(|(name, rule)| {
-      utils::resource::refresh_rule(name, rule, deleted_secret, state)
+    .map(|(name, _)| name.clone())
+    .collect()
+}
+
+async fn refresh_rules(
+  names: impl IntoIterator<Item = String>,
+  deleted_secret: Option<&str>,
+  state: &SystemStateRef,
+  pending: &RefCell<BTreeSet<String>>,
+) -> IoResult<()> {
+  let mut updates = names
+    .into_iter()
+    .map(|name| async move {
+      let result =
+        utils::resource::refresh_rule(&name, deleted_secret, state).await;
+      (name, result)
     })
-    .collect::<FuturesUnordered<_>>()
-    .collect::<Vec<_>>()
-    .await;
-  // Visit every consumer before returning an error to the recovery timer.
-  for result in results {
-    result?;
+    .collect::<FuturesUnordered<_>>();
+  let mut result = Ok(());
+  while let Some((name, update)) = updates.next().await {
+    match update {
+      Ok(()) => {
+        pending.borrow_mut().remove(&name);
+      }
+      Err(err) => {
+        pending.borrow_mut().insert(name);
+        result = Err(err);
+      }
+    }
   }
-  inventory
+  result
+}
+
+async fn reconcile(
+  state: &SystemStateRef,
+  pending: &RefCell<BTreeSet<String>>,
+) -> IoResult<()> {
+  let result = utils::resource::rebuild_all_rules(state).await;
+  if result.is_ok() {
+    pending.borrow_mut().clear();
+  } else {
+    // A rejected inventory candidate must not starve independent refreshes.
+    // Retry only their names; look up the current declaration and dependencies.
+    let names = pending.take();
+    if let Err(err) = refresh_rules(names, None, state, pending).await {
+      log::warn!("event::loop: rule refresh failed: {err}");
+    }
+  }
+  result
 }
 
 /// Analyze nanocld events and update nginx configuration
-async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
+async fn on_event(
+  event: &Event,
+  state: &SystemStateRef,
+  pending: &RefCell<BTreeSet<String>>,
+) -> IoResult<()> {
   let action = NativeEventAction::from_str(&event.action)?;
   let kind = &event.kind;
   let Some(actor) = event.actor.clone() else {
@@ -148,10 +214,12 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
     | (EventActorKind::Cargo, action @ NativeEventAction::Healthy) => {
       observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      if cargo_event_should_refresh_route(&name, &namespace, &action, state)
-        .await?
+      if cargo_event_should_refresh_route(
+        &name, &namespace, &action, state, pending,
+      )
+      .await?
       {
-        update_workload_rules(&name, &namespace, "c", state).await?;
+        update_workload_rules(&name, &namespace, "c", state, pending).await?;
       }
       Ok(())
     }
@@ -166,7 +234,7 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
     | (EventActorKind::Cargo, NativeEventAction::Destroy) => {
       observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      update_workload_rules(&name, &namespace, "c", state).await
+      update_workload_rules(&name, &namespace, "c", state, pending).await
     }
     (EventActorKind::Vm, NativeEventAction::Start)
     | (EventActorKind::Vm, NativeEventAction::Update)
@@ -174,7 +242,7 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
     | (EventActorKind::Vm, NativeEventAction::Destroy) => {
       observe_dependency(state).await;
       let (name, namespace) = get_workload_attributes(&actor.attributes)?;
-      update_workload_rules(&name, &namespace, "v", state).await
+      update_workload_rules(&name, &namespace, "v", state, pending).await
     }
     (
       EventActorKind::Secret,
@@ -190,6 +258,7 @@ async fn on_event(event: &Event, state: &SystemStateRef) -> IoResult<()> {
         |rule| utils::resource::tls_secrets(rule).any(|name| name == secret),
         (action == NativeEventAction::Destroy).then_some(secret),
         state,
+        pending,
       )
       .await
     }
@@ -283,6 +352,7 @@ async fn consume_events<S, E, H, HF, R, RF>(
 }
 
 async fn r#loop(state: &SystemStateRef) {
+  let pending = RefCell::new(BTreeSet::new());
   loop {
     log::info!("event::loop: subscribing to nanocld events");
     match state.client.watch_events(None).await {
@@ -298,10 +368,11 @@ async fn r#loop(state: &SystemStateRef) {
         // Initialization owns the base config; reconnecting must not replace
         // its health generation without an nginx reload.
         log::info!("event::loop: subscribed to nanocld events");
+        let pending = &pending;
         consume_events(
           stream,
-          |event| async move { on_event(&event, state).await },
-          || utils::resource::rebuild_all_rules(state),
+          |event| async move { on_event(&event, state, pending).await },
+          || reconcile(state, pending),
           RETRY_DELAY,
           MAX_RECOVERY_RETRY_DELAY,
         )

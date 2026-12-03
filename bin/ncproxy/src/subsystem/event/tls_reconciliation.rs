@@ -1,7 +1,11 @@
 //! Exercise the real client, secret event handler, timers and nginx -t against
 //! disposable dependencies. The mock daemon only listens on loopback.
 use std::{
-  cell::Cell, collections::HashMap, fs, process::Command, sync::Mutex,
+  cell::RefCell,
+  collections::{BTreeSet, HashMap},
+  fs,
+  process::Command,
+  sync::Mutex,
 };
 
 use futures::channel::{mpsc, oneshot};
@@ -58,6 +62,7 @@ async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
 }
 
 struct Fixture {
+  pending: RefCell<BTreeSet<String>>,
   daemon: Arc<Mutex<Daemon>>,
   state: SystemStateRef,
   directory: TestConfig,
@@ -82,6 +87,7 @@ impl Fixture {
     let (state, directory) = isolated_test_state(client).await;
     state.accepted_rules.lock().await.initialize(Vec::new());
     let fixture = Self {
+      pending: RefCell::default(),
       daemon,
       state,
       directory,
@@ -112,6 +118,10 @@ impl Fixture {
       fixture.reply(path, StatusCode::OK, json!(vm));
     }
     fixture
+  }
+
+  async fn handle(&self, event: &Event) -> IoResult<()> {
+    on_event(event, &self.state, &self.pending).await
   }
 
   fn reply(&self, path: &'static str, status: StatusCode, body: Value) {
@@ -245,7 +255,8 @@ async fn nested_secret_lifecycle_and_validation_rollback() {
     &json!({"Certificate": "invalid PEM", "CertificateKey": "invalid key"}),
   );
   assert!(
-    on_event(&event(NativeEventAction::Update, "origin"), state)
+    fixture
+      .handle(&event(NativeEventAction::Update, "origin"))
       .await
       .is_err()
   );
@@ -256,14 +267,16 @@ async fn nested_secret_lifecycle_and_validation_rollback() {
   );
   let second = fixture.issue_certificate();
   fixture.secret(&second);
-  on_event(&event(NativeEventAction::Update, "other-secret"), state)
+  fixture
+    .handle(&event(NativeEventAction::Update, "other-secret"))
     .await
     .unwrap();
   assert_eq!(
     fixture.active_cert(),
     first["Certificate"].as_str().unwrap()
   );
-  on_event(&event(NativeEventAction::Update, "origin"), state)
+  fixture
+    .handle(&event(NativeEventAction::Update, "origin"))
     .await
     .unwrap();
   assert_eq!(
@@ -272,12 +285,14 @@ async fn nested_secret_lifecycle_and_validation_rollback() {
   );
 
   fixture.secret(&json!({"Certificate": 123}));
-  on_event(&event(NativeEventAction::Update, "origin"), state)
+  fixture
+    .handle(&event(NativeEventAction::Update, "origin"))
     .await
     .unwrap();
   assert_closed(&fixture.site(), "/private");
   fixture.secret(&first);
-  on_event(&event(NativeEventAction::Create, "origin"), state)
+  fixture
+    .handle(&event(NativeEventAction::Create, "origin"))
     .await
     .unwrap();
   assert_eq!(fixture.site(), valid);
@@ -300,7 +315,8 @@ async fn nested_secret_lifecycle_and_validation_rollback() {
   );
   fixture.reply(SECRET, StatusCode::NOT_FOUND, json!({"msg": "deleted"}));
   assert!(
-    on_event(&event(NativeEventAction::Destroy, "origin"), state)
+    fixture
+      .handle(&event(NativeEventAction::Destroy, "origin"))
       .await
       .is_err()
   );
@@ -356,7 +372,9 @@ async fn deleted_secret_with_invalid_sibling_pem_withdraws_only_affected_rule()
     let result = if rebuild {
       resource::rebuild_all_rules(state).await
     } else {
-      on_event(&event(NativeEventAction::Destroy, "origin"), state).await
+      fixture
+        .handle(&event(NativeEventAction::Destroy, "origin"))
+        .await
     };
     assert!(result.is_err());
     let denied = fixture.site();
@@ -372,7 +390,8 @@ async fn deleted_secret_with_invalid_sibling_pem_withdraws_only_affected_rule()
     fixture.reply(SIBLING, StatusCode::OK, tls_secret("sibling", &certificate));
     fixture.secret(&certificate);
     fixture.reply("/info", StatusCode::OK, info.clone());
-    on_event(&event(NativeEventAction::Create, "origin"), state)
+    fixture
+      .handle(&event(NativeEventAction::Create, "origin"))
       .await
       .unwrap();
     assert!(
@@ -416,7 +435,7 @@ async fn upgrade_does_not_retain_unverified_legacy_site_on_tls_lookup_failure()
     let result = if rebuild {
       resource::rebuild_all_rules(state).await
     } else {
-      resource::refresh_rule("routing", &rule, None, state).await
+      resource::refresh_rule("routing", None, state).await
     };
     assert!(result.is_err());
     let denied = fixture.site();
@@ -427,7 +446,8 @@ async fn upgrade_does_not_retain_unverified_legacy_site_on_tls_lookup_failure()
 }
 
 #[ntex::test]
-async fn transient_refresh_retries_resolution_with_no_new_event() {
+async fn transient_refresh_recovers_while_another_rules_pem_stays_invalid() {
+  const BROKEN: &str = "/secrets/broken/inspect";
   let fixture = Fixture::new().await;
   let state = &fixture.state;
   let rule = declaration(Some("origin"));
@@ -465,21 +485,48 @@ async fn transient_refresh_retries_resolution_with_no_new_event() {
   resource::rebuild_all_rules(state).await.unwrap();
   let valid = fixture.site();
   let second = fixture.issue_certificate();
-  let (sender, events) = mpsc::unbounded();
-  sender
-    .unbounded_send(Ok::<_, IoError>(event(
-      NativeEventAction::Update,
-      "origin",
-    )))
+  fixture.reply(BROKEN, StatusCode::OK, tls_secret("broken", &first));
+  let independent = serde_json::from_value(json!({"Rules":[{
+    "Network":"Local", "Domain":"independent.test", "Ssl":"broken",
+    "Locations":[{"Path":"/", "Target":{"Url":"http://127.0.0.1:8002"}}]
+  }]}))
+  .unwrap();
+  nginx::add_rule("independent", &independent, state)
+    .await
     .unwrap();
-  let recoveries = Cell::new(0);
-  let refresh = async |event| {
+  let separate_site = fixture
+    .directory
+    .state_dir
+    .join("sites-enabled/independent.conf");
+  let old_site = fs::read(&separate_site).unwrap();
+  let (sender, events) = mpsc::unbounded();
+  for key in ["broken", "origin"] {
+    sender
+      .unbounded_send(Ok::<_, IoError>(event(NativeEventAction::Update, key)))
+      .unwrap();
+  }
+  let refresh = async |event: Event| {
+    if event.actor.as_ref().unwrap().key.as_deref() == Some("broken") {
+      fixture.reply(
+        BROKEN,
+        StatusCode::OK,
+        tls_secret(
+          "broken",
+          &json!({
+            "Certificate":"invalid PEM", "CertificateKey":"invalid key"
+          }),
+        ),
+      );
+      let result = fixture.handle(&event).await;
+      assert!(result.is_err());
+      return result;
+    }
     fixture.reply(
       SECRET,
       StatusCode::SERVICE_UNAVAILABLE,
       json!({"msg": "retry"}),
     );
-    let result = on_event(&event, state).await;
+    let result = fixture.handle(&event).await;
     assert!(result.is_err());
     assert_eq!(fixture.site(), valid);
     assert_eq!(
@@ -490,12 +537,12 @@ async fn transient_refresh_retries_resolution_with_no_new_event() {
     result
   };
   let recover = || async {
-    resource::rebuild_all_rules(state).await?;
-    recoveries.set(recoveries.get() + 1);
-    if recoveries.get() == 2 {
+    let result = reconcile(state, &fixture.pending).await;
+    if fixture.active_cert() == second["Certificate"].as_str().unwrap() {
+      assert!(result.is_err(), "the broken dependency still needs a retry");
       sender.close_channel();
     }
-    Ok(())
+    result
   };
   ntex::time::timeout(
     Duration::from_secs(8),
@@ -509,7 +556,17 @@ async fn transient_refresh_retries_resolution_with_no_new_event() {
   )
   .await
   .unwrap();
-  assert_eq!(recoveries.get(), 2);
+  assert_eq!(fs::read(separate_site).unwrap(), old_site);
+  for (field, suffix) in [("Certificate", "cert"), ("CertificateKey", "key")] {
+    let path = fixture
+      .directory
+      .state_dir
+      .join(format!("secrets/broken.{suffix}"));
+    assert_eq!(
+      fs::read_to_string(path).unwrap(),
+      first[field].as_str().unwrap()
+    );
+  }
   assert_eq!(
     fixture.active_cert(),
     second["Certificate"].as_str().unwrap()
@@ -546,7 +603,8 @@ async fn stale_preparation_cannot_restore_previous_secret_or_removed_rule() {
       } else {
         let second = fixture.issue_certificate();
         fixture.secret(&second);
-        on_event(&event(NativeEventAction::Update, "origin"), state)
+        fixture
+          .handle(&event(NativeEventAction::Update, "origin"))
           .await
           .unwrap();
       }
@@ -619,7 +677,7 @@ async fn stopped_or_empty_workloads_expire_even_with_an_unavailable_sibling() {
       let actor = stop.actor.as_mut().unwrap();
       actor.kind = EventActorKind::Vm;
       actor.attributes = Some(json!({"Name":"origin", "Namespace":"global"}));
-      on_event(&stop, state).await
+      fixture.handle(&stop).await
     };
     assert!(result.is_err());
     let site = fixture.site();

@@ -72,20 +72,8 @@ impl AcceptedRules {
       .collect()
   }
 
-  /// Event queries can still observe the revision preceding a callback.
-  pub(crate) fn resolve(
-    &self,
-    name: &str,
-    fallback: &ResourceProxyRule,
-  ) -> Option<ResourceProxyRule> {
-    self
-      .rules
-      .get(name)
-      .map(|(_, rule)| rule.clone())
-      .or_else(|| {
-        (!self.initialized && !self.removed_before_init.contains(name))
-          .then(|| fallback.clone())
-      })
+  pub(crate) fn get(&self, name: &str) -> Option<&ResourceProxyRule> {
+    self.rules.get(name).map(|(_, rule)| rule)
   }
 }
 
@@ -131,11 +119,10 @@ mod tests {
     rules.apply("updated".into(), rule(8081));
     rules.remove("removed");
     assert_eq!(
-      serde_json::to_value(rules.resolve("updated", &rule(8080)).unwrap())
-        .unwrap(),
+      serde_json::to_value(rules.get("updated").unwrap()).unwrap(),
       serde_json::to_value(rule(8081)).unwrap()
     );
-    assert!(rules.resolve("removed", &rule(8080)).is_none());
+    assert!(rules.get("removed").is_none());
     rules.initialize(vec![
       ("updated".into(), rule(8080)),
       ("removed".into(), rule(8080)),
@@ -165,7 +152,7 @@ mod tests {
     assert_snapshot(&rules, vec![("restored".into(), rule(8081))]);
     rules.remove("restored");
     assert!(rules.snapshot().is_empty());
-    assert!(rules.resolve("restored", &rule(8081)).is_none());
+    assert!(rules.get("restored").is_none());
     // A publication-failure compensation callback is accepted normally.
     rules.apply("restored".into(), rule(8080));
     assert_snapshot(&rules, vec![("restored".into(), rule(8080))]);

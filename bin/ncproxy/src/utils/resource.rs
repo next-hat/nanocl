@@ -102,7 +102,6 @@ pub(crate) fn serialize(
 
 pub(crate) async fn refresh_rule(
   name: &str,
-  rule: &ResourceProxyRule,
   mut deleted_secret: Option<&str>,
   state: &SystemStateRef,
 ) -> IoResult<()> {
@@ -114,7 +113,7 @@ pub(crate) async fn refresh_rule(
         // A newer event superseded this deletion hint. Resolve current data.
         deleted_secret = None;
       }
-      (accepted.generation, accepted.resolve(name, rule))
+      (accepted.generation, accepted.get(name).cloned())
     };
     let Some(current) = current else {
       return Ok(());
