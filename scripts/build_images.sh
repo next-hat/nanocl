@@ -1,5 +1,6 @@
 #!/bin/sh
 ## name: build_images.sh
+set -e
 
 # Buildx local command
 # BUILDER=buildx-multi-arch

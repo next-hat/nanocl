@@ -89,6 +89,9 @@ jobs:
       - name: Set up Docker Buildx
         id: buildx
         uses: docker/setup-buildx-action@v4
+        with:
+          # The VM's Docker daemon already has the registry proxy configured.
+          driver: docker
       - name: Runner diagnostics
         run: |
           cat /etc/os-release
@@ -139,7 +142,11 @@ jobs:
           prefix-key: atlas-nanocl-${{ env.CI_UBUNTU_IMAGE }}
           key: ncproxy-tls-v1-${{ hashFiles('./Cargo.lock') }}
       - name: Build development image
-        run: docker buildx build --load --cache-from type=local,src=~/buildx-cache --cache-to type=local,dest=~/buildx-cache -t ghcr.io/next-hat/nanocl-dev:dev -f ./scripts/dev.Dockerfile .
+        run: |
+          docker buildx build --load \
+            --cache-from "type=local,src=$HOME/buildx-cache" \
+            --cache-to "type=local,dest=$HOME/buildx-cache" \
+            -t ghcr.io/next-hat/nanocl-dev:dev -f ./scripts/dev.Dockerfile .
       - name: Test ncproxy TLS reconciliation
         run: |
           docker run --rm --cpus=2 \
