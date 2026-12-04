@@ -103,10 +103,10 @@ jobs:
           key: buildx-atlas-nanocl-${{ env.CI_UBUNTU_IMAGE }}-e2e-${{ hashFiles('scripts/dev.Dockerfile', 'bin/**/Dockerfile') }}
       # Install cargo make
       - uses: davidB/rust-cargo-make@v1
-      - name: Install bats
+      - name: Install E2E dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bats
+          sudo apt-get install -y bats acl
       # Build nightly image and install nanocl
       - name: Prepare CI
         run: |
