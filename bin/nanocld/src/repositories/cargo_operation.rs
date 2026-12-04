@@ -823,6 +823,131 @@ mod tests {
   }
 
   #[ntex::test]
+  async fn queued_secret_refresh_observes_completed_explicit_stop() {
+    let fixture = Fixture::new().await;
+    let key = &fixture.cargo.spec.cargo_key;
+    let state = &fixture.system.state;
+    let start = fixture.operation(fixture.cargo.spec.key, "start").await;
+    CargoDb::accept_operation(
+      &fixture.cargo,
+      None,
+      start.clone(),
+      (),
+      fixture.pool(),
+    )
+    .await
+    .unwrap();
+    fixture.finish(&start).await;
+    let captured = CargoDb::transform_read_by_pk(key, fixture.pool())
+      .await
+      .unwrap();
+    assert_eq!(captured.status.wanted, ObjPsStatusKind::Start);
+    let observed = OperationDb::current("Cargo", key, fixture.pool())
+      .await
+      .unwrap()
+      .map(|operation| operation.key);
+    assert_eq!(observed, Some(start.key));
+
+    // Poll admission on this thread before its spawned worker can run. Stop
+    // owns the lifecycle lock and the refresh has already queued behind it.
+    let mut stop = Box::pin(crate::tasks::cargo::stop_operation(key, state));
+    assert!(futures_util::poll!(stop.as_mut()).is_pending());
+    let mut refresh = Box::pin(crate::tasks::cargo::refresh_after(
+      &captured, observed, state,
+    ));
+    assert!(futures_util::poll!(refresh.as_mut()).is_pending());
+    let stop = stop.await.unwrap().unwrap();
+    assert!(refresh.await.unwrap().is_none());
+
+    let current = OperationDb::current("Cargo", key, fixture.pool())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(current.key, stop);
+    assert_eq!(current.outcome.as_deref(), Some("completed"));
+    let cargo = CargoDb::transform_read_by_pk(key, fixture.pool())
+      .await
+      .unwrap();
+    assert_eq!(cargo.status.wanted, ObjPsStatusKind::Stop);
+    assert_eq!(cargo.status.actual, ObjPsStatusKind::Stop);
+    let missing = DistributedMutexDb::get_lock("Cargo", key, fixture.pool())
+      .await
+      .unwrap_err();
+    assert_eq!(missing.inner.kind(), std::io::ErrorKind::NotFound);
+    fixture.cleanup().await;
+  }
+
+  #[ntex::test]
+  async fn queued_rotations_are_covered_only_by_a_later_completed_update() {
+    use crate::tasks::cargo::refresh_after;
+
+    let fixture = Fixture::new().await;
+    let key = &fixture.cargo.spec.cargo_key;
+    let state = &fixture.system.state;
+    let accept_update = async || {
+      let update = fixture.operation(fixture.cargo.spec.key, "update").await;
+      CargoDb::accept_operation(
+        &fixture.cargo,
+        None,
+        update,
+        (),
+        fixture.pool(),
+      )
+      .await
+      .unwrap()
+    };
+    let observe = async || {
+      OperationDb::current("Cargo", key, fixture.pool())
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let first = accept_update().await;
+    let before = Some(observe().await.key);
+    fixture.finish(&first.operation).await;
+
+    // Both events were observed before the next rollout's admission. Queue
+    // them behind its lifecycle lock, then commit that rollout successfully.
+    let guard = crate::utils::container::cargo::lifecycle_lock(key)
+      .lock_owned()
+      .await;
+    let mut older = Box::pin(refresh_after(&first.cargo, before, state));
+    let mut another = Box::pin(refresh_after(&first.cargo, before, state));
+    assert!(futures_util::poll!(older.as_mut()).is_pending());
+    assert!(futures_util::poll!(another.as_mut()).is_pending());
+    let next = accept_update().await;
+    let during = Some(observe().await.key);
+    assert_eq!(during, Some(next.operation.key));
+    fixture.finish(&next.operation).await;
+    drop(guard);
+    let (older, another) = futures::join!(older, another);
+    assert_eq!(older.unwrap(), during);
+    assert_eq!(another.unwrap(), during);
+    assert_eq!(observe().await.key, next.operation.key);
+
+    // A rotation observed during that rollout still needs its own admission.
+    // With no assigned replica the real executor fails, so its completion
+    // cannot cover a delayed rotation either.
+    let task = format!("Cargo@{key}");
+    let fresh = refresh_after(&next.cargo, during, state)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_ne!(fresh, next.operation.key);
+    state.inner.task_manager.wait_task(&task).await;
+    let failed = observe().await;
+    assert_eq!(failed.key, fresh);
+    assert_eq!(failed.outcome.as_deref(), Some("failed"));
+    let retry = refresh_after(&next.cargo, during, state)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_ne!(retry, failed.key);
+    state.inner.task_manager.wait_task(&task).await;
+    fixture.cleanup().await;
+  }
+
+  #[ntex::test]
   async fn cargo_stale_operations_cannot_mutate_successor_or_recreated_identity()
    {
     let mut fixture = Fixture::new().await;
@@ -842,6 +967,7 @@ mod tests {
         .await
         .unwrap();
     let replacement = fixture.replacement();
+    let captured = fixture.cargo.clone();
     let second = fixture.operation(replacement.key, "update").await;
     let accepted = CargoDb::accept_operation(
       &fixture.cargo,
@@ -908,6 +1034,18 @@ mod tests {
     assert_eq!(fixture.cargo.status.wanted, ObjPsStatusKind::Start);
     assert_eq!(fixture.cargo.status.actual, ObjPsStatusKind::Fail);
     assert_eq!(fixture.cargo.status.prev_actual, ObjPsStatusKind::Updating);
+    let stale = crate::tasks::cargo::refresh(&captured, &fixture.system.state)
+      .await
+      .unwrap_err();
+    assert_eq!(stale.status, ntex::http::StatusCode::CONFLICT);
+    assert_eq!(
+      OperationDb::current("Cargo", &second.resource_key, fixture.pool())
+        .await
+        .unwrap()
+        .unwrap()
+        .key,
+      second.key
+    );
     let deletion = fixture.operation(accepted.cargo.spec.key, "delete").await;
     CargoDb::accept_operation(
       &fixture.cargo,
@@ -957,6 +1095,17 @@ mod tests {
     assert_ne!(
       CargoDb::incarnation(&key, fixture.pool()).await.unwrap(),
       second.incarnation_key
+    );
+    let stale =
+      crate::tasks::cargo::refresh(&accepted.cargo, &fixture.system.state)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.status, ntex::http::StatusCode::CONFLICT);
+    assert!(
+      OperationDb::current("Cargo", &key, fixture.pool())
+        .await
+        .unwrap()
+        .is_none()
     );
     fixture.cleanup().await;
   }

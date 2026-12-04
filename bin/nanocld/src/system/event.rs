@@ -100,32 +100,29 @@ async fn update(
       };
       log::debug!("found {} cargoes using secret {key}", cargoes.len());
       for cargo in cargoes {
-        // Preserve the existing completion barrier, then accept a refresh of
-        // the captured revision. Waiting outside the serial event loop lets
-        // rollout handoff events reach subscribers before retained cleanup.
+        // Refresh snapshots current ownership before it waits. Keeping the wait
+        // outside the event loop lets rollout handoff events reach subscribers.
         let state = state.clone();
+        let secret_key = key.to_owned();
         ntex::rt::spawn(async move {
-          state
-            .inner
-            .task_manager
-            .wait_task(&format!("Cargo@{}", cargo.spec.cargo_key))
-            .await;
-          if let Err(error) = crate::tasks::cargo::refresh(
-            &cargo.spec.cargo_key,
-            cargo.spec.key,
-            &state,
-          )
-          .await
-          {
-            log::warn!(
-              "unable to refresh Cargo {} after secret change: {error}",
-              cargo.spec.cargo_key
-            );
-            state.emit_error_native_action(
-              &cargo,
-              NativeEventAction::Update,
-              Some("Secret refresh could not acquire ownership of the captured Cargo revision".into()),
-            );
+          match crate::tasks::cargo::refresh(&cargo, &state).await {
+            Ok(Some(_)) => {}
+            Ok(None) => log::info!(
+              "Deferred secret refresh for Cargo {} after update to secret {}",
+              cargo.spec.cargo_key.escape_debug(),
+              secret_key.escape_debug()
+            ),
+            Err(error) => {
+              log::warn!(
+                "unable to refresh Cargo {} after secret change: {error}",
+                cargo.spec.cargo_key
+              );
+              state.emit_error_native_action(
+                &cargo,
+                NativeEventAction::Update,
+                Some("Secret refresh could not acquire ownership of the captured Cargo revision".into()),
+              );
+            }
           }
         });
       }
@@ -315,8 +312,10 @@ mod tests {
     cargo.spec.containers[0].image_pull_secret = Some("registry".to_owned());
     cargo.spec.init_containers = vec![container("migrate")];
     cargo.spec.init_containers[0].secrets = vec!["init-env".to_owned()];
+    cargo.spec.init_containers[0].image_pull_secret =
+      Some("init-registry".to_owned());
 
-    for key in ["shared", "app-env", "registry", "init-env"] {
+    for key in ["shared", "app-env", "registry", "init-env", "init-registry"] {
       assert!(cargo_references_secret(&cargo, key));
     }
     assert!(!cargo_references_secret(&cargo, "unrelated"));

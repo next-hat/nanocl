@@ -61,6 +61,7 @@ pub(crate) struct EnsureExistingSlotOpts<'a> {
   pub(crate) container_name: &'a str,
   pub(crate) essential: bool,
   pub(crate) config: &'a DockerConfig,
+  pub(crate) uses_runtime_secrets: bool,
   pub(crate) state: &'a CargoRuntimeContext,
 }
 

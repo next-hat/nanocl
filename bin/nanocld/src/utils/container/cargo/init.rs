@@ -49,7 +49,7 @@ pub(super) async fn reconcile_containers(
       state,
     )
     .await?;
-    let slot = ensure_existing_slot(EnsureExistingSlotOpts {
+    let (slot, running) = ensure_existing_slot(EnsureExistingSlotOpts {
       cargo,
       task,
       mapping,
@@ -57,10 +57,12 @@ pub(super) async fn reconcile_containers(
       container_name: &declared.name,
       essential: true,
       config: &config,
+      uses_runtime_secrets: !cargo.spec.secrets.is_empty()
+        || !declared.secrets.is_empty(),
       state,
     })
     .await?;
-    wait_init(&slot.process, state).await?;
+    wait_init(&slot.process, running, state).await?;
     slots.push(slot);
   }
   Ok(())
@@ -117,6 +119,7 @@ pub(super) async fn create_candidate_containers(
         .last()
         .expect("an init candidate was just inserted")
         .process,
+      None,
       state,
     )
     .await?;
@@ -126,9 +129,13 @@ pub(super) async fn create_candidate_containers(
 
 async fn wait_init(
   process: &Process,
+  running: Option<ContainerInspectResponse>,
   state: &CargoRuntimeContext,
 ) -> IoResult<()> {
-  let inspected = inspect_process(&process.key, state).await?;
+  let inspected = match running {
+    Some(observed) => observed,
+    None => inspect_process(&process.key, state).await?,
+  };
   let container_state = inspected.state.as_ref();
   let running = container_state
     .and_then(|state| state.running)
