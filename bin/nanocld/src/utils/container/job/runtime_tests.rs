@@ -1294,6 +1294,62 @@ async fn job_runtime_delete_retries_partial_removal_and_clears_absent_process()
 }
 
 #[ntex::test]
+async fn job_runtime_delete_rejects_missing_or_empty_listed_id() {
+  let fixture = Fixture::new(Mode::Success).await;
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  crate::tasks::job::start(name, &fixture.state)
+    .await
+    .unwrap();
+  let run = fixture.wait_state("Succeeded").await;
+  let before = JobDb::inspect_run(name, run.key, pool).await.unwrap();
+  let id = before.steps[1].container_id.as_deref().unwrap();
+  for invalid in [None, Some(String::new())] {
+    fixture
+      .docker
+      .listed_ids
+      .lock()
+      .unwrap()
+      .insert(id.into(), invalid);
+    let failed = fixture.delete_and_wait().await;
+    assert_eq!(failed.outcome.as_deref(), Some("failed"));
+    let diagnostic = failed.diagnostic.unwrap();
+    assert!(
+      diagnostic["Reason"]
+        .as_str()
+        .unwrap()
+        .contains("immutable ID"),
+      "{diagnostic}"
+    );
+    assert_eq!(fixture.current().await.key, run.key);
+    assert_eq!(
+      JobDb::inspect_run(name, run.key, pool).await.unwrap(),
+      before
+    );
+    assert!(
+      !fixture
+        .docker
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.starts_with("DELETE ") || r.ends_with("/stop"))
+    );
+  }
+  fixture.docker.listed_ids.lock().unwrap().remove(id);
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
+  );
+  assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
+  assert_eq!(
+    JobDb::inspect_run(name, run.key, pool).await.unwrap(),
+    before
+  );
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
 async fn job_runtime_delete_detects_an_extra_cached_id_for_a_recorded_step() {
   let fixture = Fixture::new(Mode::Success).await;
   let name = &fixture.job.spec.name;
@@ -1547,6 +1603,31 @@ async fn job_runtime_historical_delete_conflict_leaves_active_executor_running()
   assert_eq!(json!(after), json!(before));
   assert_eq!(fixture.docker.runtimes.lock().unwrap().len(), 3);
 
+  // Only the historical step now identifies this container. Its contradictory
+  // labels exclude it from the incarnation listing and its Process is absent.
+  ProcessDb::del_by_pk(older_id, pool).await.unwrap();
+  {
+    let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+    let older = runtimes.iter_mut().find(|r| r.id == older_id).unwrap();
+    older
+      .config
+      .labels
+      .as_mut()
+      .unwrap()
+      .insert(INCARNATION_LABEL.into(), uuid::Uuid::new_v4().to_string());
+  }
+  fixture.docker.requests.lock().unwrap().clear();
+  fixture.assert_active_delete_ownership_rejected().await;
+  assert!(
+    fixture
+      .docker
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|r| r.ends_with(&format!("/{older_id}/json")))
+  );
+
   // The admitted executor still owns the active run and can launch step 1.
   fixture.docker.release.store(true, Ordering::SeqCst);
   fixture.docker.wake.notify_waiters();
@@ -1687,7 +1768,8 @@ async fn job_runtime_bootstrap_defers_process_refresh_during_control() {
 }
 
 #[ntex::test]
-async fn job_runtime_bootstrap_keeps_processes_when_listed_id_is_missing() {
+async fn job_runtime_bootstrap_keeps_processes_when_job_identity_is_incomplete()
+{
   let fixture = Fixture::new(Mode::Success).await;
   let name = &fixture.job.spec.name;
   let pool = &fixture.state.inner.pool;
@@ -1709,12 +1791,26 @@ async fn job_runtime_bootstrap_keeps_processes_when_listed_id_is_missing() {
     runtimes.push(other.clone());
     other
   };
-  let snapshot = serde_json::from_value(other.inspect()).unwrap();
-  utils::system::sync_process(&other_name, "job", &snapshot, &fixture.state)
+  // The cached ID can claim a different Job. Incomplete listings provide no
+  // basis to adopt or delete that existing observation.
+  let mut cached = fixture.docker.runtimes.lock().unwrap()[0].clone();
+  cached.id.clone_from(&other.id);
+  let snapshot = serde_json::from_value(cached.inspect()).unwrap();
+  utils::system::sync_process(name, "job", &snapshot, &fixture.state)
     .await
     .unwrap();
   let before = ProcessDb::read_by_pk(&other.id, pool).await.unwrap();
-  for listed_id in [None, Some(String::new())] {
+  let new_id = uuid::Uuid::new_v4().to_string();
+  let id_error = "without an immutable ID";
+  let name_error = "without a Job name label";
+  for (listed_id, listed_name, expected) in [
+    (None, Some(other_name.as_str()), id_error),
+    (Some(""), Some(other_name.as_str()), id_error),
+    (Some(" "), Some(other_name.as_str()), id_error),
+    (Some(other.id.as_str()), None, name_error),
+    (Some(other.id.as_str()), Some(" "), name_error),
+    (Some(new_id.as_str()), Some(""), name_error),
+  ] {
     let guard = lifecycle_lock(name).lock_owned().await;
     ProcessDb::del_by_pk(valid_id, pool).await.unwrap();
     fixture
@@ -1722,7 +1818,20 @@ async fn job_runtime_bootstrap_keeps_processes_when_listed_id_is_missing() {
       .listed_ids
       .lock()
       .unwrap()
-      .insert(other.id.clone(), listed_id);
+      .insert(other.id.clone(), listed_id.map(str::to_owned));
+    {
+      let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+      let runtime = runtimes.iter_mut().find(|r| r.id == other.id).unwrap();
+      if listed_id == Some(new_id.as_str()) {
+        runtime.id.clone_from(&new_id);
+      }
+      let labels = runtime.config.labels.as_mut().unwrap();
+      if let Some(name) = listed_name {
+        labels.insert("io.nanocl.j".into(), name.into());
+      } else {
+        labels.remove("io.nanocl.j");
+      }
+    }
     let error = tokio::time::timeout(
       Duration::from_secs(10),
       utils::system::sync_processes(&fixture.state),
@@ -1730,15 +1839,16 @@ async fn job_runtime_bootstrap_keeps_processes_when_listed_id_is_missing() {
     .await
     .expect("Bootstrap blocked on an in-flight Job")
     .unwrap_err();
-    assert!(
-      error.to_string().contains("without an immutable ID"),
-      "{error}"
-    );
+    assert!(error.to_string().contains(expected), "{error}");
     let after = ProcessDb::read_by_pk(&other.id, pool).await.unwrap();
     assert_eq!(json!(after), json!(before));
     drop(guard);
     fixture.wait_for_process(valid_id).await;
   }
+  let missing = ProcessDb::transform_read_by_pk(&new_id, pool)
+    .await
+    .unwrap_err();
+  assert_eq!(missing.inner.kind(), std::io::ErrorKind::NotFound);
   fixture.cleanup().await;
 }
 

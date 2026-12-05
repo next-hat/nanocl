@@ -845,19 +845,29 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
     BTreeMap::<String, Vec<CargoBootstrapProcess>>::new();
   let mut jobs = BTreeMap::<String, Vec<String>>::new();
   let mut others = Vec::new();
-  let mut missing_job_id = false;
+  let mut incomplete_job = None;
   for container_summary in containers {
     let labels = container_summary.labels.as_ref();
     if labels
       .and_then(|labels| labels.get(LABEL_KIND))
       .is_some_and(|kind| kind == "job")
     {
-      let Some(id) = container_summary.id.filter(|id| !id.is_empty()) else {
-        missing_job_id = true;
+      let Some(id) = container_summary.id.filter(|id| !id.trim().is_empty())
+      else {
+        incomplete_job.get_or_insert_with(|| {
+          "Docker listed a Job container without an immutable ID".to_owned()
+        });
         continue;
       };
-      if let Some(key) = labels.and_then(|labels| labels.get("io.nanocl.j")) {
+      if let Some(key) = labels
+        .and_then(|labels| labels.get("io.nanocl.j"))
+        .filter(|key| !key.trim().is_empty())
+      {
         jobs.entry(key.clone()).or_default().push(id.clone());
+      } else {
+        incomplete_job.get_or_insert_with(|| {
+          format!("Docker listed Job container {id} without a Job name label")
+        });
       }
       // A listed ID is present even when its Job refresh must be deferred.
       ids.push(id);
@@ -1008,10 +1018,10 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
       Err(error) => return Err(error),
     }
   }
-  if missing_job_id {
+  if let Some(reason) = incomplete_job {
     return Err(IoError::invalid_data(
       "Sync Job process",
-      "Docker listed a Job container without an immutable ID; cannot confirm stale processes",
+      &format!("{reason}. Cannot confirm stale processes"),
     ));
   }
   let stale_ids = stale_process_ids(initial_ids, &ids);
