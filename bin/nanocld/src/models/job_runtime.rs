@@ -30,6 +30,8 @@ pub(crate) struct JobDeletionInventory {
   pub by_run: HashMap<uuid::Uuid, HashMap<i32, String>>,
   pub by_id: HashMap<String, (uuid::Uuid, i32)>,
   pub process_ids: HashSet<String>,
+  /// Historical IDs confirmed absent during this deletion's active-run preflight.
+  pub absent_terminal_ids: HashSet<String>,
 }
 
 pub(crate) type JobLifecycleLock = Arc<tokio::sync::Mutex<()>>;

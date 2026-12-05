@@ -292,7 +292,7 @@ async fn inspect_run(
     .into_iter()
     .map(|container| immutable_id(container.id))
     .collect::<IoResult<Vec<_>>>()?;
-  inspect_inventory(run, steps, ids, state).await
+  inspect_inventory(run, steps, ids, None, state).await
 }
 
 /// Check both directions: the labelled step may have a recorded ID, and the
@@ -361,14 +361,22 @@ async fn inspect_inventory(
   run: &JobRunDb,
   steps: &[JobRunStepDb],
   mut ids: Vec<String>,
+  previously_absent: Option<&std::collections::HashSet<String>>,
   state: &SystemState,
 ) -> IoResult<JobRunInventory> {
-  for id in steps.iter().filter_map(|step| step.container_id.clone()) {
-    ids.push(immutable_id(Some(id))?);
+  let mut inventory = JobRunInventory::default();
+  for step in steps {
+    if let Some(id) = &step.container_id {
+      let id = immutable_id(Some(id.clone()))?;
+      if previously_absent.is_some_and(|absent| absent.contains(&id)) {
+        inventory.absent.push((step.step_index, id));
+      } else {
+        ids.push(id);
+      }
+    }
   }
   ids.sort();
   ids.dedup();
-  let mut inventory = JobRunInventory::default();
   let mut positions = HashMap::new();
   for id in ids {
     let runtime =
@@ -1234,7 +1242,7 @@ impl JobDeletionInventory {
     job: &Job,
     state: &SystemState,
   ) -> IoResult<Self> {
-    let inventory = Self::load(job, state).await?;
+    let mut inventory = Self::load(job, state).await?;
     let pool = &state.inner.pool;
     let mut after = None;
     let mut claimed_runs_seen = 0;
@@ -1248,7 +1256,13 @@ impl JobDeletionInventory {
       let mut steps = page_steps(&page, state).await?;
       for run in page {
         let mut run_steps = steps.remove(&run.key).unwrap_or_default();
-        inventory.inspect_steps(&run, &mut run_steps, state).await?;
+        let inspected =
+          inventory.inspect_steps(&run, &mut run_steps, state).await?;
+        if run.finished_at.is_some() {
+          inventory
+            .absent_terminal_ids
+            .extend(inspected.absent.into_iter().map(|(_, id)| id));
+        }
         if inventory.by_run.contains_key(&run.key) {
           claimed_runs_seen += 1;
         }
@@ -1303,7 +1317,17 @@ impl JobDeletionInventory {
         "Container refers to a step outside the accepted definition",
       ));
     }
-    inspect_inventory(run, steps, Vec::new(), state).await
+    inspect_inventory(
+      run,
+      steps,
+      Vec::new(),
+      run
+        .finished_at
+        .is_some()
+        .then_some(&self.absent_terminal_ids),
+      state,
+    )
+    .await
   }
 }
 
@@ -1359,9 +1383,14 @@ async fn remove_run(
     }
   }
   for (index, id, runtime) in inventory.present {
-    if stop_container(run, index, &id, &runtime, state)
-      .await?
-      .is_some()
+    // A terminal run needs no settlement. If it restarted after this fresh
+    // inspection, Docker's non-forced removal must refuse the running ID.
+    let stopped = run.finished_at.is_some()
+      && observation(&runtime)? != JobRuntimeObservation::Running;
+    if stopped
+      || stop_container(run, index, &id, &runtime, state)
+        .await?
+        .is_some()
     {
       match state
         .inner

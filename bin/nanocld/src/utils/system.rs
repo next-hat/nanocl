@@ -812,6 +812,58 @@ async fn sync_deferred_job_processes(
   }
 }
 
+/// An incomplete Job listing can hide an ID that used to belong to a Cargo or
+/// VM. Forget its cached observation only after a fresh 404 for that exact ID.
+async fn cleanup_unlisted_non_job_processes(
+  ids: Vec<String>,
+  state: &SystemState,
+) -> IoResult<()> {
+  if ids.is_empty() {
+    return Ok(());
+  }
+  let node = state.inner.config.hostname.clone();
+  let pool = &state.inner.pool;
+  let snapshots = run_query_owned(pool, (), move |conn| {
+    Ok(
+      processes::table
+        .filter(processes::key.eq_any(ids))
+        .filter(processes::node_name.eq(node))
+        .filter(processes::kind.eq_any(["cargo", "vm"]))
+        .load::<ProcessDb>(conn)
+        .map_err(ProcessDb::map_err)?,
+    )
+  })
+  .await?;
+  let mut first_error = None;
+  let mut removed = false;
+  for snapshot in snapshots {
+    let result = match state
+      .inner
+      .docker_api
+      .inspect_container(&snapshot.key, None)
+      .await
+    {
+      Ok(_) => continue,
+      Err(bollard_next::errors::Error::DockerResponseServerError {
+        status_code: 404,
+        ..
+      }) => snapshot.delete_observation_if_current(pool).await,
+      Err(error) => Err(*error.map_err_context(|| "Confirm stale Process")),
+    };
+    match result {
+      Ok(changed) => removed |= changed,
+      Err(error) => {
+        log::warn!("Bootstrap stale Process {}: {error}", snapshot.key);
+        first_error.get_or_insert(error);
+      }
+    }
+  }
+  if removed {
+    emit_process_sync(state);
+  }
+  first_error.map_or(Ok(()), Err)
+}
+
 /// Rebuild observed process rows and adopt installer/bootstrap Cargoes whose
 /// desired rows do not exist yet.
 pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
@@ -1018,13 +1070,17 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
       Err(error) => return Err(error),
     }
   }
-  if let Some(reason) = incomplete_job {
-    return Err(IoError::invalid_data(
-      "Sync Job process",
-      &format!("{reason}. Cannot confirm stale processes"),
-    ));
-  }
   let stale_ids = stale_process_ids(initial_ids, &ids);
+  if let Some(mut reason) = incomplete_job {
+    if let Err(error) =
+      cleanup_unlisted_non_job_processes(stale_ids, state).await
+    {
+      reason.push_str(&format!(
+        ". Checking stale Cargo and VM processes failed: {error}"
+      ));
+    }
+    return Err(IoError::invalid_data("Sync Job process", &reason));
+  }
   if !stale_ids.is_empty() {
     let filter = GenericFilter::new()
       .r#where("key", GenericClause::In(stale_ids))

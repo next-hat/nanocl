@@ -1103,6 +1103,19 @@ async fn job_runtime_delete_active_run_stops_it_and_retains_history() {
   let run = fixture.current().await;
   assert_ne!(run.key, older.key);
   assert_eq!(fixture.docker.runtimes.lock().unwrap().len(), 3);
+  // The other historical step is already absent in Docker, but still has its
+  // Process row. One preflight inspection proves absence for this deletion.
+  let missing_id = history.steps[1].container_id.as_deref().unwrap();
+  ProcessDb::read_by_pk(missing_id, &fixture.state.inner.pool)
+    .await
+    .unwrap();
+  fixture
+    .docker
+    .runtimes
+    .lock()
+    .unwrap()
+    .retain(|runtime| runtime.id != missing_id);
+  fixture.docker.requests.lock().unwrap().clear();
   assert_eq!(
     fixture.delete_and_wait().await.outcome.as_deref(),
     Some("completed")
@@ -1129,6 +1142,14 @@ async fn job_runtime_delete_active_run_stops_it_and_retains_history() {
   assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
   {
     let requests = fixture.docker.requests.lock().unwrap();
+    let inspect_missing = format!("/{missing_id}/json");
+    assert_eq!(
+      requests
+        .iter()
+        .filter(|request| request.ends_with(&inspect_missing))
+        .count(),
+      1
+    );
     let stop = requests
       .iter()
       .position(|r| r.ends_with(&format!("/{older_id}/stop")))
@@ -1139,11 +1160,12 @@ async fn job_runtime_delete_active_run_stops_it_and_retains_history() {
         .any(|r| r.ends_with(&format!("/{older_id}/json")))
     );
   }
-  let absent =
-    ProcessDb::transform_read_by_pk(older_id, &fixture.state.inner.pool)
+  for id in [older_id, missing_id] {
+    let absent = ProcessDb::transform_read_by_pk(id, &fixture.state.inner.pool)
       .await
       .unwrap_err();
-  assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+  }
   assert_eq!(
     JobDb::inspect_run(
       &fixture.job.spec.name,
@@ -1262,6 +1284,15 @@ async fn job_runtime_delete_retries_partial_removal_and_clears_absent_process()
   utils::system::sync_process(name, "job", &snapshot, &fixture.state)
     .await
     .unwrap();
+  let running_before_retry = fixture
+    .docker
+    .runtimes
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|runtime| runtime.running)
+    .map(|runtime| runtime.id.clone())
+    .collect::<Vec<_>>();
   let request_count = fixture.docker.requests.lock().unwrap().len();
   let retry = fixture.delete_and_wait().await;
   assert_eq!(retry.outcome.as_deref(), Some("completed"));
@@ -1283,10 +1314,23 @@ async fn job_runtime_delete_retries_partial_removal_and_clears_absent_process()
       before
     );
     for step in before.steps {
-      let absent =
-        ProcessDb::transform_read_by_pk(&step.container_id.unwrap(), pool)
-          .await
-          .unwrap_err();
+      let id = step.container_id.unwrap();
+      let inspect = format!("/{id}/json");
+      assert_eq!(
+        fixture.docker.requests.lock().unwrap()[request_count..]
+          .iter()
+          .filter(|request| request.ends_with(&inspect))
+          .count(),
+        if running_before_retry.contains(&id) {
+          2
+        } else {
+          1
+        },
+        "only a running container needs a second inspection to confirm its stop"
+      );
+      let absent = ProcessDb::transform_read_by_pk(&id, pool)
+        .await
+        .unwrap_err();
       assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
     }
   }
@@ -1800,6 +1844,35 @@ async fn job_runtime_bootstrap_keeps_processes_when_job_identity_is_incomplete()
     .await
     .unwrap();
   let before = ProcessDb::read_by_pk(&other.id, pool).await.unwrap();
+  // An incomplete list can hide a live container behind a stale VM observation.
+  let mut present = cached.clone();
+  present.id = uuid::Uuid::new_v4().to_string();
+  present.config.labels = None;
+  fixture
+    .docker
+    .runtimes
+    .lock()
+    .unwrap()
+    .push(present.clone());
+  let stale_cargo = uuid::Uuid::new_v4().to_string();
+  let stale_vm = uuid::Uuid::new_v4().to_string();
+  for (id, kind, key_label) in [
+    (&present.id, "vm", "io.nanocl.v"),
+    (&stale_vm, "vm", "io.nanocl.v"),
+    (&stale_cargo, "cargo", "io.nanocl.c"),
+  ] {
+    let mut observation = cached.clone();
+    observation.id.clone_from(id);
+    observation.config.labels = Some(HashMap::from([
+      ("io.nanocl.kind".into(), kind.into()),
+      (key_label.into(), other_name.clone()),
+    ]));
+    let snapshot = serde_json::from_value(observation.inspect()).unwrap();
+    utils::system::sync_process(&other_name, kind, &snapshot, &fixture.state)
+      .await
+      .unwrap();
+  }
+  let present_before = ProcessDb::read_by_pk(&present.id, pool).await.unwrap();
   let new_id = uuid::Uuid::new_v4().to_string();
   let id_error = "without an immutable ID";
   let name_error = "without a Job name label";
@@ -1842,6 +1915,24 @@ async fn job_runtime_bootstrap_keeps_processes_when_job_identity_is_incomplete()
     assert!(error.to_string().contains(expected), "{error}");
     let after = ProcessDb::read_by_pk(&other.id, pool).await.unwrap();
     assert_eq!(json!(after), json!(before));
+    let present_after = ProcessDb::read_by_pk(&present.id, pool).await.unwrap();
+    assert_eq!(json!(present_after), json!(present_before));
+    for id in [&stale_cargo, &stale_vm] {
+      let absent = ProcessDb::transform_read_by_pk(id, pool).await.unwrap_err();
+      assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+      assert!(
+        fixture
+          .docker
+          .requests
+          .lock()
+          .unwrap()
+          .iter()
+          .any(|request| {
+            request.starts_with("GET ")
+              && request.ends_with(&format!("/containers/{id}/json"))
+          })
+      );
+    }
     drop(guard);
     fixture.wait_for_process(valid_id).await;
   }
