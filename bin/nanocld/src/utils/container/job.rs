@@ -267,6 +267,14 @@ async fn inventory(
   state: &SystemState,
 ) -> IoResult<Vec<(i32, String, ContainerInspectResponse)>> {
   let steps = JobRunDb::steps(run.key, &state.inner.pool).await?;
+  Ok(inspect_run(run, &steps, state).await?.present)
+}
+
+async fn inspect_run(
+  run: &JobRunDb,
+  steps: &[JobRunStepDb],
+  state: &SystemState,
+) -> IoResult<JobRunInventory> {
   let containers = list_containers(
     vec![
       format!("{RUN_LABEL}={}", run.key),
@@ -283,7 +291,7 @@ async fn inventory(
         .ok_or_else(|| conflict("Docker inventory has no immutable ID"))
     })
     .collect::<IoResult<Vec<_>>>()?;
-  Ok(inspect_inventory(run, &steps, ids, state).await?.present)
+  inspect_inventory(run, steps, ids, state).await
 }
 
 /// Check both directions: the labelled step may have a recorded ID, and the
@@ -553,13 +561,24 @@ async fn settle_observed(
   state: &SystemState,
 ) -> IoResult<bool> {
   let observed = inventory(run, state).await?;
+  settle_inventory(run, &observed, fallback, reason, owner, state).await
+}
+
+async fn settle_inventory(
+  run: &JobRunDb,
+  observed: &[(i32, String, ContainerInspectResponse)],
+  fallback: &str,
+  reason: String,
+  owner: &OperationGuard,
+  state: &SystemState,
+) -> IoResult<bool> {
   let mut running = false;
   let mut uncertain_creation = false;
   let present = observed
     .iter()
     .map(|(_, id, _)| id.clone())
     .collect::<std::collections::HashSet<_>>();
-  for (index, id, runtime) in &observed {
+  for (index, id, runtime) in observed {
     match record_observation(run, *index, id, runtime, owner, state).await? {
       JobRuntimeObservation::Running => running = true,
       JobRuntimeObservation::NotStarted => {
@@ -658,7 +677,7 @@ async fn settle_observed(
   let (reason, exit) = if outcome == "Failed"
     && let Some(step) = failed_step
     && let Some((code, oom_killed)) =
-      settled_step_exit(step, &observed, fallback)
+      settled_step_exit(step, observed, fallback)
   {
     (
       format!(
@@ -1106,6 +1125,46 @@ async fn stop_container(
   Ok(Some(confirmed))
 }
 
+async fn stop_run(
+  run: &JobRunDb,
+  observed: &[(i32, String, ContainerInspectResponse)],
+  owner: &OperationGuard,
+  state: &SystemState,
+) -> IoResult<()> {
+  if run.finished_at.is_none() {
+    let steps = JobRunDb::steps(run.key, &state.inner.pool).await?;
+    for (index, id, _) in observed {
+      let missing_id = steps.iter().any(|step| {
+        step.step_index == *index
+          && step.finished_at.is_none()
+          && step.container_id.is_none()
+      });
+      if missing_id
+        && !JobRunDb::attach_container(
+          run,
+          *index,
+          id,
+          owner.clone(),
+          &state.inner.pool,
+        )
+        .await?
+      {
+        return Err(conflict(
+          "Observed container could not be recorded before stopping its Job step",
+        ));
+      }
+    }
+  }
+  for (index, id, runtime) in observed {
+    if let Some(confirmed) =
+      stop_container(run, *index, id, runtime, state).await?
+    {
+      record_observation(run, *index, id, &confirmed, owner, state).await?;
+    }
+  }
+  Ok(())
+}
+
 impl JobDeletionInventory {
   fn add(&mut self, id: String, run: uuid::Uuid, index: i32) -> IoResult<()> {
     if let Some(previous) = self.by_id.insert(id.clone(), (run, index))
@@ -1208,7 +1267,36 @@ async fn remove_run(
     ));
   }
   // Every recorded ID is inspected even when the incarnation listing omitted it.
-  let inventory = inspect_inventory(run, &steps, Vec::new(), state).await?;
+  let mut inventory = inspect_inventory(run, &steps, Vec::new(), state).await?;
+  if run.finished_at.is_none() {
+    // Both Docker and cached Process claims have been checked before any stop
+    // or Process refresh. Settlement may create observations for these IDs.
+    stop_run(run, &inventory.present, owner, state).await?;
+    deletion
+      .process_ids
+      .extend(inventory.present.iter().map(|(_, id, _)| id.clone()));
+    inventory = inspect_run(run, &steps, state).await?;
+    for (index, id, _) in &inventory.present {
+      if !steps.iter().any(|step| {
+        step.step_index == *index && step.container_id.as_deref() == Some(id)
+      }) {
+        return Err(conflict("Job runtime inventory changed during deletion"));
+      }
+      deletion.process_ids.insert(id.clone());
+    }
+    if !settle_inventory(
+      run,
+      &inventory.present,
+      "Interrupted",
+      "Job delete requested".into(),
+      owner,
+      state,
+    )
+    .await?
+    {
+      return Err(conflict("Job runtime stop remains unconfirmed"));
+    }
+  }
   for (index, id, runtime) in inventory.present {
     if stop_container(run, index, &id, &runtime, state)
       .await?
@@ -1254,17 +1342,26 @@ async fn remove_run(
 }
 
 async fn remove_incarnation(
-  job: &Job,
+  accepted: &AcceptedJobControl,
   owner: &OperationGuard,
   state: &SystemState,
 ) -> IoResult<()> {
   let pool = &state.inner.pool;
+  let job = &accepted.job;
   let mut page =
     JobRunDb::incarnation_page(job.incarnation_key, None, pool).await?;
   if page.is_empty() {
     return Ok(());
   }
   let mut inventory = JobDeletionInventory::load(job, state).await?;
+  let active = accepted
+    .run
+    .as_ref()
+    .filter(|run| run.finished_at.is_none());
+  if let Some(run) = active {
+    let steps = JobRunDb::steps(run.key, pool).await?;
+    remove_run(run, steps, &mut inventory, owner, state).await?;
+  }
   while let Some(last) = page.last() {
     let after = Some(last.key);
     let keys = page.iter().map(|run| run.key).collect::<Vec<_>>();
@@ -1273,6 +1370,14 @@ async fn remove_incarnation(
       steps.entry(step.run_key).or_default().push(step);
     }
     for run in page {
+      if active.is_some_and(|active| active.key == run.key) {
+        continue;
+      }
+      if run.finished_at.is_none() {
+        return Err(conflict(
+          "An unfinished Job run is not the accepted current run",
+        ));
+      }
       remove_run(
         &run,
         steps.remove(&run.key).unwrap_or_default(),
@@ -1300,16 +1405,9 @@ pub(crate) async fn control(
   state: &SystemState,
 ) -> IoResult<bool> {
   let deleting = accepted.operation.action == "delete";
-  if let Some(run) = &accepted.run
-    && (!deleting || run.finished_at.is_none())
-  {
-    for (index, id, runtime) in inventory(run, state).await? {
-      if let Some(confirmed) =
-        stop_container(run, index, &id, &runtime, state).await?
-      {
-        record_observation(run, index, &id, &confirmed, owner, state).await?;
-      }
-    }
+  if !deleting && let Some(run) = &accepted.run {
+    let observed = inventory(run, state).await?;
+    stop_run(run, &observed, owner, state).await?;
     if run.finished_at.is_none()
       && !settle_observed(
         run,
@@ -1324,7 +1422,7 @@ pub(crate) async fn control(
     }
   }
   if deleting {
-    remove_incarnation(&accepted.job, owner, state).await?;
+    remove_incarnation(accepted, owner, state).await?;
     if accepted.job.spec.schedule.is_some() {
       utils::cron::remove_cron_rule(&accepted.job, state).await?;
     }

@@ -1337,6 +1337,20 @@ async fn job_runtime_delete_validates_and_discovers_unrecorded_containers() {
     .lock()
     .unwrap()
     .retain(|runtime| runtime.id != foreign);
+  // The valid, still-unrecorded container is running when the explicit retry
+  // inspects it. Docker then reports that it disappeared during stop.
+  {
+    let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+    let runtime = runtimes.iter_mut().find(|r| r.id == owned).unwrap();
+    runtime.running = true;
+    runtime.started = true;
+  }
+  *fixture.docker.disappear_on_stop.lock().unwrap() = Some(owned.clone());
+  assert!(
+    JobRunDb::steps(accepted.run.key, pool).await.unwrap()[0]
+      .container_id
+      .is_none()
+  );
   assert_eq!(
     fixture.delete_and_wait().await.outcome.as_deref(),
     Some("completed")
@@ -1344,7 +1358,14 @@ async fn job_runtime_delete_validates_and_discovers_unrecorded_containers() {
   assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
   let steps = JobRunDb::steps(accepted.run.key, pool).await.unwrap();
   assert_eq!(steps[0].container_id.as_deref(), Some(owned.as_str()));
-  assert!(steps[0].started_at.is_none());
+  assert_eq!(steps[0].state, "Interrupted");
+  assert!(
+    steps[0]
+      .error
+      .as_deref()
+      .is_some_and(|error| error.contains("absent"))
+  );
+  assert_eq!(steps[0].exit_code, None);
   assert!(
     !fixture
       .docker
@@ -1354,6 +1375,78 @@ async fn job_runtime_delete_validates_and_discovers_unrecorded_containers() {
       .iter()
       .any(|r| r.ends_with("/start"))
   );
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_delete_preserves_conflicting_active_process_until_retry() {
+  let fixture = Fixture::new(Mode::BlockFirst).await;
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  crate::tasks::job::start(name, &fixture.state)
+    .await
+    .unwrap();
+  fixture.wait_blocked().await;
+  let run = fixture.current().await;
+  let steps = JobRunDb::steps(run.key, pool).await.unwrap();
+  let id = steps[0].container_id.as_deref().unwrap();
+  let runtime = fixture
+    .state
+    .inner
+    .docker_api
+    .inspect_container(id, None)
+    .await
+    .unwrap();
+  // Docker still reports the correct run. Only the cached Process contradicts it.
+  let mut foreign = runtime.clone();
+  foreign
+    .config
+    .as_mut()
+    .unwrap()
+    .labels
+    .as_mut()
+    .unwrap()
+    .insert(INCARNATION_LABEL.into(), uuid::Uuid::new_v4().to_string());
+  utils::system::sync_process(name, "job", &foreign, &fixture.state)
+    .await
+    .unwrap();
+  let before = ProcessDb::read_by_pk(id, pool).await.unwrap();
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("failed")
+  );
+  let after = ProcessDb::read_by_pk(id, pool).await.unwrap();
+  assert_eq!(json!(after), json!(before));
+  assert!(fixture.current().await.finished_at.is_none());
+  assert!(
+    fixture
+      .docker
+      .runtimes
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|r| r.id == id && r.running)
+  );
+  assert!(
+    !fixture
+      .docker
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|r| r.starts_with("DELETE ") || r.ends_with("/stop"))
+  );
+
+  utils::system::sync_process(name, "job", &runtime, &fixture.state)
+    .await
+    .unwrap();
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
+  );
+  let steps = JobRunDb::steps(run.key, pool).await.unwrap();
+  assert_eq!(steps[0].exit_code, Some(137));
+  assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
   fixture.cleanup().await;
 }
 
