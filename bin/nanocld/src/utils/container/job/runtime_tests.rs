@@ -65,6 +65,7 @@ struct DockerFixture {
   requests: Arc<Mutex<Vec<String>>>,
   release: Arc<AtomicBool>,
   wait_entered: Arc<AtomicBool>,
+  fail_second_removal: Arc<AtomicBool>,
   wake: Arc<tokio::sync::Notify>,
 }
 
@@ -238,11 +239,31 @@ async fn request(request: web::HttpRequest) -> web::HttpResponse {
     return web::HttpResponse::Ok().json(&json!({"StatusCode":code}));
   }
   if request.method() == ntex::http::Method::DELETE {
-    fixture
-      .runtimes
-      .lock()
-      .unwrap()
-      .retain(|runtime| runtime.id != id);
+    let mut runtimes = fixture.runtimes.lock().unwrap();
+    let Some(index) = runtimes.iter().position(|runtime| runtime.id == id)
+    else {
+      return web::HttpResponse::NotFound()
+        .json(&json!({"message":"No such container"}));
+    };
+    if runtimes[index].running {
+      return web::HttpResponse::Conflict()
+        .json(&json!({"message":"Container is running"}));
+    }
+    runtimes.remove(index);
+    // Docker removed the container, but the client did not receive confirmation.
+    if fixture.fail_second_removal.load(Ordering::SeqCst)
+      && fixture
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.starts_with("DELETE "))
+        .count()
+        == 2
+    {
+      return web::HttpResponse::InternalServerError()
+        .json(&json!({"message":"Removal response lost"}));
+    }
     return web::HttpResponse::NoContent().build();
   }
   if path.ends_with("/json") {
@@ -289,6 +310,7 @@ impl Fixture {
       requests: Default::default(),
       release: Default::default(),
       wait_entered: Default::default(),
+      fail_second_removal: Default::default(),
       wake: Default::default(),
     };
     let server_fixture = docker.clone();
@@ -374,6 +396,28 @@ impl Fixture {
     JobRunDb::get(job.current_run_key.unwrap(), &self.state.inner.pool)
       .await
       .unwrap()
+  }
+
+  async fn delete_and_wait(&self) -> OperationDb {
+    crate::tasks::job::delete(&self.job.spec.name, &self.state)
+      .await
+      .unwrap();
+    // Admission returns before the worker publishes the terminal event.
+    let _settled = tokio::time::timeout(
+      Duration::from_secs(30),
+      lifecycle_lock(&self.job.spec.name).lock_owned(),
+    )
+    .await
+    .expect("Job deletion did not settle");
+    let operation = OperationDb::current_for_incarnation(
+      self.job.incarnation_key,
+      &self.state.inner.pool,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(operation.action, "delete");
+    operation
   }
 
   async fn wait_state(&self, state: &str) -> JobRunDb {
@@ -889,35 +933,38 @@ async fn job_runtime_stop_publication_precedes_immediate_successor_start() {
 #[ntex::test]
 async fn job_runtime_delete_active_run_stops_it_and_retains_history() {
   let fixture = Fixture::new(Mode::BlockFirst).await;
+  fixture.docker.release.store(true, Ordering::SeqCst);
+  crate::tasks::job::start(&fixture.job.spec.name, &fixture.state)
+    .await
+    .unwrap();
+  let older = fixture.wait_state("Succeeded").await;
+  let history = JobDb::inspect_run(
+    &fixture.job.spec.name,
+    older.key,
+    &fixture.state.inner.pool,
+  )
+  .await
+  .unwrap();
+  fixture.docker.release.store(false, Ordering::SeqCst);
+  fixture.docker.wait_entered.store(false, Ordering::SeqCst);
   crate::tasks::job::start(&fixture.job.spec.name, &fixture.state)
     .await
     .unwrap();
   fixture.wait_blocked().await;
   let run = fixture.current().await;
-  crate::tasks::job::delete(&fixture.job.spec.name, &fixture.state)
-    .await
-    .unwrap();
-  let deadline = std::time::Instant::now() + Duration::from_secs(30);
-  loop {
-    let retained = JobRunDb::get(run.key, &fixture.state.inner.pool)
-      .await
-      .unwrap();
-    let removed = JobDb::transform_read_by_pk(
-      &fixture.job.spec.name,
-      &fixture.state.inner.pool,
-    )
-    .await
-    .is_err();
-    if retained.finished_at.is_some() && removed {
-      assert_eq!(retained.state, "Interrupted");
-      break;
-    }
-    assert!(
-      std::time::Instant::now() < deadline,
-      "Active Job deletion did not settle: {retained:?}; removed={removed}"
-    );
-    ntex::time::sleep(Duration::from_millis(20)).await;
-  }
+  assert_ne!(run.key, older.key);
+  assert_eq!(fixture.docker.runtimes.lock().unwrap().len(), 3);
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
+  );
+  let absent = JobDb::transform_read_by_pk(
+    &fixture.job.spec.name,
+    &fixture.state.inner.pool,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
   let detail = JobDb::inspect_run(
     &fixture.job.spec.name,
     run.key,
@@ -931,6 +978,318 @@ async fn job_runtime_delete_active_run_stops_it_and_retains_history() {
   assert!(detail.steps[1].container_id.is_none());
   assert_eq!(detail.steps[1].exit_code, None);
   assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
+  assert_eq!(
+    JobDb::inspect_run(
+      &fixture.job.spec.name,
+      older.key,
+      &fixture.state.inner.pool
+    )
+    .await
+    .unwrap(),
+    history
+  );
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_delete_retries_partial_removal_and_clears_absent_process()
+{
+  use nanocl_stubs::generic::{GenericClause, GenericFilter};
+
+  let fixture = Fixture::new(Mode::Success).await;
+  fixture
+    .docker
+    .fail_second_removal
+    .store(true, Ordering::SeqCst);
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  let mut history = Vec::new();
+  for _ in 0..2 {
+    crate::tasks::job::start(name, &fixture.state)
+      .await
+      .unwrap();
+    let run = fixture.wait_state("Succeeded").await;
+    history.push(JobDb::inspect_run(name, run.key, pool).await.unwrap());
+  }
+  // An older container can be running again even though the recorded run is terminal.
+  let older_id = history[0].steps[0].container_id.as_deref().unwrap();
+  {
+    let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+    let older = runtimes.iter_mut().find(|r| r.id == older_id).unwrap();
+    older.running = true;
+    older.exit = None;
+  }
+  crate::tasks::job::stop(name, &fixture.state).await.unwrap();
+  {
+    let _settled = lifecycle_lock(name).lock_owned().await;
+    let runtimes = fixture.docker.runtimes.lock().unwrap();
+    assert_eq!(runtimes.len(), 4);
+    assert!(runtimes.iter().any(|r| r.id == older_id && r.running));
+  }
+  let failed = fixture.delete_and_wait().await;
+  assert_eq!(failed.outcome.as_deref(), Some("failed"));
+  assert!(
+    failed.diagnostic.unwrap()["Reason"]
+      .as_str()
+      .unwrap()
+      .contains("500")
+  );
+  let live = JobDb::transform_read_by_pk(name, pool).await.unwrap();
+  assert_eq!(live.incarnation_key, fixture.job.incarnation_key);
+  assert_eq!(fixture.docker.runtimes.lock().unwrap().len(), 2);
+  let unconfirmed_id = fixture
+    .docker
+    .requests
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|request| request.starts_with("DELETE "))
+    .nth(1)
+    .unwrap()
+    .rsplit('/')
+    .next()
+    .unwrap()
+    .to_owned();
+  let snapshot = ProcessDb::transform_read_by_pk(&unconfirmed_id, pool)
+    .await
+    .unwrap()
+    .data;
+  let destroys = GenericFilter::new()
+    .r#where(
+      "actor",
+      GenericClause::Contains(json!({"Kind":"Job","Key":name})),
+    )
+    .r#where(
+      "action",
+      GenericClause::Eq(NativeEventAction::Destroy.to_string()),
+    );
+  let events = crate::models::EventDb::transform_read_by(&destroys, pool)
+    .await
+    .unwrap();
+  assert_eq!(events.len(), 1);
+  assert_eq!(events[0].kind, EventKind::Error);
+
+  // A 404 for the recorded ID cannot override a contradictory Process identity.
+  let mut foreign = snapshot.clone();
+  foreign
+    .config
+    .as_mut()
+    .unwrap()
+    .labels
+    .as_mut()
+    .unwrap()
+    .insert(INCARNATION_LABEL.into(), uuid::Uuid::new_v4().to_string());
+  utils::system::sync_process(name, "job", &foreign, &fixture.state)
+    .await
+    .unwrap();
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("failed")
+  );
+  assert_eq!(
+    ProcessDb::transform_read_by_pk(&unconfirmed_id, pool)
+      .await
+      .unwrap()
+      .data,
+    foreign
+  );
+  utils::system::sync_process(name, "job", &snapshot, &fixture.state)
+    .await
+    .unwrap();
+  let retry = fixture.delete_and_wait().await;
+  assert_eq!(retry.outcome.as_deref(), Some("completed"));
+  assert_ne!(retry.key, failed.key);
+  assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
+  for before in history {
+    assert_eq!(
+      JobDb::inspect_run(name, before.run.key, pool)
+        .await
+        .unwrap(),
+      before
+    );
+    for step in before.steps {
+      let absent =
+        ProcessDb::transform_read_by_pk(&step.container_id.unwrap(), pool)
+          .await
+          .unwrap_err();
+      assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+    }
+  }
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_delete_validates_and_discovers_unrecorded_containers() {
+  let fixture = Fixture::new(Mode::Success).await;
+  let (accepted, owner) = fixture.accept(true).await;
+  let pool = &fixture.state.inner.pool;
+  JobRunDb::begin_step(&accepted.run, 0, owner.clone(), pool)
+    .await
+    .unwrap();
+  let config = runtime_config(
+    &accepted.job,
+    &accepted.run,
+    0,
+    &accepted.job.spec.containers[0],
+    &fixture.state,
+  )
+  .await
+  .unwrap();
+  // No attach_container call: Docker has created the step, but its ID is still missing.
+  let docker = &fixture.state.inner.docker_api;
+  let owned = docker
+    .create_container(None::<CreateContainerOptions>, config.clone())
+    .await
+    .unwrap()
+    .id;
+  let mut contradictory = config;
+  contradictory
+    .labels
+    .as_mut()
+    .unwrap()
+    .insert("io.nanocl.j".into(), "another-job".into());
+  let foreign = docker
+    .create_container(None::<CreateContainerOptions>, contradictory)
+    .await
+    .unwrap()
+    .id;
+  drop(owner);
+  assert!(
+    JobRunDb::steps(accepted.run.key, pool).await.unwrap()[0]
+      .container_id
+      .is_none()
+  );
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("failed")
+  );
+  assert_eq!(fixture.docker.runtimes.lock().unwrap().len(), 2);
+  assert!(
+    !fixture
+      .docker
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|r| r.starts_with("DELETE ") || r.ends_with("/stop"))
+  );
+  // Remove only the injected contradiction, then repeat the same explicit deletion.
+  fixture
+    .docker
+    .runtimes
+    .lock()
+    .unwrap()
+    .retain(|runtime| runtime.id != foreign);
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
+  );
+  assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
+  let steps = JobRunDb::steps(accepted.run.key, pool).await.unwrap();
+  assert_eq!(steps[0].container_id.as_deref(), Some(owned.as_str()));
+  assert!(steps[0].started_at.is_none());
+  assert!(
+    !fixture
+      .docker
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|r| r.ends_with("/start"))
+  );
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_delete_retries_unrecorded_terminal_container() {
+  let fixture = Fixture::new(Mode::Nonzero).await;
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  crate::tasks::job::start(name, &fixture.state)
+    .await
+    .unwrap();
+  let run = fixture.wait_state("Failed").await;
+  let history = JobDb::inspect_run(name, run.key, pool).await.unwrap();
+  assert_eq!(history.steps[0].exit_code, Some(7));
+  assert!(history.steps[1].container_id.is_none());
+
+  // The target step has no recorded ID, but the inspected ID belongs to step 0.
+  let second_config = {
+    let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+    let config = &mut runtimes[0].config;
+    config
+      .labels
+      .as_mut()
+      .unwrap()
+      .insert(STEP_LABEL.into(), "1".into());
+    config.clone()
+  };
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("failed")
+  );
+  {
+    let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+    assert_eq!(runtimes.len(), 1);
+    runtimes[0]
+      .config
+      .labels
+      .as_mut()
+      .unwrap()
+      .insert(STEP_LABEL.into(), "0".into());
+  }
+  // A genuinely unrecorded step has a different immutable ID. A Process
+  // snapshot can survive an ambiguous Docker removal response.
+  let docker = &fixture.state.inner.docker_api;
+  let id = docker
+    .create_container(None::<CreateContainerOptions>, second_config)
+    .await
+    .unwrap()
+    .id;
+  let snapshot = docker.inspect_container(&id, None).await.unwrap();
+  utils::system::sync_process(name, "job", &snapshot, &fixture.state)
+    .await
+    .unwrap();
+  fixture
+    .docker
+    .fail_second_removal
+    .store(true, Ordering::SeqCst);
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("failed")
+  );
+  assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
+  ProcessDb::read_by_pk(&id, pool).await.unwrap();
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
+  );
+  let absent = ProcessDb::transform_read_by_pk(&id, pool)
+    .await
+    .unwrap_err();
+  assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+  assert_eq!(
+    JobDb::inspect_run(name, run.key, pool).await.unwrap(),
+    history
+  );
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_delete_never_started_job() {
+  let fixture = Fixture::new(Mode::Success).await;
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
+  );
+  let absent = JobDb::transform_read_by_pk(
+    &fixture.job.spec.name,
+    &fixture.state.inner.pool,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+  assert!(fixture.docker.requests.lock().unwrap().is_empty());
   fixture.cleanup().await;
 }
 
@@ -996,26 +1355,40 @@ async fn job_runtime_old_ttl_cannot_delete_successor_run_or_recreated_job() {
     .is_err()
   );
   assert_eq!(fixture.current().await.key, second.key);
-  crate::tasks::job::delete(&fixture.job.spec.name, &fixture.state)
-    .await
-    .unwrap();
-  for _ in 0..1500 {
-    if JobDb::transform_read_by_pk(
-      &fixture.job.spec.name,
-      &fixture.state.inner.pool,
-    )
-    .await
-    .is_err()
-    {
-      break;
-    }
-    ntex::time::sleep(Duration::from_millis(20)).await;
+  let older_runtime = fixture.docker.runtimes.lock().unwrap()[0].clone();
+  crate::tasks::job::delete_if_current(
+    &fixture.job.spec.name,
+    second.incarnation_key,
+    second.key,
+    &fixture.state,
+  )
+  .await
+  .unwrap();
+  {
+    let _settled = lifecycle_lock(&fixture.job.spec.name).lock_owned().await;
+    assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
   }
   let partial: JobPartial = fixture.job.clone().into();
   fixture.job =
     JobDb::create_with_spec(&partial, "v0.19", &fixture.state.inner.pool)
       .await
       .unwrap();
+  crate::tasks::job::start(&fixture.job.spec.name, &fixture.state)
+    .await
+    .unwrap();
+  let replacement = fixture.wait_state("Succeeded").await;
+  // Model an earlier daemon leaving a same-name container and Process behind.
+  let inspected = serde_json::from_value(older_runtime.inspect()).unwrap();
+  utils::system::sync_process(
+    &fixture.job.spec.name,
+    "job",
+    &inspected,
+    &fixture.state,
+  )
+  .await
+  .unwrap();
+  let older_id = older_runtime.id.clone();
+  fixture.docker.runtimes.lock().unwrap().push(older_runtime);
   assert!(
     crate::tasks::job::delete_if_current(
       &fixture.job.spec.name,
@@ -1026,14 +1399,20 @@ async fn job_runtime_old_ttl_cannot_delete_successor_run_or_recreated_job() {
     .await
     .is_err()
   );
-  assert!(
-    JobDb::transform_read_by_pk(
-      &fixture.job.spec.name,
-      &fixture.state.inner.pool
-    )
-    .await
-    .is_ok()
+  assert_eq!(fixture.current().await.key, replacement.key);
+  assert_eq!(fixture.docker.runtimes.lock().unwrap().len(), 3);
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
   );
+  {
+    let runtimes = fixture.docker.runtimes.lock().unwrap();
+    assert_eq!(runtimes.len(), 1);
+    assert_eq!(runtimes[0].id, older_id);
+  }
+  ProcessDb::read_by_pk(&older_id, &fixture.state.inner.pool)
+    .await
+    .unwrap();
   assert_eq!(
     JobDb::inspect_run(
       &fixture.job.spec.name,

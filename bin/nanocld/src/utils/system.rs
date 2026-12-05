@@ -46,6 +46,7 @@ use crate::{
       LABEL_CARGO_KEY, LABEL_CONTAINER, LABEL_ESSENTIAL, LABEL_KIND,
       LABEL_REPLICA, LABEL_REPLICA_ORDINAL, LABEL_ROLE,
     },
+    job,
   },
   vars,
 };
@@ -723,12 +724,26 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
       continue;
     };
     let id = container_summary.id.unwrap_or_default();
-    let container = state
+    // A Job deletion must not be followed by a Process insert from an older
+    // bootstrap inspection. Hold its admission lock through sync_process.
+    let _job_guard = if kind == "job" {
+      Some(job::lifecycle_lock(key).lock_owned().await)
+    } else {
+      None
+    };
+    let container = match state
       .inner
       .docker_api
       .inspect_container(&id, None::<InspectContainerOptions>)
       .await
-      .map_err(|err| err.map_err_context(|| "SyncInstance"))?;
+    {
+      Ok(container) => container,
+      Err(bollard_next::errors::Error::DockerResponseServerError {
+        status_code: 404,
+        ..
+      }) if kind == "job" => continue,
+      Err(err) => return Err(*err.map_err_context(|| "SyncInstance")),
+    };
     sync_process(key, kind, &container, state).await?;
     if kind == "cargo" {
       let observed = CargoBootstrapProcess::from_inspect(&container)?;

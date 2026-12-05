@@ -15,6 +15,14 @@ pub(crate) enum JobRuntimeObservation {
   Exited(i64),
 }
 
+#[derive(Default)]
+pub(crate) struct JobRunInventory {
+  pub present:
+    Vec<(i32, String, bollard_next::models::ContainerInspectResponse)>,
+  /// Recorded or previously inspected IDs whose fresh Docker inspection was 404.
+  pub absent: Vec<(i32, String)>,
+}
+
 pub(crate) type JobLifecycleLock = Arc<tokio::sync::Mutex<()>>;
 
 /// A cron invocation is pinned to the incarnation that installed its rule.

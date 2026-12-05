@@ -133,6 +133,23 @@ impl JobRunDb {
     .await
   }
 
+  /// Deletion needs every retained run, including runs under older specs.
+  pub(crate) async fn for_incarnation(
+    incarnation: uuid::Uuid,
+    pool: &Pool,
+  ) -> IoResult<Vec<Self>> {
+    run_query_owned(pool, (), move |conn| {
+      Ok(
+        job_runs::table
+          .filter(job_runs::incarnation_key.eq(incarnation))
+          .order((job_runs::accepted_at.asc(), job_runs::key.asc()))
+          .load(conn)
+          .map_err(OperationTransactionError::from)?,
+      )
+    })
+    .await
+  }
+
   pub(crate) async fn steps(
     key: uuid::Uuid,
     pool: &Pool,
@@ -440,6 +457,24 @@ impl JobRunDb {
 }
 
 impl JobRunStepDb {
+  pub(crate) async fn recorded_position(
+    id: &str,
+    pool: &Pool,
+  ) -> IoResult<Option<(uuid::Uuid, i32)>> {
+    let id = id.to_owned();
+    run_query_owned(pool, (), move |conn| {
+      Ok(
+        job_run_steps::table
+          .filter(job_run_steps::container_id.eq(id))
+          .select((job_run_steps::run_key, job_run_steps::step_index))
+          .first(conn)
+          .optional()
+          .map_err(OperationTransactionError::from)?,
+      )
+    })
+    .await
+  }
+
   fn to_public(&self) -> IoResult<JobRunStep> {
     Ok(JobRunStep {
       run_key: self.run_key,
@@ -728,6 +763,67 @@ mod tests {
   }
 
   #[ntex::test]
+  async fn job_runs_for_incarnation_include_more_than_a_full_history_page() {
+    let mut fixture = Fixture::new().await;
+    let current = fixture.start().await;
+    // Seed terminal history in bulk; this boundary only exercises selection.
+    let mut operations = Vec::new();
+    let mut history = Vec::new();
+    for days_ago in (1..=100).rev() {
+      let accepted_at =
+        current.run.accepted_at - chrono::Duration::days(days_ago);
+      let operation = OperationDb {
+        key: uuid::Uuid::new_v4(),
+        accepted_at,
+        completed_at: Some(accepted_at),
+        outcome: Some("completed".into()),
+        ..current.operation.clone()
+      };
+      history.push(JobRunDb {
+        key: uuid::Uuid::new_v4(),
+        operation_key: operation.key,
+        accepted_at,
+        finished_at: Some(accepted_at),
+        state: "Interrupted".into(),
+        ..current.run.clone()
+      });
+      operations.push(operation);
+    }
+    let mut expected: Vec<_> = history.iter().map(|run| run.key).collect();
+    expected.push(current.run.key);
+    run_query_owned(fixture.pool(), (), move |conn| {
+      transaction(conn, |conn| {
+        diesel::insert_into(operations::table)
+          .values(&operations)
+          .execute(conn)?;
+        diesel::insert_into(job_runs::table)
+          .values(&history)
+          .execute(conn)?;
+        Ok(())
+      })
+    })
+    .await
+    .unwrap();
+    let page = JobDb::runs(
+      &fixture.job.spec.name,
+      &JobHistoryQuery {
+        limit: Some(100),
+        offset: None,
+      },
+      fixture.pool(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.len(), 100);
+    let runs =
+      JobRunDb::for_incarnation(fixture.job.incarnation_key, fixture.pool())
+        .await
+        .unwrap();
+    assert_eq!(runs.iter().map(|run| run.key).collect::<Vec<_>>(), expected);
+    fixture.cleanup().await;
+  }
+
+  #[ntex::test]
   async fn job_runs_keep_two_ordered_executions_and_pinned_history_after_recreation()
    {
     let mut fixture = Fixture::new().await;
@@ -810,6 +906,12 @@ mod tests {
         .unwrap();
     assert_ne!(fixture.job.incarnation_key, first.run.incarnation_key);
     assert_ne!(fixture.job.spec_key, first.run.spec_key);
+    assert!(
+      JobRunDb::for_incarnation(fixture.job.incarnation_key, fixture.pool())
+        .await
+        .unwrap()
+        .is_empty()
+    );
     let retained =
       JobDb::inspect_run(&fixture.job.spec.name, first.run.key, fixture.pool())
         .await
