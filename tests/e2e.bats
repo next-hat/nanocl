@@ -320,12 +320,46 @@ teardown_file() {
   [ "$status" -eq 0 ]
 }
 
-@test "nanocl applies and removes a Job Statefile" {
+@test "removing a Job Statefile cleans every run and preserves execution history" {
+  set -o pipefail
+  local job=job-example incarnation key attempt file ids remaining
+  local runs=()
   run nanocl state apply -ys ./examples/job_example.yml
   [ "$status" -eq 0 ]
 
+  incarnation="$(nanocl job inspect --display json "$job" | jq -er '.IncarnationKey')"
+  for attempt in 1 2 3; do
+    if [ "$attempt" -gt 1 ]; then
+      nanocl job start "$job"
+    fi
+    timeout 90s nanocl job wait "$job"
+    key="$(nanocl job inspect --display json "$job" | jq -er '.CurrentRunKey')"
+    runs+=("$key")
+    file="$BATS_TEST_TMPDIR/$key.json"
+    nanocl job runs "$job" --id "$key" --display json | jq -S . > "$file"
+    jq -e --arg incarnation "$incarnation" '
+      .Run.IncarnationKey == $incarnation and .Run.State == "Succeeded" and
+      .Operation.Outcome == "completed" and (.Steps | length == 2) and
+      all(.Steps[]; .ExitCode == 0 and .StartedAt and .FinishedAt and .ContainerId)
+    ' "$file"
+    ids="$(docker ps --all --no-trunc --quiet --filter "label=io.nanocl.job.run=$key" |
+      sort)"
+    [ "$ids" = "$(jq -r '.Steps[].ContainerId' "$file" | sort)" ]
+  done
+  [ "$(printf '%s\n' "${runs[@]}" | sort -u | wc -l)" -eq 3 ]
+
   run nanocl state rm -ys ./examples/job_example.yml
   [ "$status" -eq 0 ]
+  remaining="$(docker ps --all --no-trunc --filter "label=io.nanocl.job.incarnation=$incarnation" \
+    --format '{{.ID}} {{.Label "io.nanocl.job.run"}}')"
+  if [ -n "$remaining" ]; then
+    printf 'Containers remaining after Job deletion (ID and run):\n%s\n' "$remaining" >&2
+    return 1
+  fi
+  for key in "${runs[@]}"; do
+    nanocl job runs "$job" --id "$key" --display json | jq -S . > "$BATS_TEST_TMPDIR/after.json"
+    diff -u "$BATS_TEST_TMPDIR/$key.json" "$BATS_TEST_TMPDIR/after.json"
+  done
 }
 
 build_secret_refresh_init_image() {
