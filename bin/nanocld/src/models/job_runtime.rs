@@ -1,5 +1,5 @@
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   sync::{Arc, Mutex, Weak},
 };
 
@@ -21,6 +21,15 @@ pub(crate) struct JobRunInventory {
     Vec<(i32, String, bollard_next::models::ContainerInspectResponse)>,
   /// Recorded or previously inspected IDs whose fresh Docker inspection was 404.
   pub absent: Vec<(i32, String)>,
+}
+
+/// Claims from the incarnation-wide Docker and Process inventories, checked
+/// against the retained steps as each page is loaded.
+#[derive(Default)]
+pub(crate) struct JobDeletionInventory {
+  pub by_run: HashMap<uuid::Uuid, HashMap<i32, String>>,
+  pub by_id: HashMap<String, (uuid::Uuid, i32)>,
+  pub process_ids: HashSet<String>,
 }
 
 pub(crate) type JobLifecycleLock = Arc<tokio::sync::Mutex<()>>;

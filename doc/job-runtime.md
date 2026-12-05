@@ -30,8 +30,11 @@ later steps from launching; success requires every step's observed zero exit.
 Docker restart policies that automatically retry commands are rejected.
 
 Deletion retains incarnations, definitions, operations, and run/step outcomes.
-Delete and TTL cleanup remove the current run's containers; containers from
-previous completed runs may remain.
+Explicit deletion, TTL expiry, and replacement stop and remove owned containers
+from every retained run of the accepted Job incarnation. Stop affects only the
+current run. If cleanup fails, the live Job remains available for an explicit
+deletion retry. Docker 404s can confirm absence on the node that executed the
+run. A retained run owned by another node prevents local deletion.
 Statefile apply still deletes/recreates and starts Jobs. A same-name replacement
 has a new incarnation and cannot change earlier definitions or history.
 CLI removal and Statefile replacement submit the inspected incarnation/run with

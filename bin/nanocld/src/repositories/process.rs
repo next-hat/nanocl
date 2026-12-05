@@ -113,26 +113,32 @@ impl RepositoryReadByTransform for ProcessDb {
 }
 
 impl ProcessDb {
-  /// An unrecorded step's last Docker inspection can outlive its container.
-  pub(crate) async fn job_run_observations(
-    run: &JobRunDb,
-    node_name: &str,
+  /// Stored and listed IDs can expose a conflicting Process even when its
+  /// labels do not match. Labels also find observations of unrecorded IDs.
+  pub(crate) async fn job_cleanup_observations(
+    incarnation: uuid::Uuid,
+    docker_ids: &[String],
     pool: &Pool,
   ) -> IoResult<Vec<Process>> {
-    use crate::utils::container::job::{INCARNATION_LABEL, RUN_LABEL};
+    use crate::{
+      schema::{job_run_steps, job_runs},
+      utils::container::job::INCARNATION_LABEL,
+    };
 
-    let node_name = node_name.to_owned();
-    let name = run.job_name.clone();
+    let docker_ids = docker_ids.to_vec();
     let labels = serde_json::json!({"Config": {"Labels": {
-      (INCARNATION_LABEL): run.incarnation_key,
-      (RUN_LABEL): run.key,
+      (INCARNATION_LABEL): incarnation,
     }}});
     super::operation::run_query_owned(pool, (), move |conn| {
+      let recorded_ids = job_run_steps::table
+        .inner_join(job_runs::table)
+        .filter(job_runs::incarnation_key.eq(incarnation))
+        .filter(job_run_steps::container_id.is_not_null())
+        .select(job_run_steps::container_id.assume_not_null());
       processes::table
-        .filter(processes::node_name.eq(node_name))
-        .filter(processes::kind.eq("job"))
-        .filter(processes::kind_key.eq(name))
         .filter(processes::data.contains(labels))
+        .or_filter(processes::key.eq_any(docker_ids))
+        .or_filter(processes::key.eq_any(recorded_ids))
         .load::<Self>(conn)
         .map_err(Self::map_err)?
         .into_iter()
@@ -203,6 +209,9 @@ impl ProcessDb {
       let changed = diesel::update(
         processes::table
           .find(&snapshot.key)
+          .filter(processes::node_name.eq(&snapshot.node_name))
+          .filter(processes::kind.eq(&snapshot.kind))
+          .filter(processes::kind_key.eq(&snapshot.kind_key))
           .filter(processes::created_at.eq(snapshot.created_at))
           .filter(processes::updated_at.eq(snapshot.updated_at))
           .filter(processes::name.eq(&snapshot.name))
@@ -232,6 +241,9 @@ impl ProcessDb {
       let removed = diesel::delete(
         processes::table
           .find(&snapshot.key)
+          .filter(processes::node_name.eq(&snapshot.node_name))
+          .filter(processes::kind.eq(&snapshot.kind))
+          .filter(processes::kind_key.eq(&snapshot.kind_key))
           .filter(processes::created_at.eq(snapshot.created_at))
           .filter(processes::updated_at.eq(snapshot.updated_at))
           .filter(processes::name.eq(&snapshot.name))

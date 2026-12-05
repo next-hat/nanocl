@@ -133,16 +133,24 @@ impl JobRunDb {
     .await
   }
 
-  /// Deletion needs every retained run, including runs under older specs.
-  pub(crate) async fn for_incarnation(
+  /// Sweep the (incarnation_key, key) index, independent of names, specs and
+  /// user-facing history pagination. Callers hold the Job lifecycle lock.
+  pub(crate) async fn incarnation_page(
     incarnation: uuid::Uuid,
+    after: Option<uuid::Uuid>,
     pool: &Pool,
   ) -> IoResult<Vec<Self>> {
     run_query_owned(pool, (), move |conn| {
+      let mut query = job_runs::table
+        .filter(job_runs::incarnation_key.eq(incarnation))
+        .into_boxed();
+      if let Some(key) = after {
+        query = query.filter(job_runs::key.gt(key));
+      }
       Ok(
-        job_runs::table
-          .filter(job_runs::incarnation_key.eq(incarnation))
-          .order((job_runs::accepted_at.asc(), job_runs::key.asc()))
+        query
+          .order(job_runs::key.asc())
+          .limit(64)
           .load(conn)
           .map_err(OperationTransactionError::from)?,
       )
@@ -154,11 +162,22 @@ impl JobRunDb {
     key: uuid::Uuid,
     pool: &Pool,
   ) -> IoResult<Vec<JobRunStepDb>> {
+    Self::steps_for_runs(&[key], pool).await
+  }
+
+  pub(crate) async fn steps_for_runs(
+    keys: &[uuid::Uuid],
+    pool: &Pool,
+  ) -> IoResult<Vec<JobRunStepDb>> {
+    let keys = keys.to_vec();
     run_query_owned(pool, (), move |conn| {
       Ok(
         job_run_steps::table
-          .filter(job_run_steps::run_key.eq(key))
-          .order(job_run_steps::step_index.asc())
+          .filter(job_run_steps::run_key.eq_any(keys))
+          .order((
+            job_run_steps::run_key.asc(),
+            job_run_steps::step_index.asc(),
+          ))
           .load(conn)
           .map_err(OperationTransactionError::from)?,
       )
@@ -769,9 +788,9 @@ mod tests {
     // Seed terminal history in bulk; this boundary only exercises selection.
     let mut operations = Vec::new();
     let mut history = Vec::new();
-    for days_ago in (1..=100).rev() {
-      let accepted_at =
-        current.run.accepted_at - chrono::Duration::days(days_ago);
+    // The page boundary falls inside a single timestamp.
+    let accepted_at = current.run.accepted_at - chrono::Duration::days(1);
+    for _ in 0..100 {
       let operation = OperationDb {
         key: uuid::Uuid::new_v4(),
         accepted_at,
@@ -791,6 +810,7 @@ mod tests {
     }
     let mut expected: Vec<_> = history.iter().map(|run| run.key).collect();
     expected.push(current.run.key);
+    expected.sort_unstable();
     run_query_owned(fixture.pool(), (), move |conn| {
       transaction(conn, |conn| {
         diesel::insert_into(operations::table)
@@ -815,11 +835,18 @@ mod tests {
     .await
     .unwrap();
     assert_eq!(page.len(), 100);
-    let runs =
-      JobRunDb::for_incarnation(fixture.job.incarnation_key, fixture.pool())
+    let incarnation = fixture.job.incarnation_key;
+    let mut keys = Vec::new();
+    let mut after = None;
+    for count in [64, 37, 0] {
+      let runs = JobRunDb::incarnation_page(incarnation, after, fixture.pool())
         .await
         .unwrap();
-    assert_eq!(runs.iter().map(|run| run.key).collect::<Vec<_>>(), expected);
+      assert_eq!(runs.len(), count);
+      after = runs.last().map(|run| run.key);
+      keys.extend(runs.into_iter().map(|run| run.key));
+    }
+    assert_eq!(keys, expected);
     fixture.cleanup().await;
   }
 
@@ -907,10 +934,14 @@ mod tests {
     assert_ne!(fixture.job.incarnation_key, first.run.incarnation_key);
     assert_ne!(fixture.job.spec_key, first.run.spec_key);
     assert!(
-      JobRunDb::for_incarnation(fixture.job.incarnation_key, fixture.pool())
-        .await
-        .unwrap()
-        .is_empty()
+      JobRunDb::incarnation_page(
+        fixture.job.incarnation_key,
+        None,
+        fixture.pool()
+      )
+      .await
+      .unwrap()
+      .is_empty()
     );
     let retained =
       JobDb::inspect_run(&fixture.job.spec.name, first.run.key, fixture.pool())

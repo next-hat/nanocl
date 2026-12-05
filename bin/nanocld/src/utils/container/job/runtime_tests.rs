@@ -67,6 +67,8 @@ struct DockerFixture {
   wait_entered: Arc<AtomicBool>,
   fail_second_removal: Arc<AtomicBool>,
   disappear_on_stop: Arc<Mutex<Option<String>>>,
+  inspect_errors_once: Arc<Mutex<std::collections::HashSet<String>>>,
+  pause_inspect: Arc<Mutex<Option<String>>>,
   wake: Arc<tokio::sync::Notify>,
 }
 
@@ -277,6 +279,20 @@ async fn request(request: web::HttpRequest) -> web::HttpResponse {
     return web::HttpResponse::NoContent().build();
   }
   if path.ends_with("/json") {
+    if fixture.inspect_errors_once.lock().unwrap().remove(id) {
+      return web::HttpResponse::InternalServerError()
+        .json(&json!({"message":"Transient inspection failure"}));
+    }
+    if fixture.pause_inspect.lock().unwrap().as_deref() == Some(id) {
+      fixture.wait_entered.store(true, Ordering::SeqCst);
+      loop {
+        let wake = fixture.wake.notified();
+        if fixture.release.load(Ordering::SeqCst) {
+          break;
+        }
+        wake.await;
+      }
+    }
     let runtimes = fixture.runtimes.lock().unwrap();
     return match runtimes.iter().find(|runtime| runtime.id == id) {
       Some(runtime) => {
@@ -322,6 +338,8 @@ impl Fixture {
       wait_entered: Default::default(),
       fail_second_removal: Default::default(),
       disappear_on_stop: Default::default(),
+      inspect_errors_once: Default::default(),
+      pause_inspect: Default::default(),
       wake: Default::default(),
     };
     let server_fixture = docker.clone();
@@ -1133,9 +1151,18 @@ async fn job_runtime_delete_retries_partial_removal_and_clears_absent_process()
   utils::system::sync_process(name, "job", &snapshot, &fixture.state)
     .await
     .unwrap();
+  let request_count = fixture.docker.requests.lock().unwrap().len();
   let retry = fixture.delete_and_wait().await;
   assert_eq!(retry.outcome.as_deref(), Some("completed"));
   assert_ne!(retry.key, failed.key);
+  assert_eq!(
+    fixture.docker.requests.lock().unwrap()[request_count..]
+      .iter()
+      .filter(|request| request.ends_with("/containers/json"))
+      .count(),
+    1,
+    "two terminal runs should require one Docker inventory"
+  );
   assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
   for before in history {
     assert_eq!(
@@ -1152,6 +1179,99 @@ async fn job_runtime_delete_retries_partial_removal_and_clears_absent_process()
       assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
     }
   }
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_delete_detects_an_extra_cached_id_for_a_recorded_step() {
+  let fixture = Fixture::new(Mode::Success).await;
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  crate::tasks::job::start(name, &fixture.state)
+    .await
+    .unwrap();
+  let run = fixture.wait_state("Succeeded").await;
+  let before = JobDb::inspect_run(name, run.key, pool).await.unwrap();
+  assert!(before.steps.iter().all(|step| step.container_id.is_some()));
+
+  // Only the Process cache still has this second ID claiming the same step.
+  let mut cached = ProcessDb::transform_read_by_pk(
+    before.steps[0].container_id.as_deref().unwrap(),
+    pool,
+  )
+  .await
+  .unwrap()
+  .data;
+  let extra = uuid::Uuid::new_v4().simple().to_string();
+  cached.id = Some(extra.clone());
+  cached.name = Some(format!("/{extra}.j"));
+  utils::system::sync_process(name, "job", &cached, &fixture.state)
+    .await
+    .unwrap();
+
+  let failed = fixture.delete_and_wait().await;
+  assert_eq!(failed.outcome.as_deref(), Some("failed"));
+  assert_eq!(fixture.docker.runtimes.lock().unwrap().len(), 2);
+  ProcessDb::read_by_pk(&extra, pool).await.unwrap();
+  JobDb::transform_read_by_pk(name, pool).await.unwrap();
+  assert_eq!(
+    JobDb::inspect_run(name, run.key, pool).await.unwrap(),
+    before
+  );
+
+  ProcessDb::del_by_pk(&extra, pool).await.unwrap();
+  assert_eq!(
+    fixture.delete_and_wait().await.outcome.as_deref(),
+    Some("completed")
+  );
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_delete_rejects_foreign_run_before_local_docker_access() {
+  use crate::schema::operations;
+
+  let fixture = Fixture::new(Mode::Success).await;
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  crate::tasks::job::start(name, &fixture.state)
+    .await
+    .unwrap();
+  let run = fixture.wait_state("Succeeded").await;
+  let operation = run.operation_key;
+  // Model history retained from another daemon, with no row in the local
+  // Process cache. An empty local Docker inventory cannot prove its absence.
+  run_query_owned(pool, (), move |conn| {
+    transaction(conn, |conn| {
+      diesel::update(operations::table.find(operation))
+        .set(operations::node_name.eq("other-job-node"))
+        .execute(conn)?;
+      Ok(())
+    })
+  })
+  .await
+  .unwrap();
+  for step in JobRunDb::steps(run.key, pool).await.unwrap() {
+    ProcessDb::del_by_pk(&step.container_id.unwrap(), pool)
+      .await
+      .unwrap();
+  }
+  let (current, _owner) = fixture.accept(true).await;
+  fixture.docker.runtimes.lock().unwrap().clear();
+  fixture.docker.requests.lock().unwrap().clear();
+  let error = crate::tasks::job::delete(name, &fixture.state)
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("other-job-node"), "{error}");
+  assert!(fixture.docker.requests.lock().unwrap().is_empty());
+  let live = JobDb::transform_read_by_pk(name, pool).await.unwrap();
+  assert_eq!(live.current_run_key, Some(current.run.key));
+  assert!(
+    !JobRunDb::get(current.run.key, pool)
+      .await
+      .unwrap()
+      .cancellation_requested
+  );
   fixture.cleanup().await;
 }
 
@@ -1327,6 +1447,12 @@ async fn job_runtime_bootstrap_defers_process_refresh_during_control() {
   let guard = lifecycle_lock(name).lock_owned().await;
   ProcessDb::read_by_pk(missing, pool).await.unwrap();
   ProcessDb::del_by_pk(missing, pool).await.unwrap();
+  fixture
+    .docker
+    .inspect_errors_once
+    .lock()
+    .unwrap()
+    .insert(missing.into());
   tokio::time::timeout(
     Duration::from_secs(10),
     utils::system::sync_processes(&fixture.state),
@@ -1340,6 +1466,13 @@ async fn job_runtime_bootstrap_defers_process_refresh_during_control() {
     .unwrap_err();
   assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
 
+  // The other listed ID disappears before the deferred inspection.
+  fixture
+    .docker
+    .runtimes
+    .lock()
+    .unwrap()
+    .retain(|runtime| runtime.id != existing);
   drop(guard);
   tokio::time::timeout(Duration::from_secs(10), async {
     loop {
@@ -1354,6 +1487,87 @@ async fn job_runtime_bootstrap_defers_process_refresh_during_control() {
   })
   .await
   .expect("Deferred bootstrap did not restore the missing Process");
+  let absent = ProcessDb::transform_read_by_pk(existing, pool)
+    .await
+    .unwrap_err();
+  assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_bootstrap_preserves_newer_observation_after_scan_error() {
+  let fixture = Fixture::new(Mode::Success).await;
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  crate::tasks::job::start(name, &fixture.state)
+    .await
+    .unwrap();
+  let run = fixture.wait_state("Succeeded").await;
+  let steps = JobRunDb::steps(run.key, pool).await.unwrap();
+  let id = steps[0].container_id.as_deref().unwrap();
+  let guard = lifecycle_lock(name).lock_owned().await;
+  *fixture.docker.pause_inspect.lock().unwrap() = Some(id.into());
+  {
+    // A later unrelated inventory item fails before bootstrap finishes.
+    let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+    let mut vm = runtimes[0].clone();
+    vm.id = uuid::Uuid::new_v4().to_string();
+    vm.config.labels = Some(HashMap::from([
+      ("io.nanocl.kind".into(), "vm".into()),
+      ("io.nanocl.v".into(), "other".into()),
+    ]));
+    fixture
+      .docker
+      .inspect_errors_once
+      .lock()
+      .unwrap()
+      .insert(vm.id.clone());
+    runtimes.push(vm);
+  }
+  tokio::time::timeout(
+    Duration::from_secs(10),
+    utils::system::sync_processes(&fixture.state),
+  )
+  .await
+  .expect("Bootstrap blocked on an in-flight Job")
+  .unwrap_err();
+  assert!(
+    fixture
+      .docker
+      .inspect_errors_once
+      .lock()
+      .unwrap()
+      .is_empty(),
+    "The unrelated VM inspection did not consume its injected error"
+  );
+  fixture
+    .docker
+    .runtimes
+    .lock()
+    .unwrap()
+    .retain(|runtime| runtime.id != id);
+  drop(guard);
+  fixture.wait_blocked().await;
+  // A concurrent observation wins over a 404 for the earlier snapshot.
+  ProcessDb::update_pk(
+    id,
+    crate::models::ProcessUpdateDb {
+      name: Some("newer-observation".into()),
+      ..Default::default()
+    },
+    pool,
+  )
+  .await
+  .unwrap();
+  fixture.docker.release.store(true, Ordering::SeqCst);
+  fixture.docker.wake.notify_waiters();
+  {
+    let _settled = lifecycle_lock(name).lock_owned().await;
+    assert_eq!(
+      ProcessDb::read_by_pk(id, pool).await.unwrap().name,
+      "newer-observation"
+    );
+  }
   fixture.cleanup().await;
 }
 

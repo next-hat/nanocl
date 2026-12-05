@@ -12,7 +12,7 @@ use crate::{
   },
   schema::{
     distributed_mutexes, job_run_steps, job_runs, jobs,
-    object_process_statuses, resource_incarnations, specs,
+    object_process_statuses, operations, resource_incarnations, specs,
   },
 };
 
@@ -187,6 +187,21 @@ impl JobDb {
         let (job, spec, _) = lock_job(conn, &expected, &operation)?;
         if expected_run.is_some() && job.current_run_key != expected_run {
           return Err(conflict("Job current run changed"));
+        }
+        // Deletion can verify runtime only on the accepting daemon's node.
+        // Reject before requesting cancellation of a run on another node.
+        if operation.action == "delete"
+          && let Some((run, node)) = job_runs::table
+            .inner_join(operations::table)
+            .filter(job_runs::incarnation_key.eq(job.incarnation_key))
+            .filter(operations::node_name.ne(&operation.node_name))
+            .select((job_runs::key, operations::node_name))
+            .first::<(uuid::Uuid, String)>(conn)
+            .optional()?
+        {
+          return Err(conflict(&format!(
+            "Cannot confirm Job runtime cleanup for run {run} on node {node}"
+          )));
         }
         let mut run = job
           .current_run_key

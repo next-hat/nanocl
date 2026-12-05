@@ -6,7 +6,8 @@ use std::{
 
 use bollard_next::{
   models::{
-    ContainerCreateBody as Config, ContainerInspectResponse, HostConfig,
+    ContainerCreateBody as Config, ContainerInspectResponse, ContainerSummary,
+    HostConfig,
   },
   query_parameters::{
     CreateContainerOptions, ListContainersOptions, RemoveContainerOptions,
@@ -23,10 +24,10 @@ use nanocl_stubs::{
 
 use crate::{
   models::{
-    AcceptedJobControl, AcceptedJobRun, JobDb, JobLifecycleLock,
-    JobLifecycleLocks, JobRunDb, JobRunInventory, JobRunStepDb,
-    JobRuntimeObservation, OperationGuard, ProcessDb, RuntimeError,
-    SystemState,
+    AcceptedJobControl, AcceptedJobRun, JobDb, JobDeletionInventory,
+    JobLifecycleLock, JobLifecycleLocks, JobRunDb, JobRunInventory,
+    JobRunStepDb, JobRuntimeObservation, OperationGuard, ProcessDb,
+    RuntimeError, SystemState,
   },
   repositories::generic::*,
   utils,
@@ -123,35 +124,61 @@ fn network_modes(job: &Job) -> Vec<String> {
     .collect()
 }
 
-pub(crate) fn runtime_step(
-  run: &JobRunDb,
-  runtime: &ContainerInspectResponse,
-) -> IoResult<i32> {
-  let labels = runtime
-    .config
-    .as_ref()
-    .and_then(|config| config.labels.as_ref());
+fn labelled_step(
+  name: &str,
+  incarnation: uuid::Uuid,
+  labels: Option<&HashMap<String, String>>,
+) -> IoResult<(uuid::Uuid, i32)> {
   let label = |key: &str| {
     labels
       .and_then(|labels| labels.get(key))
       .map(String::as_str)
   };
   if label("io.nanocl.kind") != Some("job")
-    || label("io.nanocl.j") != Some(run.job_name.as_str())
-    || label(RUN_LABEL) != Some(run.key.to_string().as_str())
-    || label(INCARNATION_LABEL)
-      != Some(run.incarnation_key.to_string().as_str())
+    || label("io.nanocl.j") != Some(name)
+    || label(INCARNATION_LABEL) != Some(incarnation.to_string().as_str())
   {
     return Err(conflict(
       "Docker container does not belong to this exact Job run",
     ));
   }
-  label(STEP_LABEL)
+  let run = label(RUN_LABEL)
+    .and_then(|raw| {
+      raw
+        .parse::<uuid::Uuid>()
+        .ok()
+        .filter(|key| key.to_string() == raw)
+    })
+    .ok_or_else(|| {
+      conflict("Job container run identity is missing or invalid")
+    })?;
+  let index = label(STEP_LABEL)
     .and_then(|value| value.parse::<i32>().ok())
     .filter(|index| *index >= 0)
     .ok_or_else(|| {
       conflict("Job container step identity is missing or invalid")
-    })
+    })?;
+  Ok((run, index))
+}
+
+pub(crate) fn runtime_step(
+  run: &JobRunDb,
+  runtime: &ContainerInspectResponse,
+) -> IoResult<i32> {
+  let (key, index) = labelled_step(
+    &run.job_name,
+    run.incarnation_key,
+    runtime
+      .config
+      .as_ref()
+      .and_then(|config| config.labels.as_ref()),
+  )?;
+  if key != run.key {
+    return Err(conflict(
+      "Docker container does not belong to this exact Job run",
+    ));
+  }
+  Ok(index)
 }
 
 fn observation(
@@ -240,7 +267,23 @@ async fn inventory(
   state: &SystemState,
 ) -> IoResult<Vec<(i32, String, ContainerInspectResponse)>> {
   let steps = JobRunDb::steps(run.key, &state.inner.pool).await?;
-  Ok(inspect_inventory(run, &steps, state).await?.present)
+  let containers = list_containers(
+    vec![
+      format!("{RUN_LABEL}={}", run.key),
+      format!("{INCARNATION_LABEL}={}", run.incarnation_key),
+    ],
+    state,
+  )
+  .await?;
+  let ids = containers
+    .into_iter()
+    .map(|container| {
+      container
+        .id
+        .ok_or_else(|| conflict("Docker inventory has no immutable ID"))
+    })
+    .collect::<IoResult<Vec<_>>>()?;
+  Ok(inspect_inventory(run, &steps, ids, state).await?.present)
 }
 
 /// Check both directions: the labelled step may have a recorded ID, and the
@@ -287,37 +330,30 @@ async fn inventory_step(
   Ok(position)
 }
 
-async fn inspect_inventory(
-  run: &JobRunDb,
-  steps: &[JobRunStepDb],
+async fn list_containers(
+  labels: Vec<String>,
   state: &SystemState,
-) -> IoResult<JobRunInventory> {
-  let containers = state
+) -> IoResult<Vec<ContainerSummary>> {
+  state
     .inner
     .docker_api
     .list_containers(Some(ListContainersOptions {
       all: true,
-      filters: Some(HashMap::from([(
-        "label".to_owned(),
-        vec![
-          format!("{RUN_LABEL}={}", run.key),
-          format!("{INCARNATION_LABEL}={}", run.incarnation_key),
-        ],
-      )])),
+      filters: Some(HashMap::from([("label".to_owned(), labels)])),
       ..Default::default()
     }))
     .await
     .map_err(|error| {
       IoError::interrupted("Job runtime inventory", &docker_error_kind(&error))
-    })?;
-  let mut ids = containers
-    .into_iter()
-    .map(|container| {
-      container
-        .id
-        .ok_or_else(|| conflict("Docker inventory has no immutable ID"))
     })
-    .collect::<IoResult<Vec<_>>>()?;
+}
+
+async fn inspect_inventory(
+  run: &JobRunDb,
+  steps: &[JobRunStepDb],
+  mut ids: Vec<String>,
+  state: &SystemState,
+) -> IoResult<JobRunInventory> {
   ids.extend(steps.iter().filter_map(|step| step.container_id.clone()));
   ids.sort();
   ids.dedup();
@@ -1070,27 +1106,109 @@ async fn stop_container(
   Ok(Some(confirmed))
 }
 
+impl JobDeletionInventory {
+  fn add(&mut self, id: String, run: uuid::Uuid, index: i32) -> IoResult<()> {
+    if let Some(previous) = self.by_id.insert(id.clone(), (run, index))
+      && previous != (run, index)
+    {
+      return Err(conflict("Container ID belongs to another Job run step"));
+    }
+    if self
+      .by_run
+      .entry(run)
+      .or_default()
+      .insert(index, id.clone())
+      .is_some_and(|previous| previous != id)
+    {
+      return Err(conflict(
+        "More than one container identifies the same Job run step",
+      ));
+    }
+    Ok(())
+  }
+
+  async fn load(job: &Job, state: &SystemState) -> IoResult<Self> {
+    let mut inventory = Self::default();
+    let incarnation = job.incarnation_key;
+    for container in
+      list_containers(vec![format!("{INCARNATION_LABEL}={incarnation}")], state)
+        .await?
+    {
+      let id = container
+        .id
+        .ok_or_else(|| conflict("Docker inventory has no immutable ID"))?;
+      let (run, index) =
+        labelled_step(&job.spec.name, incarnation, container.labels.as_ref())?;
+      inventory.add(id, run, index)?;
+    }
+    let ids = inventory.by_id.keys().cloned().collect::<Vec<_>>();
+    for process in
+      ProcessDb::job_cleanup_observations(incarnation, &ids, &state.inner.pool)
+        .await?
+    {
+      if process.kind != ProcessKind::Job
+        || process.kind_key != job.spec.name
+        || process.node_name != state.inner.config.hostname
+        || process.data.id.as_deref() != Some(&process.key)
+      {
+        return Err(conflict(
+          "Process does not belong to the accepted Job deletion",
+        ));
+      }
+      let labels = process
+        .data
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref());
+      let (run, index) = labelled_step(&job.spec.name, incarnation, labels)?;
+      inventory.process_ids.insert(process.key.clone());
+      inventory.add(process.key, run, index)?;
+    }
+    Ok(inventory)
+  }
+}
+
 async fn remove_run(
   run: &JobRunDb,
+  mut steps: Vec<JobRunStepDb>,
+  deletion: &mut JobDeletionInventory,
   owner: &OperationGuard,
   state: &SystemState,
 ) -> IoResult<()> {
   let pool = &state.inner.pool;
-  let mut steps = JobRunDb::steps(run.key, pool).await?;
-  if steps.iter().any(|step| step.container_id.is_none()) {
-    // When Docker removed a label-discovered container before Process cleanup
-    // finished, the cached inspection may be the only remaining ID. Use it as
-    // a candidate for a fresh inspection, without changing terminal history.
-    for process in
-      ProcessDb::job_run_observations(run, &state.inner.config.hostname, pool)
+  let mut claims = deletion.by_run.remove(&run.key).unwrap_or_default();
+  for step in &mut steps {
+    let position = (run.key, step.step_index);
+    let claimed = claims.remove(&step.step_index);
+    if let Some(recorded) = &step.container_id {
+      if deletion
+        .by_id
+        .get(recorded)
+        .is_some_and(|owner| *owner != position)
+        || claimed.as_ref().is_some_and(|id| id != recorded)
+      {
+        return Err(conflict(
+          "Inventory conflicts with the recorded Job run step",
+        ));
+      }
+    } else if let Some(id) = claimed {
+      if JobRunStepDb::recorded_position(&id, pool)
         .await?
-    {
-      let position =
-        inventory_step(run, &steps, &process.key, &process.data, state).await?;
-      steps[position].container_id = Some(process.key);
+        .is_some_and(|owner| owner != position)
+      {
+        return Err(conflict("Container ID belongs to another Job run step"));
+      }
+      // Include a discovered or previously inspected ID in this scan only.
+      step.container_id = Some(id);
     }
   }
-  let inventory = inspect_inventory(run, &steps, state).await?;
+  if !claims.is_empty() {
+    return Err(conflict(
+      "Container refers to a step outside the accepted definition",
+    ));
+  }
+  // Every recorded ID is inspected even when the incarnation listing omitted it.
+  let inventory = inspect_inventory(run, &steps, Vec::new(), state).await?;
   for (index, id, runtime) in inventory.present {
     if stop_container(run, index, &id, &runtime, state)
       .await?
@@ -1121,10 +1239,55 @@ async fn remove_run(
         }
       }
     }
-    ProcessDb::delete_job_run_observation(run, index, &id, owner, pool).await?;
+    if deletion.process_ids.contains(&id) {
+      ProcessDb::delete_job_run_observation(run, index, &id, owner, pool)
+        .await?;
+    }
   }
   for (index, id) in inventory.absent {
-    ProcessDb::delete_job_run_observation(run, index, &id, owner, pool).await?;
+    if deletion.process_ids.contains(&id) {
+      ProcessDb::delete_job_run_observation(run, index, &id, owner, pool)
+        .await?;
+    }
+  }
+  Ok(())
+}
+
+async fn remove_incarnation(
+  job: &Job,
+  owner: &OperationGuard,
+  state: &SystemState,
+) -> IoResult<()> {
+  let pool = &state.inner.pool;
+  let mut page =
+    JobRunDb::incarnation_page(job.incarnation_key, None, pool).await?;
+  if page.is_empty() {
+    return Ok(());
+  }
+  let mut inventory = JobDeletionInventory::load(job, state).await?;
+  while let Some(last) = page.last() {
+    let after = Some(last.key);
+    let keys = page.iter().map(|run| run.key).collect::<Vec<_>>();
+    let mut steps = HashMap::<_, Vec<_>>::new();
+    for step in JobRunDb::steps_for_runs(&keys, pool).await? {
+      steps.entry(step.run_key).or_default().push(step);
+    }
+    for run in page {
+      remove_run(
+        &run,
+        steps.remove(&run.key).unwrap_or_default(),
+        &mut inventory,
+        owner,
+        state,
+      )
+      .await?;
+    }
+    page = JobRunDb::incarnation_page(job.incarnation_key, after, pool).await?;
+  }
+  if !inventory.by_run.is_empty() {
+    return Err(conflict(
+      "Container refers to a run outside the retained Job history",
+    ));
   }
   Ok(())
 }
@@ -1161,14 +1324,7 @@ pub(crate) async fn control(
     }
   }
   if deleting {
-    for run in JobRunDb::for_incarnation(
-      accepted.operation.incarnation_key,
-      &state.inner.pool,
-    )
-    .await?
-    {
-      remove_run(&run, owner, state).await?;
-    }
+    remove_incarnation(&accepted.job, owner, state).await?;
     if accepted.job.spec.schedule.is_some() {
       utils::cron::remove_cron_rule(&accepted.job, state).await?;
     }
