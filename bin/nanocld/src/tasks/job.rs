@@ -9,7 +9,10 @@ use nanocl_stubs::{
 
 use super::generic::ObjTask;
 use crate::{
-  models::{JobDb, JobRunDb, OperationDb, OperationGuard, SystemState},
+  models::{
+    JobDb, JobDeletionInventory, JobRunDb, OperationDb, OperationGuard,
+    SystemState,
+  },
   repositories::generic::*,
   utils,
 };
@@ -229,16 +232,33 @@ async fn control_with_lifecycle_lock(
       )));
       return;
     }
-    let accepted = match JobDb::accept_control(
-      &job,
-      operation,
-      job.current_run_key,
-      owner.clone(),
-      &state.inner.pool,
-    )
-    .await
-    {
-      Ok(accepted) => accepted,
+    let admission = async {
+      let pool = &state.inner.pool;
+      let preflight = if JobDb::needs_delete_preflight(
+        job.current_run_key,
+        &operation,
+        &owner,
+        pool,
+      )
+      .await?
+      {
+        Some(JobDeletionInventory::preflight(&job, &state).await?)
+      } else {
+        None
+      };
+      let accepted = JobDb::accept_control(
+        &job,
+        operation,
+        job.current_run_key,
+        owner.clone(),
+        pool,
+      )
+      .await?;
+      Ok((accepted, preflight))
+    }
+    .await;
+    let (accepted, preflight) = match admission {
+      Ok(admitted) => admitted,
       Err(error) => {
         rejected(&owner, &state).await;
         let _ = reply.send(Err(http_error(error)));
@@ -261,18 +281,19 @@ async fn control_with_lifecycle_lock(
       let _ = reply.send(Ok(accepted.job.clone()));
       None
     };
-    let result = utils::container::job::control(&accepted, &owner, &state)
-      .await
-      .and_then(|completed| {
-        if completed {
-          Ok(())
-        } else {
-          Err(IoError::interrupted(
-            "Job control",
-            "Operation completion was not recorded",
-          ))
-        }
-      });
+    let result =
+      utils::container::job::control(&accepted, preflight, &owner, &state)
+        .await
+        .and_then(|completed| {
+          if completed {
+            Ok(())
+          } else {
+            Err(IoError::interrupted(
+              "Job control",
+              "Operation completion was not recorded",
+            ))
+          }
+        });
     if let Err(error) = &result {
       log::warn!("Job {} {} failed: {error}", accepted.job.spec.name, action);
       if let Some(run) = &accepted.run {

@@ -11,7 +11,10 @@ use nanocl_stubs::{
 
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
-  models::{ColumnType, OperationOwner, Pool, ProcessDb, ProcessUpdateDb},
+  models::{
+    ColumnType, JobRunDb, OperationGuard, OperationOwner, Pool, ProcessDb,
+    ProcessUpdateDb,
+  },
   schema::processes,
 };
 
@@ -110,6 +113,89 @@ impl RepositoryReadByTransform for ProcessDb {
 }
 
 impl ProcessDb {
+  /// Stored and listed IDs can expose a conflicting Process even when its
+  /// labels do not match. Labels also find observations of unrecorded IDs.
+  pub(crate) async fn job_cleanup_observations(
+    incarnation: uuid::Uuid,
+    docker_ids: &[String],
+    pool: &Pool,
+  ) -> IoResult<Vec<Process>> {
+    use crate::{
+      schema::{job_run_steps, job_runs},
+      utils::container::job::INCARNATION_LABEL,
+    };
+
+    let docker_ids = docker_ids.to_vec();
+    let labels = serde_json::json!({"Config": {"Labels": {
+      (INCARNATION_LABEL): incarnation,
+    }}});
+    super::operation::run_query_owned(pool, (), move |conn| {
+      let recorded_ids = job_run_steps::table
+        .inner_join(job_runs::table)
+        .filter(job_runs::incarnation_key.eq(incarnation))
+        .filter(job_run_steps::container_id.is_not_null())
+        .select(job_run_steps::container_id.assume_not_null());
+      processes::table
+        .filter(processes::data.contains(labels))
+        .or_filter(processes::key.eq_any(docker_ids))
+        .or_filter(processes::key.eq_any(recorded_ids))
+        .load::<Self>(conn)
+        .map_err(Self::map_err)?
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect()
+    })
+    .await
+  }
+
+  /// A Docker 404 confirms absence, but cannot resolve a conflicting cached identity.
+  pub(crate) async fn delete_job_run_observation(
+    run: &JobRunDb,
+    index: i32,
+    id: &str,
+    guard: &OperationGuard,
+    pool: &Pool,
+  ) -> IoResult<()> {
+    let run = run.clone();
+    let id = id.to_owned();
+    let owner = guard.owner.clone();
+    super::operation::run_mutation_owned(
+      pool,
+      guard.clone(),
+      Some(owner.clone()),
+      move |conn| {
+        let Some(process) = processes::table
+          .find(&id)
+          .for_update()
+          .first::<Self>(conn)
+          .optional()?
+        else {
+          return Ok(());
+        };
+        if owner.incarnation_key != run.incarnation_key
+          || owner.resource_key != run.job_name
+          || owner.resource_kind != "Job"
+          || !process.belongs_to_operation(&owner)
+        {
+          return Err(super::operation::conflict(
+            "Process does not belong to the accepted Job deletion",
+          ));
+        }
+        let cached = Process::try_from(process)?.data;
+        if cached.id.as_deref() != Some(&id)
+          || crate::utils::container::job::runtime_step(&run, &cached)? != index
+        {
+          return Err(super::operation::conflict(
+            "Process inspection conflicts with the Job run step",
+          ));
+        }
+        diesel::delete(processes::table.find(&id)).execute(conn)?;
+        Ok(())
+      },
+    )
+    .await
+  }
+
   /// Apply an inspected observation only while its source snapshot is current.
   /// A concurrent event/update or deletion must win over an older inspection.
   pub(crate) async fn update_observation_if_current(
@@ -123,6 +209,9 @@ impl ProcessDb {
       let changed = diesel::update(
         processes::table
           .find(&snapshot.key)
+          .filter(processes::node_name.eq(&snapshot.node_name))
+          .filter(processes::kind.eq(&snapshot.kind))
+          .filter(processes::kind_key.eq(&snapshot.kind_key))
           .filter(processes::created_at.eq(snapshot.created_at))
           .filter(processes::updated_at.eq(snapshot.updated_at))
           .filter(processes::name.eq(&snapshot.name))
@@ -152,6 +241,9 @@ impl ProcessDb {
       let removed = diesel::delete(
         processes::table
           .find(&snapshot.key)
+          .filter(processes::node_name.eq(&snapshot.node_name))
+          .filter(processes::kind.eq(&snapshot.kind))
+          .filter(processes::kind_key.eq(&snapshot.kind_key))
           .filter(processes::created_at.eq(snapshot.created_at))
           .filter(processes::updated_at.eq(snapshot.updated_at))
           .filter(processes::name.eq(&snapshot.name))
