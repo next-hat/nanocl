@@ -678,6 +678,24 @@ pub(crate) fn emit_process_sync(state: &SystemState) {
   ));
 }
 
+/// The caller holds the Job lifecycle lock from inspection through the Process write.
+async fn sync_listed_job_process(
+  key: &str,
+  id: &str,
+  state: &SystemState,
+) -> IoResult<bool> {
+  let runtime = match state.inner.docker_api.inspect_container(id, None).await {
+    Ok(runtime) => runtime,
+    Err(bollard_next::errors::Error::DockerResponseServerError {
+      status_code: 404,
+      ..
+    }) => return Ok(false),
+    Err(err) => return Err(*err.map_err_context(|| "Sync Job process")),
+  };
+  sync_process(key, "job", &runtime, state).await?;
+  Ok(true)
+}
+
 /// Rebuild observed process rows and adopt installer/bootstrap Cargoes whose
 /// desired rows do not exist yet.
 pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
@@ -709,6 +727,7 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
   let mut ids = Vec::new();
   let mut observed_cargoes =
     BTreeMap::<String, Vec<CargoBootstrapProcess>>::new();
+  let mut busy_jobs = BTreeMap::<String, Vec<String>>::new();
   for container_summary in containers {
     let labels = container_summary.labels.unwrap_or_default();
     let Some(kind) = labels.get(LABEL_KIND) else {
@@ -724,26 +743,25 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
       continue;
     };
     let id = container_summary.id.unwrap_or_default();
-    // A Job deletion must not be followed by a Process insert from an older
-    // bootstrap inspection. Hold its admission lock through sync_process.
-    let _job_guard = if kind == "job" {
-      Some(job::lifecycle_lock(key).lock_owned().await)
-    } else {
-      None
-    };
-    let container = match state
+    if kind == "job" {
+      if let Ok(_guard) = job::lifecycle_lock(key).try_lock_owned() {
+        if !sync_listed_job_process(key, &id, state).await? {
+          continue;
+        }
+      } else {
+        busy_jobs.entry(key.clone()).or_default().push(id.clone());
+      }
+      // Deferred IDs were present in Docker's listing. Keep their Process
+      // rows out of stale cleanup while the owning operation is in flight.
+      ids.push(id);
+      continue;
+    }
+    let container = state
       .inner
       .docker_api
       .inspect_container(&id, None::<InspectContainerOptions>)
       .await
-    {
-      Ok(container) => container,
-      Err(bollard_next::errors::Error::DockerResponseServerError {
-        status_code: 404,
-        ..
-      }) if kind == "job" => continue,
-      Err(err) => return Err(*err.map_err_context(|| "SyncInstance")),
-    };
+      .map_err(|err| err.map_err_context(|| "SyncInstance"))?;
     sync_process(key, kind, &container, state).await?;
     if kind == "cargo" {
       let observed = CargoBootstrapProcess::from_inspect(&container)?;
@@ -753,6 +771,20 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
         .push(observed);
     }
     ids.push(id);
+  }
+  // Retry listed IDs once after their Job's control finishes. Bootstrap can
+  // return and start the other recovery loops even during a slow Docker stop.
+  for (key, deferred) in busy_jobs {
+    let state = state.clone();
+    ntex::rt::spawn(async move {
+      let _guard = job::lifecycle_lock(&key).lock_owned().await;
+      for id in deferred {
+        if let Err(error) = sync_listed_job_process(&key, &id, &state).await {
+          log::warn!("Bootstrap Job {key} process {id}: {error}");
+        }
+      }
+      emit_process_sync(&state);
+    });
   }
   for (cargo_key, observed) in observed_cargoes {
     let guard = Arc::new(cargo::lifecycle_lock(&cargo_key).lock_owned().await);

@@ -66,6 +66,7 @@ struct DockerFixture {
   release: Arc<AtomicBool>,
   wait_entered: Arc<AtomicBool>,
   fail_second_removal: Arc<AtomicBool>,
+  disappear_on_stop: Arc<Mutex<Option<String>>>,
   wake: Arc<tokio::sync::Notify>,
 }
 
@@ -149,6 +150,15 @@ async fn request(request: web::HttpRequest) -> web::HttpResponse {
     return web::HttpResponse::NoContent().build();
   }
   if path.ends_with("/stop") {
+    if fixture.disappear_on_stop.lock().unwrap().as_deref() == Some(id) {
+      fixture
+        .runtimes
+        .lock()
+        .unwrap()
+        .retain(|runtime| runtime.id != id);
+      return web::HttpResponse::NotFound()
+        .json(&json!({"message":"No such container"}));
+    }
     if fixture.mode == Mode::BlockStop {
       loop {
         let wake = fixture.wake.notified();
@@ -311,6 +321,7 @@ impl Fixture {
       release: Default::default(),
       wait_entered: Default::default(),
       fail_second_removal: Default::default(),
+      disappear_on_stop: Default::default(),
       wake: Default::default(),
     };
     let server_fixture = docker.clone();
@@ -945,6 +956,15 @@ async fn job_runtime_delete_active_run_stops_it_and_retains_history() {
   )
   .await
   .unwrap();
+  // An older container restarts and disappears between inventory and stop.
+  let older_id = history.steps[0].container_id.as_deref().unwrap();
+  {
+    let mut runtimes = fixture.docker.runtimes.lock().unwrap();
+    let older = runtimes.iter_mut().find(|r| r.id == older_id).unwrap();
+    older.running = true;
+    older.exit = None;
+  }
+  *fixture.docker.disappear_on_stop.lock().unwrap() = Some(older_id.to_owned());
   fixture.docker.release.store(false, Ordering::SeqCst);
   fixture.docker.wait_entered.store(false, Ordering::SeqCst);
   crate::tasks::job::start(&fixture.job.spec.name, &fixture.state)
@@ -978,6 +998,23 @@ async fn job_runtime_delete_active_run_stops_it_and_retains_history() {
   assert!(detail.steps[1].container_id.is_none());
   assert_eq!(detail.steps[1].exit_code, None);
   assert!(fixture.docker.runtimes.lock().unwrap().is_empty());
+  {
+    let requests = fixture.docker.requests.lock().unwrap();
+    let stop = requests
+      .iter()
+      .position(|r| r.ends_with(&format!("/{older_id}/stop")))
+      .unwrap();
+    assert!(
+      requests[stop + 1..]
+        .iter()
+        .any(|r| r.ends_with(&format!("/{older_id}/json")))
+    );
+  }
+  let absent =
+    ProcessDb::transform_read_by_pk(older_id, &fixture.state.inner.pool)
+      .await
+      .unwrap_err();
+  assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
   assert_eq!(
     JobDb::inspect_run(
       &fixture.job.spec.name,
@@ -1272,6 +1309,51 @@ async fn job_runtime_delete_retries_unrecorded_terminal_container() {
     JobDb::inspect_run(name, run.key, pool).await.unwrap(),
     history
   );
+  fixture.cleanup().await;
+}
+
+#[ntex::test]
+async fn job_runtime_bootstrap_defers_process_refresh_during_control() {
+  let fixture = Fixture::new(Mode::Success).await;
+  let name = &fixture.job.spec.name;
+  let pool = &fixture.state.inner.pool;
+  crate::tasks::job::start(name, &fixture.state)
+    .await
+    .unwrap();
+  let run = fixture.wait_state("Succeeded").await;
+  let steps = JobRunDb::steps(run.key, pool).await.unwrap();
+  let existing = steps[0].container_id.as_deref().unwrap();
+  let missing = steps[1].container_id.as_deref().unwrap();
+  let guard = lifecycle_lock(name).lock_owned().await;
+  ProcessDb::read_by_pk(missing, pool).await.unwrap();
+  ProcessDb::del_by_pk(missing, pool).await.unwrap();
+  tokio::time::timeout(
+    Duration::from_secs(10),
+    utils::system::sync_processes(&fixture.state),
+  )
+  .await
+  .expect("Bootstrap blocked on an in-flight Job")
+  .unwrap();
+  ProcessDb::read_by_pk(existing, pool).await.unwrap();
+  let absent = ProcessDb::transform_read_by_pk(missing, pool)
+    .await
+    .unwrap_err();
+  assert_eq!(absent.inner.kind(), std::io::ErrorKind::NotFound);
+
+  drop(guard);
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      match ProcessDb::read_by_pk(missing, pool).await {
+        Ok(_) => break,
+        Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
+          ntex::time::sleep(Duration::from_millis(20)).await;
+        }
+        Err(error) => panic!("Reading deferred Job process: {error}"),
+      }
+    }
+  })
+  .await
+  .expect("Deferred bootstrap did not restore the missing Process");
   fixture.cleanup().await;
 }
 

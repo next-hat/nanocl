@@ -1019,7 +1019,7 @@ pub(crate) async fn execute(
   Ok(())
 }
 
-/// Even a successful stop (including AlreadyStopped) needs fresh confirmation.
+/// Confirm the immutable ID again even if stop reports already stopped or absent.
 async fn stop_container(
   run: &JobRunDb,
   index: i32,
@@ -1028,14 +1028,24 @@ async fn stop_container(
   state: &SystemState,
 ) -> IoResult<Option<ContainerInspectResponse>> {
   if observation(runtime)? == JobRuntimeObservation::Running {
-    state
+    match state
       .inner
       .docker_api
       .stop_container(id, None::<StopContainerOptions>)
       .await
-      .map_err(|error| {
-        IoError::interrupted("Stop Job container", &docker_error_kind(&error))
-      })?;
+    {
+      Ok(_)
+      | Err(bollard_next::errors::Error::DockerResponseServerError {
+        status_code: 404,
+        ..
+      }) => {}
+      Err(error) => {
+        return Err(IoError::interrupted(
+          "Stop Job container",
+          &docker_error_kind(&error),
+        ));
+      }
+    }
   }
   let confirmed = match state.inner.docker_api.inspect_container(id, None).await
   {
