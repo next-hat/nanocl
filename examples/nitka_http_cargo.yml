@@ -1,0 +1,21 @@
+ApiVersion: v0.19
+Namespace: global
+
+Cargoes:
+- Name: nitka-demo
+  Replicas: 2
+  Containers:
+  - Name: web
+    Image: traefik/whoami:v1.12.0
+
+Resources:
+- Name: global.nitka-demo
+  Kind: ncproxy.io/http-cargo/v0.1
+  Data:
+    Bind: "127.0.0.1:18080"
+    Hostname: demo.test
+    PathPrefix: /
+    Target:
+      Kind: Cargo
+      Key: global.nitka-demo
+      Port: 80

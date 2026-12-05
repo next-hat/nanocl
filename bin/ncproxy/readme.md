@@ -28,6 +28,8 @@ The official [nanocl](https://github.com/next-hat/nanocl) controller proxy build
 
 This microservice watch event sent by the nanocl daemon to generate nginx config file to enable exposition of your cargo.
 
+For the opt-in native HTTP Cargo controller, see [ncproxy with Nitka](nitka.md).
+
 ## Architecture
 
 ```mermaid

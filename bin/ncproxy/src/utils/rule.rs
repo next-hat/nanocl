@@ -8,6 +8,7 @@ use nanocl_error::io::{FromIo, IoError, IoResult};
 use nanocld_client::{
   NanocldClient,
   stubs::{
+    cargo::CargoInspect,
     generic::NetworkKind,
     network::{Network, gen_network_key},
     process::Process,
@@ -56,7 +57,7 @@ async fn get_host_addr(client: &NanocldClient) -> IoResult<String> {
 /// Installed controllers receive NANOCL_NODE explicitly. The Docker daemon
 /// name returned by `/info` keeps development and upgraded installations
 /// working when that environment variable is absent.
-async fn get_local_node(client: &NanocldClient) -> IoResult<String> {
+pub(crate) async fn get_local_node(client: &NanocldClient) -> IoResult<String> {
   if let Ok(node) = std::env::var("NANOCL_NODE") {
     let trimmed_node = node.trim();
     if !trimmed_node.is_empty() {
@@ -470,14 +471,14 @@ impl<'a> CargoRuntimeGroup<'a> {
 /// rollout, sandbox IDs and the retained `.tmp.c` suffix keep generations
 /// independent. Cargo-level host mode preserves its existing marker-based
 /// grouping and address deduplication.
-fn get_cargo_addresses(
+fn select_cargo_addresses(
   processes: &[Process],
   local_node: &str,
   application_count: usize,
   cargo_network_mode: Option<&str>,
   desired_essential_apps: &BTreeSet<String>,
   cargo_status: &ObjPsStatusKind,
-) -> IoResult<Vec<String>> {
+) -> Vec<String> {
   let expected_owner =
     cargo_endpoint_owner(application_count, cargo_network_mode);
   let mut replicas = BTreeMap::<String, Vec<&Process>>::new();
@@ -691,6 +692,35 @@ fn get_cargo_addresses(
     }
   }
 
+  addresses.into_iter().collect()
+}
+
+pub(crate) fn serving_cargo_addresses(
+  cargo: &CargoInspect,
+  local_node: &str,
+) -> Vec<String> {
+  let desired_essential_apps = cargo
+    .spec
+    .containers
+    .iter()
+    .filter_map(|container| {
+      container.essential.then_some(container.name.clone())
+    })
+    .collect();
+  select_cargo_addresses(
+    &cargo.instances,
+    local_node,
+    cargo.spec.containers.len(),
+    cargo.spec.network_mode.as_ref().map(|mode| mode.as_str()),
+    &desired_essential_apps,
+    &cargo.status.actual,
+  )
+}
+
+fn require_cargo_addresses(
+  addresses: Vec<String>,
+  local_node: &str,
+) -> IoResult<Vec<String>> {
   if addresses.is_empty() {
     return Err(IoError::invalid_data(
       "Cargo",
@@ -699,7 +729,29 @@ fn get_cargo_addresses(
       ),
     ));
   }
-  Ok(addresses.into_iter().collect())
+  Ok(addresses)
+}
+
+#[cfg(test)]
+fn get_cargo_addresses(
+  processes: &[Process],
+  local_node: &str,
+  application_count: usize,
+  cargo_network_mode: Option<&str>,
+  desired_essential_apps: &BTreeSet<String>,
+  cargo_status: &ObjPsStatusKind,
+) -> IoResult<Vec<String>> {
+  require_cargo_addresses(
+    select_cargo_addresses(
+      processes,
+      local_node,
+      application_count,
+      cargo_network_mode,
+      desired_essential_apps,
+      cargo_status,
+    ),
+    local_node,
+  )
 }
 
 pub async fn get_addresses(
@@ -906,21 +958,9 @@ pub async fn gen_upstream(
               format!("Unable to inspect cargo {target_name}")
             })
           })?;
-        let desired_essential_apps = cargo
-          .spec
-          .containers
-          .iter()
-          .filter_map(|container| {
-            container.essential.then_some(container.name.clone())
-          })
-          .collect::<BTreeSet<_>>();
-        let addresses = get_cargo_addresses(
-          &cargo.instances,
+        let addresses = require_cargo_addresses(
+          serving_cargo_addresses(&cargo, &local_node),
           &local_node,
-          cargo.spec.containers.len(),
-          cargo.spec.network_mode.as_ref().map(|mode| mode.as_str()),
-          &desired_essential_apps,
-          &cargo.status.actual,
         )?;
         let key = format!("{}-{}-cargo", cargo.spec.cargo_key, port);
         let data = UPSTREAM_TEMPLATE.compile(&liquid::object!({

@@ -1,4 +1,6 @@
 pub mod nginx;
+pub(crate) mod nitka_api;
+pub(crate) mod nitka_rule;
 pub mod resource;
 pub mod rule;
 pub mod server;

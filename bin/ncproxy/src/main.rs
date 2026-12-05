@@ -31,7 +31,7 @@ async fn main() -> std::io::Result<()> {
   }
   logger::enable_logger("ncproxy");
   if cli.recover_nginx_fences {
-    if let Err(err) = utils::nginx::recover_fences(&cli.state_dir) {
+    if let Err(err) = utils::nginx::recover_fences(cli.nginx_state_dir()) {
       err.print_and_exit();
     }
     log::info!("nginx startup fences recovered");
@@ -44,6 +44,9 @@ async fn main() -> std::io::Result<()> {
     vars::CHANNEL,
     vars::COMMIT_ID
   );
+  if let Some(socket) = &cli.nitka_socket {
+    return subsystem::nitka::run(&cli, socket).await;
+  }
   let state = match subsystem::init(&cli).await {
     Err(err) => err.print_and_exit(),
     Ok(state) => state,
