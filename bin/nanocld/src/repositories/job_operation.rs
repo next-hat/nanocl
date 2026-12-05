@@ -8,7 +8,7 @@ use super::operation::{
 use crate::{
   models::{
     AcceptedJobControl, AcceptedJobRun, DistributedMutexDb, JobDb, JobRunDb,
-    JobRunStepDb, ObjPsStatusDb, OperationDb, Pool, SpecDb,
+    JobRunStepDb, ObjPsStatusDb, OperationDb, OperationGuard, Pool, SpecDb,
   },
   schema::{
     distributed_mutexes, job_run_steps, job_runs, jobs,
@@ -84,7 +84,58 @@ pub(crate) fn write_status(
   )
 }
 
+fn require_local_runs(
+  conn: &mut PgConnection,
+  operation: &OperationDb,
+) -> TransactionResult<()> {
+  if let Some((run, node)) = job_runs::table
+    .inner_join(operations::table)
+    .filter(job_runs::incarnation_key.eq(operation.incarnation_key))
+    .filter(operations::node_name.ne(&operation.node_name))
+    .select((job_runs::key, operations::node_name))
+    .first::<(uuid::Uuid, String)>(conn)
+    .optional()?
+  {
+    return Err(conflict(&format!(
+      "Cannot confirm Job runtime cleanup for run {run} on node {node}"
+    )));
+  }
+  Ok(())
+}
+
 impl JobDb {
+  /// An active delete validates runtime claims before cancellation. Repeat
+  /// the node fence in the accepting transaction before making any change.
+  pub(crate) async fn needs_delete_preflight(
+    current: Option<uuid::Uuid>,
+    operation: &OperationDb,
+    guard: &OperationGuard,
+    pool: &Pool,
+  ) -> IoResult<bool> {
+    let Some(key) = current.filter(|_| operation.action == "delete") else {
+      return Ok(false);
+    };
+    let operation = operation.clone();
+    run_query_owned(pool, guard.clone(), move |conn| {
+      transaction(conn, |conn| {
+        let run = job_runs::table.find(key).first::<JobRunDb>(conn)?;
+        if run.incarnation_key != operation.incarnation_key
+          || run.job_name != operation.resource_key
+        {
+          return Err(conflict(
+            "Job current run does not belong to the requested incarnation",
+          ));
+        }
+        if run.finished_at.is_some() {
+          return Ok(false);
+        }
+        require_local_runs(conn, &operation)?;
+        Ok(true)
+      })
+    })
+    .await
+  }
+
   pub(crate) async fn accept_run<G: Send + 'static>(
     expected: &Job,
     operation: OperationDb,
@@ -190,18 +241,8 @@ impl JobDb {
         }
         // Deletion can verify runtime only on the accepting daemon's node.
         // Reject before requesting cancellation of a run on another node.
-        if operation.action == "delete"
-          && let Some((run, node)) = job_runs::table
-            .inner_join(operations::table)
-            .filter(job_runs::incarnation_key.eq(job.incarnation_key))
-            .filter(operations::node_name.ne(&operation.node_name))
-            .select((job_runs::key, operations::node_name))
-            .first::<(uuid::Uuid, String)>(conn)
-            .optional()?
-        {
-          return Err(conflict(&format!(
-            "Cannot confirm Job runtime cleanup for run {run} on node {node}"
-          )));
+        if operation.action == "delete" {
+          require_local_runs(conn, &operation)?;
         }
         let mut run = job
           .current_run_key

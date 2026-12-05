@@ -1225,6 +1225,90 @@ impl JobDeletionInventory {
     }
     Ok(inventory)
   }
+  // Validate every inventoried claim against retained steps while the current
+  // executor still owns its run. A rejected delete must leave it able to finish.
+  pub(crate) async fn preflight(
+    job: &Job,
+    state: &SystemState,
+  ) -> IoResult<Self> {
+    let inventory = Self::load(job, state).await?;
+    let pool = &state.inner.pool;
+    let mut after = None;
+    let mut validated = 0;
+    while validated < inventory.by_run.len() {
+      let page =
+        JobRunDb::incarnation_page(job.incarnation_key, after, pool).await?;
+      let Some(last) = page.last() else {
+        return Err(conflict(
+          "Container refers to a run outside the retained Job history",
+        ));
+      };
+      after = Some(last.key);
+      let keys = page
+        .iter()
+        .map(|run| run.key)
+        .filter(|key| inventory.by_run.contains_key(key))
+        .collect::<Vec<_>>();
+      if keys.is_empty() {
+        continue;
+      }
+      let mut steps = HashMap::<_, Vec<_>>::new();
+      for step in JobRunDb::steps_for_runs(&keys, pool).await? {
+        steps.entry(step.run_key).or_default().push(step);
+      }
+      for key in keys {
+        inventory
+          .match_steps(key, &mut steps.remove(&key).unwrap_or_default(), state)
+          .await?;
+        validated += 1;
+      }
+    }
+    Ok(inventory)
+  }
+
+  async fn match_steps(
+    &self,
+    key: uuid::Uuid,
+    steps: &mut [JobRunStepDb],
+    state: &SystemState,
+  ) -> IoResult<()> {
+    let claims = self.by_run.get(&key);
+    let mut matched = 0;
+    for step in steps {
+      let position = (key, step.step_index);
+      let claimed = claims.and_then(|claims| claims.get(&step.step_index));
+      if claimed.is_some() {
+        matched += 1;
+      }
+      if let Some(recorded) = &step.container_id {
+        if self
+          .by_id
+          .get(recorded)
+          .is_some_and(|owner| *owner != position)
+          || claimed.is_some_and(|id| id != recorded)
+        {
+          return Err(conflict(
+            "Inventory conflicts with the recorded Job run step",
+          ));
+        }
+      } else if let Some(id) = claimed {
+        if JobRunStepDb::recorded_position(id, &state.inner.pool)
+          .await?
+          .is_some_and(|owner| owner != position)
+        {
+          return Err(conflict("Container ID belongs to another Job run step"));
+        }
+        // Include a discovered or previously inspected ID in this scan only.
+        step.container_id = Some(id.clone());
+      }
+    }
+    if matched != claims.map_or(0, HashMap::len) {
+      return Err(conflict(
+        "Container refers to a step outside the accepted definition",
+      ));
+    }
+    Ok(())
+  }
 }
 
 async fn remove_run(
@@ -1235,37 +1319,8 @@ async fn remove_run(
   state: &SystemState,
 ) -> IoResult<()> {
   let pool = &state.inner.pool;
-  let mut claims = deletion.by_run.remove(&run.key).unwrap_or_default();
-  for step in &mut steps {
-    let position = (run.key, step.step_index);
-    let claimed = claims.remove(&step.step_index);
-    if let Some(recorded) = &step.container_id {
-      if deletion
-        .by_id
-        .get(recorded)
-        .is_some_and(|owner| *owner != position)
-        || claimed.as_ref().is_some_and(|id| id != recorded)
-      {
-        return Err(conflict(
-          "Inventory conflicts with the recorded Job run step",
-        ));
-      }
-    } else if let Some(id) = claimed {
-      if JobRunStepDb::recorded_position(&id, pool)
-        .await?
-        .is_some_and(|owner| owner != position)
-      {
-        return Err(conflict("Container ID belongs to another Job run step"));
-      }
-      // Include a discovered or previously inspected ID in this scan only.
-      step.container_id = Some(id);
-    }
-  }
-  if !claims.is_empty() {
-    return Err(conflict(
-      "Container refers to a step outside the accepted definition",
-    ));
-  }
+  deletion.match_steps(run.key, &mut steps, state).await?;
+  deletion.by_run.remove(&run.key);
   // Every recorded ID is inspected even when the incarnation listing omitted it.
   let mut inventory = inspect_inventory(run, &steps, Vec::new(), state).await?;
   if run.finished_at.is_none() {
@@ -1343,6 +1398,7 @@ async fn remove_run(
 
 async fn remove_incarnation(
   accepted: &AcceptedJobControl,
+  preflight: Option<JobDeletionInventory>,
   owner: &OperationGuard,
   state: &SystemState,
 ) -> IoResult<()> {
@@ -1351,9 +1407,22 @@ async fn remove_incarnation(
   let mut page =
     JobRunDb::incarnation_page(job.incarnation_key, None, pool).await?;
   if page.is_empty() {
+    // Admission persists a run before Docker create. A never-started Job
+    // needs no Docker scan, but cannot own a cached Process without a run.
+    if !ProcessDb::job_cleanup_observations(job.incarnation_key, &[], pool)
+      .await?
+      .is_empty()
+    {
+      return Err(conflict(
+        "Process refers to a run outside the retained Job history",
+      ));
+    }
     return Ok(());
   }
-  let mut inventory = JobDeletionInventory::load(job, state).await?;
+  let mut inventory = match preflight {
+    Some(inventory) => inventory,
+    None => JobDeletionInventory::load(job, state).await?,
+  };
   let active = accepted
     .run
     .as_ref()
@@ -1401,6 +1470,7 @@ async fn remove_incarnation(
 /// durable cancellation flag was committed before this method was dispatched.
 pub(crate) async fn control(
   accepted: &AcceptedJobControl,
+  preflight: Option<JobDeletionInventory>,
   owner: &OperationGuard,
   state: &SystemState,
 ) -> IoResult<bool> {
@@ -1422,7 +1492,7 @@ pub(crate) async fn control(
     }
   }
   if deleting {
-    remove_incarnation(accepted, owner, state).await?;
+    remove_incarnation(accepted, preflight, owner, state).await?;
     if accepted.job.spec.schedule.is_some() {
       utils::cron::remove_cron_rule(&accepted.job, state).await?;
     }
