@@ -327,10 +327,16 @@ started Cargo to `Fail`/`Unhealthy`. When all required slots recover, the
 aggregate returns to `Start`/`Healthy`. A confirmed local failure is sufficient
 to disprove readiness. Inventory only confirms recovery when it can inspect
 the entire serving set locally. A Docker event for a mapped container can
-still use persisted observations for siblings assigned elsewhere.
+still use persisted observations for siblings assigned elsewhere. A detached
+sibling cannot prove recovery or mask a confirmed local failure. The daemon
+checks the complete set of Process rows for this Cargo, including rows beyond
+the default API page.
 
 The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
+For a failed recovery event, the daemon keeps one mapped trigger ID per Cargo
+in memory. A retry requires the same incarnation, specification, operation,
+status timestamp and attachment. The daemon checks readiness again.
 The local event loop receives the events only after commit.
 An unchanged scan leaves Process rows and timestamps alone. New probe
 timestamps with identical results do not trigger a write or an inventory
@@ -362,6 +368,11 @@ error rather than a reason to guess. Adoption requires an initial incarnation
 with no accepted operation; an absent Cargo with retained identity history must
 not be reconstructed. Retired or foreign operation labels cannot resurrect a
 deleted Cargo or attach its containers to a replacement.
+
+If an installer container was replaced while the daemon was offline, startup
+can reattach its existing slot after Docker confirms the old ID is gone and
+the cached row is removed. A failed inspection, a concurrent change, or a
+conflicting replica UUID prevents that reattachment.
 
 Recovery first establishes whether the local execution owner is abandoned,
 then inspects the captured incarnation and exact runtime. A safely observed

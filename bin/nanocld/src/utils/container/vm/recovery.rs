@@ -22,8 +22,7 @@ pub(crate) async fn observe(
   state: &SystemState,
 ) -> IoResult<(ObjPsStatusKind, Value)> {
   let processes =
-    ProcessDb::read_by_kind_key(&vm.spec.vm_key, None, &state.inner.pool)
-      .await?;
+    ProcessDb::runtime_observations(&vm.spec.vm_key, &state.inner.pool).await?;
   if processes.iter().any(|process| {
     process.kind != ProcessKind::Vm
       || process.node_name != state.inner.config.hostname
@@ -377,7 +376,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
-        process_sync_pending: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     }

@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+  collections::HashMap,
+  sync::{Arc, Mutex, atomic::AtomicBool},
+};
 
 use futures::channel::mpsc;
 use ntex::rt;
@@ -6,6 +9,21 @@ use ntex::rt;
 use nanocl_stubs::{config::DaemonConfig, system::Event};
 
 use super::{Pool, RawEventEmitter, TaskManager};
+
+/// Retry only the local trigger, never a cached readiness decision.
+pub(crate) struct PendingCargoEvent {
+  pub(crate) id: String,
+  pub(crate) incarnation: uuid::Uuid,
+  pub(crate) spec: uuid::Uuid,
+  pub(crate) operation: Option<uuid::Uuid>,
+  pub(crate) updated_at: chrono::NaiveDateTime,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingObservations {
+  pub(crate) process_sync: AtomicBool,
+  pub(crate) cargo_events: Mutex<HashMap<String, PendingCargoEvent>>,
+}
 
 /// This structure represent the state of the system.
 /// Used to share the state between the different handlers.
@@ -23,8 +41,8 @@ pub struct SystemStateInner {
   pub(crate) event_emitter: mpsc::UnboundedSender<Event>,
   /// Http event client
   pub(crate) event_emitter_raw: RawEventEmitter,
-  /// A changed Process scan still needs to notify subscribers.
-  pub(crate) process_sync_pending: std::sync::atomic::AtomicBool,
+  /// Failed observations to retry on the existing inventory cadence.
+  pub(crate) pending_observations: PendingObservations,
   /// task event loop
   pub(crate) arbiter: rt::Arbiter,
 }

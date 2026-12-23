@@ -15,7 +15,7 @@ use nanocl_stubs::{
 use crate::{
   models::{
     CargoDb, CargoReadinessObservation, CargoReplicaDb, CargoReplicaProcessDb,
-    OperationDb, ProcessDb, SystemState,
+    OperationDb, PendingCargoEvent, ProcessDb, SystemState,
   },
   repositories::{cargo_operation::pending_phase, generic::*},
   utils::container::cargo_compiler::{LABEL_CARGO_KEY, LABEL_KIND},
@@ -183,6 +183,7 @@ fn serving_process(
 async fn observe_readiness(
   cargo: &Cargo,
   incarnation: uuid::Uuid,
+  operation: Option<uuid::Uuid>,
   trigger: Option<&str>,
   state: &SystemState,
 ) -> IoResult<Option<CargoReadinessObservation>> {
@@ -196,17 +197,35 @@ async fn observe_readiness(
     .iter()
     .filter_map(|(_, slot)| slot.process_key.as_deref())
     .collect::<HashSet<_>>();
-  if trigger.is_some_and(|id| {
-    !slots.iter().any(|(replica, slot)| {
+  let is_mapped = |id: &str| {
+    slots.iter().any(|(replica, slot)| {
       replica.node_name.as_deref() == Some(local)
         && slot.process_key.as_deref() == Some(id)
         && requires_steady_state_readiness(slot.role, slot.essential)
     })
-  }) {
+  };
+  if trigger.is_some_and(|id| !is_mapped(id)) {
     return Ok(None);
   }
+  // Retry a failed mapped transition only on the exact same lifecycle
+  // decision. Re-read all observations, including the triggering container.
+  let mapped_event = trigger.is_some()
+    || state
+      .inner
+      .pending_observations
+      .cargo_events
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .get(key)
+      .is_some_and(|retry| {
+        retry.incarnation == incarnation
+          && retry.spec == cargo.spec.key
+          && retry.operation == operation
+          && retry.updated_at == cargo.status.updated_at
+          && is_mapped(&retry.id)
+      });
   let mut instances =
-    ProcessDb::read_by_kind_key(key, None, &state.inner.pool).await?;
+    ProcessDb::runtime_observations(key, &state.inner.pool).await?;
   let unaccounted = instances.iter().any(|process| {
     process.kind == ProcessKind::Cargo && !mapped.contains(process.key.as_str())
   });
@@ -233,6 +252,7 @@ async fn observe_readiness(
   let mut creation_specs = HashMap::new();
   let mut local_ids = mapped;
   let mut missing = false;
+  let mut unverified_sibling = false;
   for (replica, slot) in &slots {
     let is_local = replica.node_name.as_deref() == Some(local);
     if !is_local && let Some(id) = &slot.process_key {
@@ -241,10 +261,13 @@ async fn observe_readiness(
     if !requires_steady_state_readiness(slot.role, slot.essential) {
       continue;
     }
+    // Inventory cannot verify another node. An event also needs a mapped
+    // sibling to use its stored observation. Neither gap masks a local loss.
+    if !is_local && (!mapped_event || slot.process_key.is_none()) {
+      unverified_sibling = true;
+      continue;
+    }
     let Some(id) = &slot.process_key else {
-      if !is_local {
-        return Ok(None);
-      }
       missing = true;
       continue;
     };
@@ -294,9 +317,8 @@ async fn observe_readiness(
   {
     return Ok(None);
   }
-  if trigger.is_none()
+  if unverified_sibling
     && !missing
-    && observed.iter().any(|process| process.node_name != local)
     && !observed.iter().any(|process| {
       process.node_name == local
         && observed_readiness(&process.data) == Some(false)
@@ -304,8 +326,9 @@ async fn observe_readiness(
   {
     return Ok(None);
   }
-  let ready =
-    !missing && all_desired_replicas_ready(cargo, &replicas, &observed);
+  let ready = !missing
+    && !unverified_sibling
+    && all_desired_replicas_ready(cargo, &replicas, &observed);
   Ok(Some(CargoReadinessObservation {
     slots,
     creation_specs,
@@ -378,10 +401,11 @@ pub(crate) async fn reduce_runtime_readiness(
     return Ok(None);
   }
   let incarnation = live.incarnation_key;
+  let operation = operation.map(|operation| operation.key);
   let cargo = CargoDb::transform((live, spec, status))?;
   let Some(observed) = tokio::time::timeout(
     std::time::Duration::from_secs(5),
-    observe_readiness(&cargo, incarnation, trigger_id, state),
+    observe_readiness(&cargo, incarnation, operation, trigger_id, state),
   )
   .await
   .map_err(|_| {
@@ -407,16 +431,40 @@ pub(crate) async fn reduce_runtime_readiness(
     .into_iter()
     .map(|action| state.normal_action_event(&actor, action))
     .collect();
+  let updated_at = cargo.status.updated_at;
+  let spec = cargo.spec.key;
   let changed = CargoDb::observe_runtime_status(
     cargo,
     incarnation,
-    operation.map(|operation| operation.key),
+    operation,
     observed,
     events,
     guard,
     state,
   )
-  .await?;
+  .await
+  .inspect_err(|_| {
+    // A negative observation can always be retried from local inventory.
+    // Retain at most one failed recovery trigger per Cargo.
+    if ready && let Some(id) = trigger_id {
+      state
+        .inner
+        .pending_observations
+        .cargo_events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+          kind_key.to_owned(),
+          PendingCargoEvent {
+            id: id.to_owned(),
+            incarnation,
+            spec,
+            operation,
+            updated_at,
+          },
+        );
+    }
+  })?;
   Ok(changed.then_some(ready))
 }
 

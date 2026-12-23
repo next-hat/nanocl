@@ -790,7 +790,7 @@ pub(crate) async fn refresh_process_observations(
 async fn emit_process_sync(state: &SystemState, changed: bool) -> IoResult<()> {
   use std::sync::atomic::Ordering;
 
-  let pending = &state.inner.process_sync_pending;
+  let pending = &state.inner.pending_observations.process_sync;
   if !pending.swap(false, Ordering::Relaxed) && !changed {
     return Ok(());
   }
@@ -995,7 +995,7 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
       continue;
     };
     let snapshot = initial.remove(&id);
-    let Some(container) = inventory
+    let (Some(container), _) = inventory
       .inspect(&id, kind, key, snapshot.as_ref(), state)
       .await
     else {
@@ -1030,10 +1030,12 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
   // An incomplete list can hide a live container. Only an immutable-ID
   // inspection may remove a Cargo/VM row and detach its serving mapping.
   for process in initial.into_values() {
-    if process.kind == "cargo" {
-      skip_bootstrap.insert(process.kind_key.clone());
+    // A vanished ID no longer blocks reattachment of an installer slot.
+    // Live, ambiguous or concurrently updated rows still veto adoption.
+    let removed = inventory.refresh(&process, state).await;
+    if process.kind == "cargo" && !removed {
+      skip_bootstrap.insert(process.kind_key);
     }
-    inventory.refresh(&process, state).await;
   }
   for (key, observed) in observed_cargoes {
     if !skip_bootstrap.contains(&key)

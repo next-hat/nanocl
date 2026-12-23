@@ -22,12 +22,14 @@ use crate::{
 };
 
 impl RuntimeInventory {
+  /// True only when Docker confirmed absence and the same Process snapshot
+  /// was successfully deleted. A failed inspection or a lost race is unknown.
   pub(super) async fn refresh(
     &mut self,
     process: &ProcessDb,
     state: &SystemState,
-  ) {
-    self
+  ) -> bool {
+    let (observed, changed) = self
       .inspect(
         &process.key,
         &process.kind,
@@ -36,6 +38,7 @@ impl RuntimeInventory {
         state,
       )
       .await;
+    observed.is_none() && changed
   }
 
   pub(super) async fn inspect(
@@ -45,14 +48,14 @@ impl RuntimeInventory {
     key: &str,
     snapshot: Option<&ProcessDb>,
     state: &SystemState,
-  ) -> Option<ContainerInspectResponse> {
+  ) -> (Option<ContainerInspectResponse>, bool) {
     match inspect_process(id, kind, key, snapshot, state).await {
       Ok((instance, changed)) => {
         self.changed |= changed;
         if let Some(instance) = &instance {
           self.record(kind, key, id, instance);
         }
-        instance
+        (instance, changed)
       }
       Err(error) => {
         log::warn!("Process inventory {id}: {error}");
@@ -60,7 +63,7 @@ impl RuntimeInventory {
           self.vm_running.insert(key.to_owned(), None);
         }
         self.failure.get_or_insert(error);
-        None
+        (None, false)
       }
     }
   }
@@ -173,6 +176,26 @@ impl RuntimeInventory {
       Ok((cargoes, vms))
     })
     .await?;
+    // Drop triggers for recovered, stopped, detached or deleted workloads.
+    // A transient inspection failure must not discard a still-mapped ID.
+    {
+      let mut pending = state
+        .inner
+        .pending_observations
+        .cargo_events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+      if !pending.is_empty() {
+        let eligible = cargoes
+          .iter()
+          .filter(|(_, actual, health, _)| {
+            actual != "start" || health != "healthy"
+          })
+          .filter_map(|(_, _, _, id)| id.as_deref())
+          .collect::<std::collections::HashSet<_>>();
+        pending.retain(|_, event| eligible.contains(event.id.as_str()));
+      }
+    }
     for slots in cargoes.chunk_by(|a, b| a.0 == b.0) {
       let (key, actual, health, _) = &slots[0];
       let ready = slots.iter().try_fold(true, |ready, (_, _, _, id)| {

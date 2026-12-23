@@ -462,7 +462,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter,
         event_emitter_raw: Default::default(),
-        process_sync_pending: Default::default(),
+        pending_observations: Default::default(),
         arbiter: rt::Arbiter::current(),
       }),
     };

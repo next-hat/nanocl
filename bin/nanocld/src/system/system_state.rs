@@ -43,7 +43,7 @@ impl SystemState {
         config: conf.to_owned(),
         event_emitter: sx,
         event_emitter_raw: RawEventEmitter::new(),
-        process_sync_pending: Default::default(),
+        pending_observations: Default::default(),
         task_manager: TaskManager::new(),
         arbiter: rt::Arbiter::new(),
       }),

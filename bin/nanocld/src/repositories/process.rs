@@ -113,6 +113,25 @@ impl RepositoryReadByTransform for ProcessDb {
 }
 
 impl ProcessDb {
+  /// Runtime ownership checks need both mapped and unaccounted IDs. The
+  /// regular API list defaults to the newest 100 rows and can omit either.
+  pub(crate) async fn runtime_observations(
+    kind_key: &str,
+    pool: &Pool,
+  ) -> IoResult<Vec<Process>> {
+    let key = kind_key.to_owned();
+    super::operation::run_query_owned(pool, (), move |conn| {
+      processes::table
+        .filter(processes::kind_key.eq(&key))
+        .load::<Self>(conn)
+        .map_err(Self::map_err)?
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect()
+    })
+    .await
+  }
+
   /// Stored and listed IDs can expose a conflicting Process even when its
   /// labels do not match. Labels also find observations of unrecorded IDs.
   pub(crate) async fn job_cleanup_observations(

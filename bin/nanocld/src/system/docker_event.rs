@@ -264,11 +264,13 @@ async fn handle_vm_runtime_start(
   {
     return Ok(());
   }
+  let event =
+    state.normal_action_event(&vm.clone().into(), NativeEventAction::Start);
   VmDb::observe_runtime_status(
     target,
     ObjPsStatusKind::Start,
     Some(id.to_owned()),
-    Vec::new(),
+    vec![event],
     guard,
     state,
   )
@@ -1727,7 +1729,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
-        process_sync_pending: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };

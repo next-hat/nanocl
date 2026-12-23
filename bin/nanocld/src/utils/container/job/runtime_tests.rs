@@ -381,7 +381,7 @@ impl Fixture {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
-        process_sync_pending: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };
@@ -2253,7 +2253,7 @@ async fn job_runtime_real_docker_two_runs_keep_independent_history() {
       task_manager: Default::default(),
       event_emitter: previous.inner.event_emitter.clone(),
       event_emitter_raw: Default::default(),
-      process_sync_pending: Default::default(),
+      pending_observations: Default::default(),
       arbiter: ntex::rt::Arbiter::current(),
     }),
   };

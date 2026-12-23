@@ -240,8 +240,7 @@ pub(crate) async fn inspect_runtime(
     Err(err) => return Err(*err.map_err_context(|| "VM runtime")),
   };
   let processes =
-    ProcessDb::read_by_kind_key(&vm.spec.vm_key, None, &state.inner.pool)
-      .await?;
+    ProcessDb::runtime_observations(&vm.spec.vm_key, &state.inner.pool).await?;
   validate_process_owner(
     vm,
     &runtime,

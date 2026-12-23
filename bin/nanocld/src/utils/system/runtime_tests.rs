@@ -125,7 +125,7 @@ impl Fixture {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
-        process_sync_pending: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };
@@ -230,8 +230,9 @@ impl Fixture {
     name: &str,
     labels: Value,
   ) {
+    let sequence = self.docker.lock().unwrap().containers.len();
     let mut runtime = json!({
-      "Id": id, "Name": format!("/{name}"), "Created": "2026-01-01T00:00:00.000000000Z",
+      "Id": id, "Name": format!("/{name}"), "Created": format!("2026-01-01T00:00:00.{sequence:06}Z"),
       "Config": {"Labels": labels},
       "State": {"Status":"running","Running":true,"StartedAt":"2026-01-01T00:00:01Z"}
     });
@@ -259,8 +260,12 @@ impl Fixture {
   }
 
   async fn cargo(&self) -> String {
+    self.cargo_with_replicas(2).await
+  }
+
+  async fn cargo_with_replicas(&self, replicas: i32) -> String {
     let declaration: CargoSpec = serde_json::from_value(json!({
-      "Name":"service", "Replicas":2,
+      "Name":"service", "Replicas":replicas,
       "Containers":[{"Name":"app","Image":"app"},{"Name":"logs","Image":"logs","Essential":false}],
       "InitContainers":[{"Name":"init","Image":"init"}]
     })).unwrap();
@@ -281,7 +286,7 @@ impl Fixture {
       .operation("Cargo", &key, incarnation, cargo.spec.key)
       .await;
     self.set_status(&key, "start", "start", "starting").await;
-    for ordinal in 0..2 {
+    for ordinal in 0..replicas {
       let mut replica = NewCargoReplicaDb::new(&key, ordinal);
       replica.node_name = Some(self.state.inner.config.hostname.clone());
       let replica = CargoReplicaDb::create(replica, pool).await.unwrap();
@@ -312,7 +317,37 @@ impl Fixture {
     key
   }
 
+  async fn installer(&self) -> (String, String) {
+    use crate::utils::container::cargo_compiler::LABEL_CARGO_NETWORK_MODE;
+
+    let node = &self.state.inner.config.hostname;
+    let key = format!("{node}.service");
+    let id = format!("{node}-installer");
+    self.add(&key, "cargo", &id, &format!("{key}.c"), json!({
+      (LABEL_KIND): "cargo", (LABEL_CARGO_KEY): key, (LABEL_REPLICA): uuid::Uuid::new_v4(),
+      (LABEL_REPLICA_ORDINAL):"0", (LABEL_ROLE):"app", (LABEL_CONTAINER):"app",
+      (LABEL_ESSENTIAL):"true", (CARGO_CONTAINER_POSITION_LABEL):"0",
+      (LABEL_CARGO_NETWORK_MODE): "nanoclbr0", "io.nanocl.n":node,
+    })).await;
+    {
+      let mut docker = self.docker.lock().unwrap();
+      let app = docker.containers.get_mut(&id).unwrap();
+      app["Config"]["Image"] = json!("alpine:latest");
+      app["HostConfig"] = json!({"NetworkMode":"nanoclbr0"});
+    }
+    (key, id)
+  }
+
   async fn cargo_event(&self, key: &str, id: &str, action: &str) {
+    self.try_cargo_event(key, id, action).await.unwrap();
+  }
+
+  async fn try_cargo_event(
+    &self,
+    key: &str,
+    id: &str,
+    action: &str,
+  ) -> IoResult<()> {
     let event = serde_json::from_value(json!({
       "Type": "container", "Action": action,
       "Actor": {"ID": id, "Attributes": {
@@ -320,9 +355,7 @@ impl Fixture {
         (LABEL_ROLE): "app", (LABEL_ESSENTIAL): "true", "name": format!("{id}.c")
       }}
     })).unwrap();
-    crate::system::exec_docker(&event, &self.state)
-      .await
-      .unwrap();
+    crate::system::exec_docker(&event, &self.state).await
   }
 
   fn exit(&self, id: &str) {
@@ -330,6 +363,19 @@ impl Fixture {
       "Status":"exited","Running":false,"ExitCode":0,"StartedAt":"2026-01-01T00:00:01Z",
       "FinishedAt":"2026-01-01T00:00:02Z"
     });
+  }
+
+  async fn fail_recovery_event(&mut self, key: &str, app: &str) {
+    let (sender, receiver) = futures::channel::mpsc::unbounded();
+    drop(receiver);
+    Arc::get_mut(&mut self.state.inner).unwrap().event_emitter = sender;
+    let error = self.try_cargo_event(key, app, "start").await.unwrap_err();
+    assert!(
+      error.to_string().contains("Event emitter closed"),
+      "{error}"
+    );
+    Arc::get_mut(&mut self.state.inner).unwrap().event_emitter =
+      self.system.state.inner.event_emitter.clone();
   }
 
   async fn add_peer(&self) -> String {
@@ -554,26 +600,28 @@ async fn missed_cargo_exit_and_health_reconcile_on_boot_and_refresh() {
 }
 
 #[ntex::test]
-async fn installer_bootstrap_preserves_observed_health_on_repeated_startup() {
-  use crate::utils::container::cargo_compiler::LABEL_CARGO_NETWORK_MODE;
-
+async fn readiness_includes_required_slots_beyond_the_first_process_page() {
   let f = Fixture::new().await;
-  let node = &f.state.inner.config.hostname;
-  let key = format!("{node}.service");
-  let id = format!("{node}-installer");
-  f.add(&key, "cargo", &id, &format!("{key}.c"), json!({
-    (LABEL_KIND): "cargo", (LABEL_CARGO_KEY): key, (LABEL_REPLICA): uuid::Uuid::new_v4(),
-    (LABEL_REPLICA_ORDINAL):"0", (LABEL_ROLE):"app", (LABEL_CONTAINER):"app",
-    (LABEL_ESSENTIAL):"true", (CARGO_CONTAINER_POSITION_LABEL):"0",
-    (LABEL_CARGO_NETWORK_MODE): "nanoclbr0", "io.nanocl.n":node,
-  })).await;
-  {
-    let mut docker = f.docker.lock().unwrap();
-    let app = docker.containers.get_mut(&id).unwrap();
-    app["Config"]["Image"] = json!("alpine:latest");
-    app["HostConfig"] = json!({"NetworkMode":"nanoclbr0"});
-    app["State"]["Health"]["Status"] = json!("unhealthy");
-  }
+  // Four containers per replica put the oldest replica outside the default
+  // page of 100. The complete serving set is required in both directions.
+  let key = f.cargo_with_replicas(26).await;
+  let app = format!("{}-0-app", f.state.inner.config.hostname);
+  let running = f.docker.lock().unwrap().containers[&app]["State"].clone();
+  f.exit(&app);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.docker.lock().unwrap().containers.get_mut(&app).unwrap()["State"] = running;
+  f.cargo_event(&key, &app, "start").await;
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn installer_bootstrap_preserves_observed_health_on_repeated_startup() {
+  let f = Fixture::new().await;
+  let (key, id) = f.installer().await;
+  f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["Health"]
+    ["Status"] = json!("unhealthy");
   sync_processes(&f.state).await.unwrap();
   let failed = f.status(&key).await;
   assert_eq!(failed.actual, ObjPsStatusKind::Fail);
@@ -596,6 +644,68 @@ async fn installer_bootstrap_preserves_observed_health_on_repeated_startup() {
   f.cleanup().await;
 }
 
+#[ntex::test]
+async fn installer_replacement_reattaches_only_after_confirmed_removal() {
+  let f = Fixture::new().await;
+  let (key, old) = f.installer().await;
+  let pool = &f.state.inner.pool;
+  sync_processes(&f.state).await.unwrap();
+  let slots = CargoReplicaDb::runtime_slots(&key, pool).await.unwrap();
+  let healthy = f.status(&key).await;
+  assert_eq!(healthy.actual, ObjPsStatusKind::Start);
+  let replacement = format!("{old}-new");
+  {
+    let mut docker = f.docker.lock().unwrap();
+    let mut app = docker.containers.remove(&old).unwrap();
+    app["Id"] = json!(replacement);
+    app["State"]["Health"]["Status"] = json!("unhealthy");
+    docker.containers.insert(replacement.clone(), app);
+    docker.unavailable.insert(old.clone());
+  }
+  // An unlisted ID with a failed inspection still owns its attachment.
+  assert!(sync_processes(&f.state).await.is_err());
+  assert_eq!(
+    CargoReplicaDb::runtime_slots(&key, pool).await.unwrap(),
+    slots
+  );
+  assert_eq!(f.status(&key).await, healthy);
+
+  // The same scan that proves the old ID absent can attach a replacement
+  // with the exact installer identity and reduce its actual health.
+  f.docker.lock().unwrap().unavailable.clear();
+  sync_processes(&f.state).await.unwrap();
+  let current = CargoReplicaDb::runtime_slots(&key, pool).await.unwrap();
+  assert_eq!(current.len(), 1);
+  assert_eq!(current[0].0, slots[0].0);
+  assert_eq!(current[0].1.key, slots[0].1.key);
+  assert_eq!(current[0].1.process_key.as_ref(), Some(&replacement));
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+  assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+
+  // A matching Docker name must never replace a durable replica UUID.
+  {
+    let mut docker = f.docker.lock().unwrap();
+    let mut other = docker.containers.remove(&replacement).unwrap();
+    let id = format!("{old}-foreign");
+    other["Id"] = json!(id);
+    other["Config"]["Labels"][LABEL_REPLICA] = json!(uuid::Uuid::new_v4());
+    other["State"]["Health"]["Status"] = json!("healthy");
+    docker.containers.insert(id, other);
+  }
+  let error = sync_processes(&f.state).await.unwrap_err();
+  assert!(
+    error
+      .to_string()
+      .contains("conflicts with persisted replica identity"),
+    "{error}"
+  );
+  let detached = CargoReplicaDb::runtime_slots(&key, pool).await.unwrap();
+  assert_eq!(detached[0].0, slots[0].0);
+  assert!(detached[0].1.process_key.is_none());
+  assert_eq!(f.status(&key).await, failed);
+  f.cleanup().await;
+}
 #[ntex::test]
 async fn interrupted_ordinary_vm_stop_is_settled_only_on_confirmation() {
   let f = Fixture::new().await;
@@ -845,7 +955,7 @@ async fn destroy_after_a_healthy_commit_rechecks_the_detached_slot() {
 
 #[ntex::test]
 async fn local_failure_checks_preserve_mapped_sibling_observations() {
-  let f = Fixture::new().await;
+  let mut f = Fixture::new().await;
   let key = f.cargo().await;
   let pool = f.state.inner.pool.clone();
   let node = &f.state.inner.config.hostname;
@@ -886,13 +996,45 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   refresh_process_observations(&f.state).await.unwrap();
   let failed = f.status(&key).await;
   assert_eq!(failed.actual, ObjPsStatusKind::Fail);
-  f.cargo_event(&key, &app, "die").await;
-  assert_eq!(f.status(&key).await, failed);
   f.docker.lock().unwrap().containers.get_mut(&app).unwrap()["State"] = running;
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, failed);
+  // A mapped event that cannot commit must be retried under the same
+  // ownership, even if no more events arrive. Retry with fresh evidence.
+  f.fail_recovery_event(&key, &app).await;
+  let live = CargoDb::read_by_pk(&key, &pool).await.unwrap().0;
+  f.operation("Cargo", &key, live.incarnation_key, live.spec_key)
+    .await;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, failed, "successor invalidates retry");
+  f.fail_recovery_event(&key, &app).await;
+  assert_eq!(f.status(&key).await, failed);
+  f.docker.lock().unwrap().unavailable.insert(app.clone());
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  assert_eq!(f.status(&key).await, failed);
+  f.docker.lock().unwrap().unavailable.clear();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  let events = f.events().await;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.events().await, events);
+  // A detached sibling is neither proof of failure nor evidence of recovery.
+  // It cannot mask a confirmed local exit or removal.
+  ProcessDb::del_by_pk(&format!("{sibling}app"), &pool)
+    .await
+    .unwrap();
   f.cargo_event(&key, &app, "start").await;
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  let running = f.docker.lock().unwrap().containers[&app]["State"].clone();
+  f.exit(&app);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.cargo_event(&key, &app, "die").await;
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.docker.lock().unwrap().containers.get_mut(&app).unwrap()["State"] = running;
+  f.cargo_event(&key, &app, "start").await;
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.set_status(&key, "start", "start", "starting").await;
   f.docker.lock().unwrap().containers.remove(&app);
   f.cargo_event(&key, &app, "destroy").await;
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
@@ -1225,6 +1367,26 @@ async fn vm_events_and_inventory_agree_on_the_current_run() {
   assert_eq!(resumed.actual, ObjPsStatusKind::Start);
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, resumed);
+  // Count lifecycle events separately from the per-Process notifications.
+  let filter = GenericFilter::new().r#where(
+    "reporting_node",
+    GenericClause::Eq(f.state.inner.config.hostname.clone()),
+  );
+  let mut actions = EventDb::read_by(&filter, &f.state.inner.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .filter(|event| {
+      event.related.is_none()
+        && event
+          .actor
+          .as_ref()
+          .is_some_and(|actor| actor["Key"] == key)
+    })
+    .map(|event| event.action)
+    .collect::<Vec<_>>();
+  actions.sort();
+  assert_eq!(actions, ["die", "start"]);
   f.cleanup().await;
 }
 
