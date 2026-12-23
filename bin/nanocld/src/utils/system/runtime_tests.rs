@@ -508,11 +508,21 @@ fn probe_timestamps_do_not_mask_material_process_changes() {
     },
     "NetworkSettings":{"IPAddress":"192.0.2.1"}
   });
+  let mut no_probes = before.clone();
+  no_probes["State"]["Health"]["Log"] = json!([]);
+  assert!(!same_process_data(&no_probes, &before));
+  assert!(!same_process_data(&before, &no_probes));
   let mut after = before.clone();
   after["State"]["Health"]["Log"][0]["Start"] = json!("time-3");
   after["State"]["Health"]["Log"][0]["End"] = json!("time-4");
   assert!(same_process_data(&before, &after));
+  // Docker appends repeated results until the bounded probe log is full.
+  let repeated = after["State"]["Health"]["Log"][0].clone();
+  after["State"]["Health"]["Log"] = json!([repeated, repeated, repeated]);
+  assert!(same_process_data(&before, &after));
   for field in [
+    "/State/Health/Log/1/ExitCode",
+    "/State/Health/Log/2/Output",
     "/State/Health/Log/0/ExitCode",
     "/State/Health/Log/0/Output",
     "/State/Health/Status",
@@ -567,10 +577,12 @@ async fn missed_cargo_exit_and_health_reconcile_on_boot_and_refresh() {
   let requests = f.docker.lock().unwrap().requests.len();
   {
     let mut docker = f.docker.lock().unwrap();
-    let probe =
-      &mut docker.containers.get_mut(&id).unwrap()["State"]["Health"]["Log"][0];
+    let log =
+      &mut docker.containers.get_mut(&id).unwrap()["State"]["Health"]["Log"];
+    let mut probe = log[0].clone();
     probe["Start"] = json!("2026-01-01T02:00:00Z");
     probe["End"] = json!("2026-01-01T02:00:01Z");
+    log.as_array_mut().unwrap().push(probe);
   }
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, healthy);

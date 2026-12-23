@@ -344,11 +344,12 @@ event, the daemon keeps one trigger ID per Cargo in memory. A retry requires
 the same incarnation, specification, operation, status timestamp and
 attachment. The daemon checks readiness again.
 The local event loop receives the events only after commit.
-An unchanged scan leaves Process rows and timestamps alone. New probe
-timestamps with identical results do not trigger a write or an inventory
-notification. Changes to check output, exit codes, or network settings still
-refresh the Process. If notification fails, the daemon keeps a pending flag
-in memory and retries on the next scan even when the rows are unchanged.
+An unchanged scan leaves Process rows and timestamps alone. Repeated
+identical probes do not trigger a write or an inventory notification, even
+while Docker's health log is filling. A first result, a changed exit code or
+output, and changes to health or network settings still refresh the Process.
+If notification fails, the daemon keeps a pending flag in memory and retries
+on the next scan even when the rows are unchanged.
 
 Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck after detachment. Before

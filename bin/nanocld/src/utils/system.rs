@@ -653,11 +653,16 @@ fn same_process_data(
   else {
     return previous == current;
   };
-  old.len() == new.len()
-    && old
-      .iter()
-      .zip(new)
-      .all(|(a, b)| same_except(a, b, &["Start", "End"]))
+  // Until Docker's log fills, the same result can also be appended.
+  // Compare each added probe with the last known result so an intervening
+  // failure is still visible even if the latest probe has recovered.
+  old.len() <= new.len()
+    && new.iter().enumerate().all(|(index, probe)| {
+      old
+        .get(index)
+        .or_else(|| old.last())
+        .is_some_and(|prior| same_except(prior, probe, &["Start", "End"]))
+    })
     && same_except(before, after, &["Log"])
     && same_except(&previous["State"], &current["State"], &["Health"])
     && same_except(previous, current, &["State"])
