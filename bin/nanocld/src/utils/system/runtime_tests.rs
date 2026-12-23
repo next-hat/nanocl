@@ -600,6 +600,27 @@ async fn missed_cargo_exit_and_health_reconcile_on_boot_and_refresh() {
 }
 
 #[ntex::test]
+async fn duplicate_event_skips_siblings_but_inventory_still_finds_a_missed_exit()
+ {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  let app = format!("{node}-0-app");
+  f.exit(&format!("{node}-1-app"));
+  let before = f.status(&key).await;
+  f.cargo_event(&key, &app, "start").await;
+  assert_eq!(f.status(&key).await, before);
+  {
+    let requests = &f.docker.lock().unwrap().requests;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].ends_with(&format!("/containers/{app}/json")));
+  }
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn readiness_includes_required_slots_beyond_the_first_process_page() {
   let f = Fixture::new().await;
   // Four containers per replica put the oldest replica outside the default
@@ -958,7 +979,7 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   let mut f = Fixture::new().await;
   let key = f.cargo().await;
   let pool = f.state.inner.pool.clone();
-  let node = &f.state.inner.config.hostname;
+  let node = f.state.inner.config.hostname.clone();
   let peer = f.add_peer().await;
   let app = format!("{node}-0-app");
   let sibling = format!("{node}-1-");
@@ -1008,6 +1029,12 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, failed, "successor invalidates retry");
   f.fail_recovery_event(&key, &app).await;
+  // Model an older scan about to prune this entry as already healthy.
+  // Another event for the same ID registers while that scan is in flight.
+  let stale = f.state.inner.pending_observations.cargo_events().clone();
+  assert!(stale.contains_key(&key));
+  f.fail_recovery_event(&key, &app).await;
+  f.state.inner.pending_observations.discard_stale(stale);
   assert_eq!(f.status(&key).await, failed);
   f.docker.lock().unwrap().unavailable.insert(app.clone());
   assert!(refresh_process_observations(&f.state).await.is_err());
@@ -1018,6 +1045,20 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   let events = f.events().await;
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.events().await, events);
+  assert!(f.state.inner.pending_observations.cargo_events().is_empty());
+  // The mapped app event refreshed its own Process, but a different local
+  // inspection failed before the status transaction. No second event follows.
+  f.set_status(&key, "start", "fail", "start").await;
+  f.docker
+    .lock()
+    .unwrap()
+    .unavailable
+    .insert(format!("{node}-0-_sandbox"));
+  let error = f.try_cargo_event(&key, &app, "start").await.unwrap_err();
+  assert!(error.to_string().contains("unavailable"), "{error}");
+  f.docker.lock().unwrap().unavailable.clear();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
   // A detached sibling is neither proof of failure nor evidence of recovery.
   // It cannot mask a confirmed local exit or removal.
   ProcessDb::del_by_pk(&format!("{sibling}app"), &pool)

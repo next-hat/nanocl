@@ -104,6 +104,8 @@ impl RuntimeInventory {
   /// Scan the assignments, not just changed Process rows. In particular,
   /// ON DELETE SET NULL can detach the last process before this scan starts.
   async fn reconcile(&mut self, state: &SystemState) -> IoResult<()> {
+    let pending = &state.inner.pending_observations;
+    let mut stale = pending.cargo_events().clone();
     let node = state.inner.config.hostname.clone();
     let (cargoes, vms) = run_query_owned(&state.inner.pool, (), move |conn| {
       let cargoes = cargo_replicas::table
@@ -176,28 +178,16 @@ impl RuntimeInventory {
       Ok((cargoes, vms))
     })
     .await?;
-    // Drop triggers for recovered, stopped, detached or deleted workloads.
-    // A transient inspection failure must not discard a still-mapped ID.
-    {
-      let mut pending = state
-        .inner
-        .pending_observations
-        .cargo_events
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-      if !pending.is_empty() {
-        let eligible = cargoes
-          .iter()
-          .filter(|(_, actual, health, _)| {
-            actual != "start" || health != "healthy"
-          })
-          .filter_map(|(_, _, _, id)| id.as_deref())
-          .collect::<std::collections::HashSet<_>>();
-        pending.retain(|_, event| eligible.contains(event.id.as_str()));
-      }
-    }
     for slots in cargoes.chunk_by(|a, b| a.0 == b.0) {
       let (key, actual, health, _) = &slots[0];
+      // Keep retries whose attachment is still eligible, even if inspection
+      // failed. Only discard entries captured before reading assignments.
+      if (actual != "start" || health != "healthy")
+        && let Some(event) = stale.get(key)
+        && slots.iter().any(|slot| slot.3.as_ref() == Some(&event.id))
+      {
+        stale.remove(key);
+      }
       let ready = slots.iter().try_fold(true, |ready, (_, _, _, id)| {
         let Some(id) = id else {
           return Some(false);
@@ -216,6 +206,7 @@ impl RuntimeInventory {
         self.failure.get_or_insert(error);
       }
     }
+    pending.discard_stale(stale);
     for (key, actual, can_check_absence) in vms {
       let mismatch = match self.vm_running.get(&key) {
         Some(Some(true)) => matches!(actual.as_str(), "fail" | "stop"),
@@ -235,6 +226,9 @@ impl RuntimeInventory {
 
 async fn reconcile_cargo(key: &str, state: &SystemState) -> IoResult<()> {
   let Ok(guard) = cargo::lifecycle_lock(key).try_lock_owned() else {
+    log::debug!(
+      "Cargo inventory {key} deferred while the lifecycle lock is busy"
+    );
     return Ok(());
   };
   cargo::reduce_runtime_readiness(key, None, "inventory", state, guard).await?;
@@ -245,9 +239,11 @@ async fn reconcile_cargo(key: &str, state: &SystemState) -> IoResult<()> {
 /// Reuse recovery's read-only proof, never its operation completion path.
 async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
   let Some(guard) = vm::lifecycle_lock(key).try_observe_owned() else {
+    log::debug!("VM inventory {key} deferred while the lifecycle lock is busy");
     return Ok(());
   };
   let Some(target) = guard.target(state).await? else {
+    log::debug!("VM inventory {key} has no eligible local lifecycle target");
     return Ok(());
   };
   let vm = &target.vm;
@@ -269,7 +265,13 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
     {
       (Start, NativeEventAction::Start)
     }
-    _ => return Ok(()),
+    (wanted, actual, observed) => {
+      log::debug!(
+        "VM inventory {key} deferred (wanted={wanted}, actual={actual}, observed={observed}, accepted generation={})",
+        metadata["AcceptedGenerationObserved"]
+      );
+      return Ok(());
+    }
   };
   let runtime_id = metadata["ContainerId"].as_str().map(str::to_owned);
   let actor = vm.clone().into();
@@ -287,7 +289,7 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
   } else {
     state.normal_action_event(&actor, action)
   };
-  VmDb::observe_runtime_status(
+  let changed = VmDb::observe_runtime_status(
     target,
     actual,
     runtime_id,
@@ -296,5 +298,10 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
     state,
   )
   .await?;
+  if !changed {
+    log::debug!(
+      "VM inventory {key} not written: ownership, status or canonical runtime no longer match"
+    );
+  }
   Ok(())
 }

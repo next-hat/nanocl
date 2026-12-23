@@ -185,13 +185,22 @@ async fn observe_readiness(
   incarnation: uuid::Uuid,
   operation: Option<uuid::Uuid>,
   trigger: Option<&str>,
+  retry: &mut Option<PendingCargoEvent>,
   state: &SystemState,
 ) -> IoResult<Option<CargoReadinessObservation>> {
   let key = &cargo.spec.cargo_key;
+  let defer = |reason: &str| {
+    log::debug!(
+      "Cargo {key} readiness deferred (actual={}, health={}): {reason}",
+      cargo.status.actual,
+      cargo.status.health
+    );
+    Ok(None)
+  };
   let slots = CargoReplicaDb::runtime_slots(key, &state.inner.pool).await?;
   let local = state.inner.config.hostname.as_str();
   let Some(replicas) = serving_replicas(cargo, &slots) else {
-    return Ok(None);
+    return defer("incomplete serving topology");
   };
   let mapped = slots
     .iter()
@@ -205,7 +214,21 @@ async fn observe_readiness(
     })
   };
   if trigger.is_some_and(|id| !is_mapped(id)) {
-    return Ok(None);
+    return defer("trigger is not a required local attachment");
+  }
+  // Arm the retry only after validating the mapped trigger, before any
+  // further query or inspection can time out. Only an error retains it.
+  if let Some(id) = trigger
+    && (cargo.status.actual != ObjPsStatusKind::Start
+      || cargo.status.health != ObjPsHealthStatusKind::Healthy)
+  {
+    *retry = Some(PendingCargoEvent {
+      id: id.to_owned(),
+      incarnation,
+      spec: cargo.spec.key,
+      operation,
+      updated_at: cargo.status.updated_at,
+    });
   }
   // Retry a failed mapped transition only on the exact same lifecycle
   // decision. Re-read all observations, including the triggering container.
@@ -213,9 +236,7 @@ async fn observe_readiness(
     || state
       .inner
       .pending_observations
-      .cargo_events
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
+      .cargo_events()
       .get(key)
       .is_some_and(|retry| {
         retry.incarnation == incarnation
@@ -232,6 +253,7 @@ async fn observe_readiness(
   instances.retain(|process| mapped.contains(process.key.as_str()));
   // Avoid inspecting every sibling for duplicate Docker events. Inventory
   // has already performed its own bulk check using this scan's observations.
+  // A missed sibling event may remain invisible until that next scan.
   if trigger.is_some() {
     let ready = all_desired_replicas_ready(cargo, &replicas, &instances);
     if (ready
@@ -272,12 +294,12 @@ async fn observe_readiness(
       continue;
     };
     let Some(process) = instances.remove(id) else {
-      return Ok(None);
+      return defer("mapped Process is missing");
     };
     if process.kind != ProcessKind::Cargo
       || Some(&process.node_name) != replica.node_name.as_ref()
     {
-      return Ok(None);
+      return defer("Process kind or node conflicts with assignment");
     }
     let runtime = if is_local {
       match state.inner.docker_api.inspect_container(id, None).await {
@@ -298,7 +320,7 @@ async fn observe_readiness(
     let Some(process) =
       serving_process(process, runtime, incarnation, &mut creation_specs)
     else {
-      return Ok(None);
+      return defer("container identity or readiness is unconfirmed");
     };
     let identity = process_identity(&process)?;
     if identity.replica_key != replica.key
@@ -307,7 +329,7 @@ async fn observe_readiness(
       || identity.role != slot.role
       || identity.essential != slot.essential
     {
-      return Ok(None);
+      return defer("replica or slot labels do not match");
     }
     observed.push(process);
   }
@@ -315,7 +337,7 @@ async fn observe_readiness(
     && (unaccounted
       || !confirm_missing(key, &local_ids, &observed, state).await?)
   {
-    return Ok(None);
+    return defer("unaccounted container or incomplete removal evidence");
   }
   if unverified_sibling
     && !missing
@@ -324,7 +346,7 @@ async fn observe_readiness(
         && observed_readiness(&process.data) == Some(false)
     })
   {
-    return Ok(None);
+    return defer("sibling readiness is unconfirmed");
   }
   let ready = !missing
     && !unverified_sibling
@@ -372,12 +394,16 @@ pub(crate) async fn reduce_runtime_readiness(
     .as_ref()
     .is_some_and(|operation| operation.outcome.is_none())
   {
+    log::debug!(
+      "Cargo {kind_key} readiness deferred while an operation is pending"
+    );
     return Ok(None);
   }
   let (live, spec, status) =
     match CargoDb::read_by_pk(kind_key, &state.inner.pool).await {
       Ok(current) => current,
       Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
+        log::debug!("Cargo {kind_key} disappeared before the readiness check");
         return Ok(None);
       }
       Err(error) => return Err(error),
@@ -403,15 +429,33 @@ pub(crate) async fn reduce_runtime_readiness(
   let incarnation = live.incarnation_key;
   let operation = operation.map(|operation| operation.key);
   let cargo = CargoDb::transform((live, spec, status))?;
-  let Some(observed) = tokio::time::timeout(
+  let mut retry = None;
+  let proof = tokio::time::timeout(
     std::time::Duration::from_secs(5),
-    observe_readiness(&cargo, incarnation, operation, trigger_id, state),
+    observe_readiness(
+      &cargo,
+      incarnation,
+      operation,
+      trigger_id,
+      &mut retry,
+      state,
+    ),
   )
   .await
   .map_err(|_| {
     IoError::interrupted("Cargo readiness", "Runtime observation timed out")
-  })??
-  else {
+  })
+  .flatten();
+  let mut retain_trigger = |_: &IoError| {
+    if let Some(event) = retry.take() {
+      state
+        .inner
+        .pending_observations
+        .cargo_events()
+        .insert(kind_key.to_owned(), event.into());
+    }
+  };
+  let Some(observed) = proof.inspect_err(&mut retain_trigger)? else {
     return Ok(None);
   };
   let ready = observed.ready;
@@ -419,6 +463,7 @@ pub(crate) async fn reduce_runtime_readiness(
   let actual_changed = cargo.status.actual != actual;
   let health_changed = cargo.status.health != health;
   if !actual_changed && !health_changed {
+    log::debug!("Cargo {kind_key} already matches the guarded readiness check");
     return Ok(None);
   }
   let actions = if ready {
@@ -431,40 +476,26 @@ pub(crate) async fn reduce_runtime_readiness(
     .into_iter()
     .map(|action| state.normal_action_event(&actor, action))
     .collect();
-  let updated_at = cargo.status.updated_at;
-  let spec = cargo.spec.key;
+  // The blocking worker must retain ownership if this future is cancelled.
+  // The caller must also keep it until a failed trigger has been recorded,
+  // so an older error cannot overwrite a later event's retry.
+  let guard = std::sync::Arc::new(guard);
   let changed = CargoDb::observe_runtime_status(
     cargo,
     incarnation,
     operation,
     observed,
     events,
-    guard,
+    guard.clone(),
     state,
   )
   .await
-  .inspect_err(|_| {
-    // A negative observation can always be retried from local inventory.
-    // Retain at most one failed recovery trigger per Cargo.
-    if ready && let Some(id) = trigger_id {
-      state
-        .inner
-        .pending_observations
-        .cargo_events
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(
-          kind_key.to_owned(),
-          PendingCargoEvent {
-            id: id.to_owned(),
-            incarnation,
-            spec,
-            operation,
-            updated_at,
-          },
-        );
-    }
-  })?;
+  .inspect_err(retain_trigger)?;
+  if !changed {
+    log::debug!(
+      "Cargo {kind_key} readiness not written: ownership, status or serving slots no longer match"
+    );
+  }
   Ok(changed.then_some(ready))
 }
 

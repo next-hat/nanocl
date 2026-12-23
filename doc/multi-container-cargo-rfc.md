@@ -332,11 +332,17 @@ sibling cannot prove recovery or mask a confirmed local failure. The daemon
 checks the complete set of Process rows for this Cargo, including rows beyond
 the default API page.
 
+An event that agrees with stored readiness skips extra sibling inspections.
+If Docker missed a sibling exit, that shortcut can leave readiness stale
+until the next successful startup, reconnect or five-minute scan. Inventory
+uses the current scan even when no Process row changed.
+
 The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
-For a failed recovery event, the daemon keeps one mapped trigger ID per Cargo
-in memory. A retry requires the same incarnation, specification, operation,
-status timestamp and attachment. The daemon checks readiness again.
+If inspection or persistence fails after validation of a mapped recovery
+event, the daemon keeps one trigger ID per Cargo in memory. A retry requires
+the same incarnation, specification, operation, status timestamp and
+attachment. The daemon checks readiness again.
 The local event loop receives the events only after commit.
 An unchanged scan leaves Process rows and timestamps alone. New probe
 timestamps with identical results do not trigger a write or an inventory
@@ -350,6 +356,7 @@ reporting a slot missing, the daemon checks Docker for unaccounted containers
 belonging to the Cargo. It locks the mappings for the final status comparison
 and write. Ambiguous identities, incomplete observations, pending operations,
 and failed updates remain for a later scan or explicit recovery.
+Debug logs identify deferred checks and the evidence that was missing.
 Observation never changes the desired specification or starts containers.
 
 ## 10. Startup recovery

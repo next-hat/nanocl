@@ -1,6 +1,6 @@
 use std::{
   collections::HashMap,
-  sync::{Arc, Mutex, atomic::AtomicBool},
+  sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
 };
 
 use futures::channel::mpsc;
@@ -19,10 +19,31 @@ pub(crate) struct PendingCargoEvent {
   pub(crate) updated_at: chrono::NaiveDateTime,
 }
 
+type PendingCargoEvents = HashMap<String, Arc<PendingCargoEvent>>;
+
 #[derive(Default)]
 pub(crate) struct PendingObservations {
   pub(crate) process_sync: AtomicBool,
-  pub(crate) cargo_events: Mutex<HashMap<String, PendingCargoEvent>>,
+  cargo_events: Mutex<PendingCargoEvents>,
+}
+
+impl PendingObservations {
+  pub(crate) fn cargo_events(&self) -> MutexGuard<'_, PendingCargoEvents> {
+    self
+      .cargo_events
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+  }
+
+  /// A scan cannot retire a trigger registered after its snapshot, even
+  /// when another event for the same immutable ID has identical labels.
+  pub(crate) fn discard_stale(&self, stale: PendingCargoEvents) {
+    if !stale.is_empty() {
+      self.cargo_events().retain(|key, current| {
+        !stale.get(key).is_some_and(|old| Arc::ptr_eq(old, current))
+      });
+    }
+  }
 }
 
 /// This structure represent the state of the system.
