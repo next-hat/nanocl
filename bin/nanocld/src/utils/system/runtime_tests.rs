@@ -442,6 +442,15 @@ impl Fixture {
     actions
   }
 
+  async fn inventory_updates(&self) -> usize {
+    self
+      .events()
+      .await
+      .iter()
+      .filter(|action| *action == "update")
+      .count()
+  }
+
   async fn during_confirmation(
     &self,
     id: &str,
@@ -633,6 +642,89 @@ async fn duplicate_event_skips_siblings_but_inventory_still_finds_a_missed_exit(
 }
 
 #[ntex::test]
+async fn confirmed_cargo_restarts_are_unready_until_serving_again() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  for slot in ["app", "_sandbox"] {
+    let id = format!("{node}-0-{slot}");
+    let running = {
+      let mut docker = f.docker.lock().unwrap();
+      let state = &mut docker.containers.get_mut(&id).unwrap()["State"];
+      let running = state.clone();
+      // Real Docker retains Running=true between automatic attempts. The
+      // previous health result cannot make the container ready in that gap.
+      state["Status"] = json!("restarting");
+      state["Restarting"] = json!(true);
+      state["ExitCode"] = json!(31);
+      running
+    };
+    if slot == "app" {
+      f.cargo_event(&key, &id, "die").await;
+    } else {
+      refresh_process_observations(&f.state).await.unwrap();
+    }
+    let failed = f.status(&key).await;
+    assert_eq!(failed.wanted, ObjPsStatusKind::Start);
+    assert_eq!(failed.actual, ObjPsStatusKind::Fail, "{slot}");
+    assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(&key).await, failed);
+    f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"] =
+      running;
+    refresh_process_observations(&f.state).await.unwrap();
+    let recovered = f.status(&key).await;
+    assert_eq!(recovered.actual, ObjPsStatusKind::Start);
+    assert_eq!(recovered.health, ObjPsHealthStatusKind::Healthy);
+  }
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn event_address_changes_notify_on_the_next_unchanged_scan() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  let pool = &f.state.inner.pool;
+  refresh_process_observations(&f.state).await.unwrap();
+  let healthy = f.status(&key).await;
+  let before = f.inventory_updates().await;
+  for address in ["192.0.2.2", "192.0.2.3"] {
+    f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["NetworkSettings"] =
+      json!({"Networks":{"private":{"IPAddress":address}}});
+    // A queued exec event can observe a new address before inventory does.
+    f.cargo_event(&key, &id, "exec_die").await;
+    let row = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+    assert_eq!(
+      row.data["NetworkSettings"]["Networks"]["private"]["IPAddress"],
+      address
+    );
+  }
+  let changed = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.inventory_updates().await, before + 1);
+  // A repeated probe seen first through an event must not schedule another
+  // refresh or change the row timestamp.
+  {
+    let mut docker = f.docker.lock().unwrap();
+    let log =
+      &mut docker.containers.get_mut(&id).unwrap()["State"]["Health"]["Log"];
+    let mut probe = log[0].clone();
+    probe["Start"] = json!("2026-01-01T04:00:00Z");
+    log.as_array_mut().unwrap().push(probe);
+  }
+  f.cargo_event(&key, &id, "exec_die").await;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.inventory_updates().await, before + 1);
+  assert_eq!(
+    ProcessDb::read_by_pk(&id, pool).await.unwrap().updated_at,
+    changed.updated_at
+  );
+  assert_eq!(f.status(&key).await, healthy);
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn readiness_includes_required_slots_beyond_the_first_process_page() {
   let f = Fixture::new().await;
   // Four containers per replica put the oldest replica outside the default
@@ -748,6 +840,10 @@ async fn interrupted_ordinary_vm_stop_is_settled_only_on_confirmation() {
   f.exit(&id);
   f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["Running"] =
     Value::Null;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, stopping);
+  f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"] =
+    json!({"Status":"restarting","Running":true,"Restarting":true});
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, stopping);
   for status in ["running", "restarting", "stopping", "removing"] {
@@ -981,7 +1077,12 @@ async fn destroy_after_a_healthy_commit_rechecks_the_detached_slot() {
   let failed = f.status(&key).await;
   assert_eq!(failed.actual, ObjPsStatusKind::Fail);
   assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+  refresh_process_observations(&f.state).await.unwrap();
+  let before = f.inventory_updates().await;
+  assert_eq!(before, 2, "one inventory update and one detachment");
   f.cargo_event(&key, &id, "destroy").await;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.inventory_updates().await, before);
   assert_eq!(f.status(&key).await, failed);
   f.cleanup().await;
 }
@@ -1057,6 +1158,28 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   let events = f.events().await;
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.events().await, events);
+  assert!(f.state.inner.pending_observations.cargo_events().is_empty());
+  // A transiently unknown sibling is different from an identity conflict.
+  // Recovery still needs the validated app trigger after the next inspection.
+  f.set_status(&key, "start", "fail", "start").await;
+  let sandbox = format!("{node}-0-_sandbox");
+  f.docker
+    .lock()
+    .unwrap()
+    .containers
+    .get_mut(&sandbox)
+    .unwrap()["State"]["Running"] = Value::Null;
+  f.cargo_event(&key, &app, "start").await;
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.docker
+    .lock()
+    .unwrap()
+    .containers
+    .get_mut(&sandbox)
+    .unwrap()["State"]["Running"] = json!(true);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  refresh_process_observations(&f.state).await.unwrap();
   assert!(f.state.inner.pending_observations.cargo_events().is_empty());
   // The mapped app event refreshed its own Process, but a different local
   // inspection failed before the status transaction. No second event follows.

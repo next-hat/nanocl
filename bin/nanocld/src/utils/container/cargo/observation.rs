@@ -166,7 +166,6 @@ fn serving_process(
   let labels = runtime.config.as_ref()?.labels.as_ref()?;
   if runtime.id.as_ref() != Some(&process.key)
     || is_rollout_process_name(name)
-    || observed_readiness(runtime).is_none()
     || labels.get(LABEL_KIND).map(String::as_str) != Some("cargo")
     || labels.get(LABEL_CARGO_KEY) != Some(&process.kind_key)
     || !record_creation(creation_specs, incarnation, Some(labels))
@@ -175,6 +174,20 @@ fn serving_process(
   }
   process.name = name.to_owned();
   Some(process)
+}
+
+fn retain_trigger(
+  key: &str,
+  trigger: Option<PendingCargoEvent>,
+  state: &SystemState,
+) {
+  if let Some(event) = trigger {
+    state
+      .inner
+      .pending_observations
+      .cargo_events()
+      .insert(key.to_owned(), event.into());
+  }
 }
 
 /// Called under the Cargo lifecycle guard. A confirmed local failure disproves
@@ -217,7 +230,8 @@ async fn observe_readiness(
     return defer("trigger is not a required local attachment");
   }
   // Arm the retry only after validating the mapped trigger, before any
-  // further query or inspection can time out. Only an error retains it.
+  // further query or inspection can time out. Keep it on errors or if
+  // a required sibling's readiness is still unknown.
   if let Some(id) = trigger
     && (cargo.status.actual != ObjPsStatusKind::Start
       || cargo.status.health != ObjPsHealthStatusKind::Healthy)
@@ -254,14 +268,19 @@ async fn observe_readiness(
   // Avoid inspecting every sibling for duplicate Docker events. Inventory
   // has already performed its own bulk check using this scan's observations.
   // A missed sibling event may remain invisible until that next scan.
-  if trigger.is_some() {
+  if let Some(id) = trigger {
     let ready = all_desired_replicas_ready(cargo, &replicas, &instances);
     if (ready
       && cargo.status.actual == ObjPsStatusKind::Start
       && cargo.status.health == ObjPsHealthStatusKind::Healthy)
       || (!ready
         && cargo.status.actual == ObjPsStatusKind::Fail
-        && cargo.status.health == ObjPsHealthStatusKind::Unhealthy)
+        && cargo.status.health == ObjPsHealthStatusKind::Unhealthy
+        // A missing health sample can also make the cached set unready.
+        // Skip a failed duplicate only if the trigger is itself unready.
+        && instances.iter().any(|process| {
+          process.key == id && observed_readiness(&process.data) == Some(false)
+        }))
     {
       return Ok(None);
     }
@@ -275,6 +294,8 @@ async fn observe_readiness(
   let mut local_ids = mapped;
   let mut missing = false;
   let mut unverified_sibling = false;
+  let mut unknown_readiness = false;
+  let mut local_failure = false;
   for (replica, slot) in &slots {
     let is_local = replica.node_name.as_deref() == Some(local);
     if !is_local && let Some(id) = &slot.process_key {
@@ -320,9 +341,11 @@ async fn observe_readiness(
     let Some(process) =
       serving_process(process, runtime, incarnation, &mut creation_specs)
     else {
-      return defer("container identity or readiness is unconfirmed");
+      return defer("container identity is unconfirmed");
     };
-    let identity = process_identity(&process)?;
+    let Ok(identity) = process_identity(&process) else {
+      return defer("invalid replica or slot labels");
+    };
     if identity.replica_key != replica.key
       || identity.ordinal != replica.ordinal
       || identity.container_name != slot.container_name
@@ -330,6 +353,11 @@ async fn observe_readiness(
       || identity.essential != slot.essential
     {
       return defer("replica or slot labels do not match");
+    }
+    match observed_readiness(&process.data) {
+      None => unknown_readiness = true,
+      Some(false) if is_local => local_failure = true,
+      _ => {}
     }
     observed.push(process);
   }
@@ -339,14 +367,11 @@ async fn observe_readiness(
   {
     return defer("unaccounted container or incomplete removal evidence");
   }
-  if unverified_sibling
-    && !missing
-    && !observed.iter().any(|process| {
-      process.node_name == local
-        && observed_readiness(&process.data) == Some(false)
-    })
-  {
-    return defer("sibling readiness is unconfirmed");
+  if unknown_readiness || (unverified_sibling && !missing && !local_failure) {
+    // All available identities and mappings have been checked. The trigger
+    // authorizes a fresh check, never a cached decision about the sibling.
+    retain_trigger(key, retry.take(), state);
+    return defer("required container or sibling readiness is unconfirmed");
   }
   let ready = !missing
     && !unverified_sibling
@@ -446,16 +471,9 @@ pub(crate) async fn reduce_runtime_readiness(
     IoError::interrupted("Cargo readiness", "Runtime observation timed out")
   })
   .flatten();
-  let mut retain_trigger = |_: &IoError| {
-    if let Some(event) = retry.take() {
-      state
-        .inner
-        .pending_observations
-        .cargo_events()
-        .insert(kind_key.to_owned(), event.into());
-    }
-  };
-  let Some(observed) = proof.inspect_err(&mut retain_trigger)? else {
+  let mut retain_on_error =
+    |_: &IoError| retain_trigger(kind_key, retry.take(), state);
+  let Some(observed) = proof.inspect_err(&mut retain_on_error)? else {
     return Ok(None);
   };
   let ready = observed.ready;
@@ -490,7 +508,7 @@ pub(crate) async fn reduce_runtime_readiness(
     state,
   )
   .await
-  .inspect_err(retain_trigger)?;
+  .inspect_err(retain_on_error)?;
   if !changed {
     log::debug!(
       "Cargo {kind_key} readiness not written: ownership, status or serving slots no longer match"

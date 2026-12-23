@@ -323,7 +323,10 @@ Process rows because a previous scan may have recorded the exit or health
 change without updating the Cargo. A possible mismatch triggers a fresh
 check of the required serving slots under the Cargo lifecycle lock. A
 confirmed exit, unhealthy application, or missing required slot changes a
-started Cargo to `Fail`/`Unhealthy`. When all required slots recover, the
+started Cargo to `Fail`/`Unhealthy`. Docker can report `Running=true` between
+automatic restart attempts. A required container with matching `restarting`
+status and restart flags is unavailable during that interval. Contradictory
+flags leave readiness unconfirmed. When all required slots recover, the
 aggregate returns to `Start`/`Healthy`. A confirmed local failure is sufficient
 to disprove readiness. Inventory only confirms recovery when it can inspect
 the entire serving set locally. A Docker event for a mapped container can
@@ -332,15 +335,17 @@ sibling cannot prove recovery or mask a confirmed local failure. The daemon
 checks the complete set of Process rows for this Cargo, including rows beyond
 the default API page.
 
-An event that agrees with stored readiness skips extra sibling inspections.
+A duplicate healthy event or a repeated failure of the triggering container
+can skip extra sibling inspections.
 If Docker missed a sibling exit, that shortcut can leave readiness stale
 until the next successful startup, reconnect or five-minute scan. Inventory
 uses the current scan even when no Process row changed.
 
 The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
-If inspection or persistence fails after validation of a mapped recovery
-event, the daemon keeps one trigger ID per Cargo in memory. A retry requires
+If inspection or persistence fails, or a required sibling's readiness is
+unknown after validation of a mapped recovery event, the daemon keeps one
+trigger ID per Cargo in memory. A retry requires
 the same incarnation, specification, operation, status timestamp and
 attachment. The daemon checks readiness again.
 The local event loop receives the events only after commit.
@@ -348,8 +353,11 @@ An unchanged scan leaves Process rows and timestamps alone. Repeated
 identical probes do not trigger a write or an inventory notification, even
 while Docker's health log is filling. A first result, a changed exit code or
 output, and changes to health or network settings still refresh the Process.
-If notification fails, the daemon keeps a pending flag in memory and retries
-on the next scan even when the rows are unchanged.
+A Docker event can also record a changed address without changing workload
+readiness. The daemon coalesces material Cargo and VM Process changes, including
+removals, into one inventory notification at the next scan. This lets ncproxy
+and ncdns pick up changes that are already present in the database. If the
+notification fails, the pending flag stays set for the next scan.
 
 Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck after detachment. Before

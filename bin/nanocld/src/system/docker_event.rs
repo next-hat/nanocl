@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 use futures::channel::mpsc;
 use futures_util::{
@@ -24,7 +24,7 @@ use nanocl_stubs::system::{
 
 use crate::{
   models::{
-    CargoDb, ObjPsStatusDb, ProcessDb, ProcessUpdateDb, SystemState, VmDb,
+    CargoDb, ObjPsStatusDb, ProcessDb, SystemState, VmDb,
     VmLifecycleObservationGuard,
   },
   repositories::generic::*,
@@ -366,6 +366,7 @@ async fn refresh_process_observation(
   kind: &EventActorKind,
   state: &SystemState,
 ) -> IoResult<String> {
+  let process = ProcessDb::read_by_pk(id, &state.inner.pool).await?;
   let instance = state
     .inner
     .docker_api
@@ -381,19 +382,23 @@ async fn refresh_process_observation(
   } else {
     name.to_owned()
   };
-  let data = serde_json::to_value(instance)
-    .map_err(|err| err.map_err_context(|| "Docker event"))?;
-  ProcessDb::update_pk(
-    id,
-    ProcessUpdateDb {
-      updated_at: Some(chrono::Utc::now().naive_utc()),
-      data: Some(data),
-      name: Some(observed_name.clone()),
-      ..Default::default()
-    },
-    &state.inner.pool,
+  if utils::system::update_process_observation(
+    &process,
+    &observed_name,
+    &instance,
+    state,
   )
-  .await?;
+  .await?
+    && matches!(kind, EventActorKind::Cargo | EventActorKind::Vm)
+  {
+    // An event can store a new address without changing workload readiness.
+    // Coalesce those changes so proxy and DNS still refresh on the next scan.
+    state
+      .inner
+      .pending_observations
+      .process_sync
+      .store(true, Ordering::Relaxed);
+  }
   Ok(observed_name)
 }
 
@@ -764,7 +769,20 @@ pub(crate) async fn exec_docker(
     }
     "destroy" => {
       state.spawn_emit_event(event);
-      ProcessDb::del_by_pk(&id, &state.inner.pool).await?;
+      if ProcessDb::delete_destroyed(
+        &id,
+        &kind_key,
+        &state.inner.config.hostname,
+        &state.inner.pool,
+      )
+      .await?
+      {
+        state
+          .inner
+          .pending_observations
+          .process_sync
+          .store(true, Ordering::Relaxed);
+      }
       if kind == EventActorKind::Cargo
         && labels_describe_active_cargo_runtime(&name, Some(&attributes))
       {

@@ -168,7 +168,7 @@ pub(super) fn observed_container_ready(
 }
 
 fn observed_process_ready(process: &Process) -> bool {
-  observed_container_ready(&process.data)
+  observed_readiness(&process.data) == Some(true)
 }
 
 /// A missing running flag or health sample is not a negative observation.
@@ -183,6 +183,16 @@ pub(crate) fn observed_readiness(
     "app" if labels.get(LABEL_ESSENTIAL)?.as_str() == "true" => false,
     _ => return None,
   };
+  // Between automatic attempts Docker reports Running=true and can
+  // retain the previous health sample. This is evidence of unavailability,
+  // not proof that a lifecycle stop completed.
+  if state.status == Some(ContainerStateStatusEnum::RESTARTING) {
+    return (state.restarting == Some(true)
+      && state.running == Some(true)
+      && state.paused != Some(true)
+      && state.dead != Some(true))
+    .then_some(false);
+  }
   if !observed_running(state)? || container_is_paused(observed) {
     return Some(false);
   }
@@ -245,9 +255,7 @@ pub(crate) fn all_desired_replicas_ready(
     let observation = replicas.entry(replica_key).or_default();
     match labels.get(LABEL_ROLE).map(String::as_str) {
       Some("sandbox") => {
-        observation
-          .sandboxes
-          .push(running_for_readiness(&process.data));
+        observation.sandboxes.push(observed_process_ready(process));
       }
       Some("app") => {
         let essential = match labels.get(LABEL_ESSENTIAL).map(String::as_str) {

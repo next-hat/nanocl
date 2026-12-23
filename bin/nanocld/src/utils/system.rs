@@ -668,6 +668,42 @@ fn same_process_data(
     && same_except(previous, current, &["State"])
 }
 
+/// Event and inventory observations must agree on which changes matter.
+/// Compare the snapshot taken before inspection again at the write.
+pub(crate) async fn update_process_observation(
+  process: &ProcessDb,
+  name: &str,
+  instance: &ContainerInspectResponse,
+  state: &SystemState,
+) -> IoResult<bool> {
+  if instance.id.as_deref() != Some(&process.key)
+    || process.node_name != state.inner.config.hostname
+  {
+    return Err(IoError::invalid_data(
+      "Process observation",
+      "Docker inspection contradicts process ownership",
+    ));
+  }
+  let data = serde_json::to_value(instance)
+    .map_err(|error| error.map_err_context(|| "Process observation"))?;
+  if name == process.name && same_process_data(&process.data, &data) {
+    return Ok(false);
+  }
+  // Labels on an immutable Docker ID cannot change. Overwriting them
+  // here would let a later check validate a conflict against itself.
+  if process.data["Config"]["Labels"].is_object()
+    && process.data["Config"]["Labels"] != data["Config"]["Labels"]
+  {
+    return Err(IoError::invalid_data(
+      "Process observation",
+      "Docker inspection changed immutable process labels",
+    ));
+  }
+  process
+    .update_observation_if_current(name.to_owned(), data, &state.inner.pool)
+    .await
+}
+
 /// Inspect the immutable ID after taking the Process snapshot. Neither an
 /// incomplete list nor a transient inspect failure establishes removal.
 async fn inspect_process(
@@ -739,25 +775,7 @@ async fn inspect_process(
       .map(|name| name.trim_start_matches('/'))
       .filter(|name| !name.is_empty())
       .unwrap_or(&process.name);
-    let data = serde_json::to_value(&instance)
-      .map_err(|error| error.map_err_context(|| "Process observation"))?;
-    if name == process.name && same_process_data(&process.data, &data) {
-      false
-    } else {
-      // Labels on an immutable Docker ID cannot change. Overwriting them
-      // here would let a later check validate a conflict against itself.
-      if process.data["Config"]["Labels"].is_object()
-        && process.data["Config"]["Labels"] != data["Config"]["Labels"]
-      {
-        return Err(IoError::invalid_data(
-          "Process inventory",
-          "Docker inspection changed immutable process labels",
-        ));
-      }
-      process
-        .update_observation_if_current(name.to_owned(), data, pool)
-        .await?
-    }
+    update_process_observation(process, name, &instance, state).await?
   } else {
     let observed =
       ProcessDb::from(&new_process_observation(key, kind, &instance, state)?);
@@ -789,7 +807,7 @@ pub(crate) async fn refresh_process_observations(
   inventory.finish(state).await
 }
 
-/// Claim any failed notification as well as this scan's changes. Deferred
+/// Claim failed notifications and changes recorded by Docker events. Deferred
 /// Job refreshes can finish concurrently. A successful send must not clear a
 /// failure recorded by another sender while it was awaiting the store.
 async fn emit_process_sync(state: &SystemState, changed: bool) -> IoResult<()> {
