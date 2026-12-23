@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Refresh aggregate Cargo readiness and VM status after missed Docker events.
+  An interrupted VM stop now settles once the daemon confirms the runtime
+  has stopped or been removed.
 - After a daemon restart, mark an abandoned Cargo update as interrupted when
   the previous generation is intact and serving. Recovery leaves those containers
   running and preserves the requested specification for an explicit retry.

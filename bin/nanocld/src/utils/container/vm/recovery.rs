@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use crate::{
   models::{OperationDb, ProcessDb, SystemState, VmDb},
   repositories::generic::*,
-  utils,
+  utils::{self, container::process::observed_running},
 };
 use nanocl_error::io::{IoError, IoResult};
 use nanocl_stubs::{
@@ -33,13 +33,17 @@ pub(crate) async fn observe(
       "Runtime process ownership is not local and unambiguous",
     ));
   }
-  ensure_auxiliary_stopped(vm, state).await?;
+  let listed = ensure_auxiliary_stopped(vm, state).await?;
   let name = format!("{}.v", vm.spec.vm_key);
   let processes = processes
     .iter()
     .filter(|process| process.name == name)
     .collect::<Vec<_>>();
   let runtime = super::lifecycle::inspect_runtime(vm, state).await?;
+  if listed.as_ref() != runtime.as_ref().and_then(|runtime| runtime.id.as_ref())
+  {
+    return Err(conflict("VM inventory and canonical runtime disagree"));
+  }
   let Some(runtime) = runtime else {
     // A mutable-name miss must not hide an immutable runtime that was renamed.
     for process in processes {
@@ -70,20 +74,15 @@ pub(crate) async fn observe(
       json!({"Runtime": "absent", "ContainerId": null, "Specification": null, "StartedAt": null}),
     ));
   };
-  let generation = runtime
-    .config
-    .as_ref()
-    .and_then(|config| config.labels.as_ref())
-    .and_then(|labels| labels.get("io.nanocl.vm-spec"))
-    .and_then(|value| uuid::Uuid::parse_str(value).ok())
-    .ok_or_else(|| {
-      conflict("Runtime specification generation is missing or invalid")
-    })?;
-  super::validate_generation(vm, generation, state).await?;
+  let generation = super::runtime_generation(&runtime).ok_or_else(|| {
+    conflict("Runtime specification generation is missing or invalid")
+  })?;
+  // inspect_runtime already validated the retained generation against this
+  // incarnation. Confirm the same immutable container and run below.
   let running = runtime
     .state
     .as_ref()
-    .and_then(|state| state.running)
+    .and_then(observed_running)
     .ok_or_else(|| conflict("Runtime running state is unknown"))?;
   let started_at = runtime
     .state
@@ -101,7 +100,8 @@ pub(crate) async fn observe(
       conflict(&format!("Runtime confirmation unavailable: {error}"))
     })?;
   if super::owned_runtime_id(vm, &confirmed)? != id
-    || confirmed.state.as_ref().and_then(|state| state.running) != Some(running)
+    || confirmed.state.as_ref().and_then(observed_running) != Some(running)
+    || super::runtime_generation(&confirmed) != Some(generation)
     || confirmed
       .state
       .as_ref()
@@ -135,7 +135,7 @@ pub(crate) async fn observe(
 pub(super) async fn ensure_auxiliary_stopped(
   vm: &Vm,
   state: &SystemState,
-) -> IoResult<()> {
+) -> IoResult<Option<String>> {
   let containers = state
     .inner
     .docker_api
@@ -153,6 +153,7 @@ pub(super) async fn ensure_auxiliary_stopped(
     .map_err(|error| {
       conflict(&format!("VM container inventory unavailable: {error}"))
     })?;
+  let mut canonical = None;
   for container in containers {
     let id = container.id.filter(|id| !id.is_empty()).ok_or_else(|| {
       conflict("VM container inventory has no immutable identity")
@@ -188,16 +189,19 @@ pub(super) async fn ensure_auxiliary_stopped(
         .map(String::as_str)
         != Some("true")
     {
+      if canonical.replace(id).is_some() {
+        return Err(conflict("Multiple canonical VM runtimes"));
+      }
       continue;
     }
-    if runtime.state.as_ref().and_then(|state| state.running) != Some(false) {
+    if runtime.state.as_ref().and_then(observed_running) != Some(false) {
       return Err(conflict(&format!(
         "Owned VM auxiliary container {id} ({:?}) is active or unknown; wait for it to exit or explicitly stop it before retrying",
         runtime.name
       )));
     }
   }
-  Ok(())
+  Ok(canonical)
 }
 
 /// Settle exactly one abandoned acceptance. This never starts, stops, replaces,

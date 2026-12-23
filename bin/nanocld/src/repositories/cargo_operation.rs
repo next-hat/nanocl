@@ -1,9 +1,6 @@
 use diesel::prelude::*;
 use nanocl_error::io::IoResult;
-use nanocl_stubs::{
-  cargo::Cargo,
-  system::{ObjPsHealthStatusKind, ObjPsStatusKind},
-};
+use nanocl_stubs::{cargo::Cargo, system::ObjPsHealthStatusKind};
 
 use super::{
   generic::RepositoryReadByTransform,
@@ -13,8 +10,9 @@ use super::{
 };
 use crate::{
   models::{
-    AcceptedCargoOperation, CargoDb, DistributedMutexDb, ObjPsStatusDb,
-    ObjPsStatusUpdate, OperationDb, Pool, SpecDb,
+    AcceptedCargoOperation, CargoDb, CargoReadinessObservation, CargoReplicaDb,
+    DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, Pool,
+    SpecDb,
   },
   schema::{
     cargoes, distributed_mutexes, object_process_statuses, operations,
@@ -60,6 +58,8 @@ pub(crate) fn lock_bootstrap_cargo(
     || identity.current_operation_key.is_some()
     || cargo.incarnation_key != incarnation
     || cargo.spec_key != expected.spec.key
+    || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
+      != expected.status
     || pending_phase(&status.actual)
   {
     return Err(conflict(
@@ -388,12 +388,12 @@ impl CargoDb {
     expected: &Cargo,
     expected_incarnation: uuid::Uuid,
     expected_operation: Option<uuid::Uuid>,
-    actual: ObjPsStatusKind,
-    health: ObjPsHealthStatusKind,
+    observed: CargoReadinessObservation,
     keepalive: G,
     pool: &Pool,
   ) -> IoResult<bool> {
     let expected = expected.clone();
+    let (actual, health) = observed.status();
     let actual = actual.to_string();
     let health = health.to_string();
     run_query_owned(pool, keepalive, move |conn| {
@@ -435,8 +435,29 @@ impl CargoDb {
           || pending_phase(&status.actual)
           || pending_phase(&actual)
           || (status.actual == actual && status.health == health)
+          || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn)?
+            != observed.slots
         {
           return Ok(false);
+        }
+        // Unchanged slots can retain an earlier creation revision. Check the
+        // exact accepted operation/spec pairs, not just UUID syntax or equality
+        // with today's desired spec.
+        if !observed.creation_specs.is_empty() {
+          let generations = operations::table
+            .filter(operations::key.eq_any(observed.creation_specs.keys()))
+            .filter(operations::resource_kind.eq("Cargo"))
+            .filter(operations::resource_key.eq(&cargo.key))
+            .filter(operations::incarnation_key.eq(expected_incarnation))
+            .select((operations::key, operations::spec_key))
+            .load::<(uuid::Uuid, uuid::Uuid)>(conn)?;
+          if generations.len() != observed.creation_specs.len()
+            || generations
+              .iter()
+              .any(|(op, spec)| observed.creation_specs.get(op) != Some(spec))
+          {
+            return Ok(false);
+          }
         }
         write_status(
           conn,
@@ -538,6 +559,7 @@ mod tests {
     utils::tests::{TestSystem, gen_test_system},
     vars,
   };
+  use nanocl_stubs::system::ObjPsStatusKind;
   use nanocl_stubs::{
     cargo_spec::CargoSpec,
     process::{ProcessKind, ProcessPartial},

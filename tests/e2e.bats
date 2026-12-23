@@ -17,6 +17,7 @@ cleanup_nanocl_artifacts() {
   local cargo
   for cargo in \
     test \
+    e2e-missed-exit \
     e2e-multi-container \
     e2e-none \
     e2e-private-api \
@@ -210,6 +211,10 @@ ensure_containers_running() {
 
 teardown() {
   local recovery_failed=0
+  if [ -n "${E2E_OFFLINE_DAEMON:-}" ]; then
+    ensure_containers_running "$E2E_OFFLINE_DAEMON" || recovery_failed=1
+    wait_unix_health /run/nanocl/nanocl.sock http://localhost/v0.0/version || recovery_failed=1
+  fi
   if [ -z "${BATS_TEST_COMPLETED:-}" ] && [ -n "${E2E_RECOVERY_PROXY:-}" ]; then
     local service
     for service in "$E2E_RECOVERY_DAEMON" "$E2E_RECOVERY_PROXY" "$E2E_RECOVERY_DNS"; do
@@ -301,6 +306,45 @@ teardown_file() {
   run nanocl cargo inspect global.test
   [ "$status" -ne 0 ]
   [[ "$output" == *"404 Not Found"* ]]
+}
+
+@test "daemon restart observes an offline Cargo exit without replaying the workload" {
+  [ "${NANOCL_E2E_DOCKER_RESTART:-0}" = "1" ] || skip "requires a disposable daemon"
+  E2E_DIAGNOSTIC_CARGO=global.e2e-missed-exit
+  local app before deadline
+  curl --unix-socket /run/nanocl/nanocl.sock --fail --silent --show-error \
+    --header 'Content-Type: application/json' --data-binary @- \
+    http://localhost/v0.18.0/cargoes >/dev/null <<'JSON'
+{
+  "Name": "e2e-missed-exit",
+  "Containers": [{
+    "Name": "app", "Image": "alpine:latest", "Cmd": ["sleep", "600"],
+    "Healthcheck": {"Test": ["CMD", "true"], "Interval": 1000000000}
+  }]
+}
+JSON
+  nanocl cargo start "$E2E_DIAGNOSTIC_CARGO"
+  app="$(running_cargo_container "$E2E_DIAGNOSTIC_CARGO" app app)"
+  nanocl cargo inspect --display json "$E2E_DIAGNOSTIC_CARGO" |
+    jq -e '.Status | .Actual == "start" and .Health == "healthy"'
+
+  E2E_OFFLINE_DAEMON="$(running_installer_cargo system.ndaemon)"
+  timeout 30s docker stop --timeout 10 "$E2E_OFFLINE_DAEMON"
+  docker kill "$app"
+  before="$(docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$app")"
+  ensure_containers_running "$E2E_OFFLINE_DAEMON"
+  wait_unix_health /run/nanocl/nanocl.sock http://localhost/v0.0/version
+  unset E2E_OFFLINE_DAEMON
+
+  deadline=$((SECONDS + 60))
+  until nanocl cargo inspect --display json "$E2E_DIAGNOSTIC_CARGO" | jq -es --arg id "$app" '
+    length == 1 and (.[0] |
+      (.Status | .Wanted == "start" and .Actual == "fail" and .Health == "unhealthy") and
+      (.Instances | length == 1 and .[0].Key == $id and .[0].Data.State.Status == "exited"))' >/dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 1
+  done
+  [ "$(docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$app")" = "$before" ]
 }
 
 @test "nanocl applies, renders, serves, and removes a deployment Statefile" {

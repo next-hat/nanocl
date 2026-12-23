@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use futures::channel::mpsc;
 use futures_util::{
@@ -19,16 +19,23 @@ use bollard_next::{
 };
 use nanocl_stubs::system::{
   EventActor, EventActorKind, EventKind, EventPartial, NativeEventAction,
-  ObjPsHealthStatusKind, ObjPsStatusKind,
+  ObjPsStatusKind,
 };
 
 use crate::{
   models::{
-    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, ObjPsStatusDb, OperationDb,
-    ProcessDb, ProcessUpdateDb, SystemState, VmDb, VmLifecycleObservationGuard,
+    CargoDb, ObjPsStatusDb, ProcessDb, ProcessUpdateDb, SystemState, VmDb,
+    VmLifecycleObservationGuard,
   },
   repositories::generic::*,
-  utils, vars,
+  utils::{
+    self,
+    container::{
+      cargo::{self, reconciliation_owns_cargo_health},
+      process::observed_running,
+    },
+  },
+  vars,
 };
 
 const LABEL_CARGO_ROLE: &str = "io.nanocl.cargo.role";
@@ -91,27 +98,6 @@ fn cargo_pause_affects_readiness(
     && labels_describe_active_cargo_runtime(current_name, Some(labels))
 }
 
-fn reconciliation_owns_cargo_health(actual: &str, prev_actual: &str) -> bool {
-  actual == ObjPsStatusKind::Updating.to_string()
-    || actual == ObjPsStatusKind::Starting.to_string()
-    || (actual == ObjPsStatusKind::Fail.to_string()
-      && prev_actual == ObjPsStatusKind::Updating.to_string())
-}
-
-fn successful_cargo_readiness_actions(
-  actual_changed: bool,
-  health_changed: bool,
-) -> Vec<NativeEventAction> {
-  let mut actions = Vec::new();
-  if actual_changed {
-    actions.push(NativeEventAction::Start);
-  }
-  if health_changed {
-    actions.push(NativeEventAction::Healthy);
-  }
-  actions
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VmRuntimeFailureEffect {
   NoRuntimeFailure,
@@ -127,9 +113,8 @@ fn vm_runtime_failure_effect(
   if action != "die"
     || process_name.starts_with("tmp-")
     || process_name.ends_with(".init.v")
-    || wanted == ObjPsStatusKind::Stop.to_string()
-    || wanted == ObjPsStatusKind::Destroy.to_string()
-    || actual == ObjPsStatusKind::Updating.to_string()
+    || wanted != "start"
+    || actual != "start"
   {
     return VmRuntimeFailureEffect::NoRuntimeFailure;
   }
@@ -151,7 +136,7 @@ fn vm_runtime_has_exited(
   });
   !event_id.is_empty()
     && runtime.id.as_deref() == Some(event_id)
-    && state.running == Some(false)
+    && observed_running(state) == Some(false)
     // Container identity survives a restart. Its start timestamp identifies
     // which run the queued die event may describe, even if a newer run exited.
     && matches!((event_time, started_at), (Some(event), Some(start)) if event >= start)
@@ -201,29 +186,10 @@ async fn handle_vm_runtime_exit(
   _guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
   let guard = std::sync::Arc::new(_guard);
-  let operation = OperationDb::current("Vm", key, &state.inner.pool).await?;
-  if operation
-    .as_ref()
-    .is_some_and(|operation| operation.outcome.is_none())
-  {
+  let Some(target) = guard.target(state).await? else {
     return Ok(());
-  }
-  // A contended event is checked only after the operation releases its lock.
-  // The VM may have restarted, changed desired state, or been deleted by then.
-  let live = match VmDb::read_by_pk(key, &state.inner.pool).await {
-    Ok((live, _, _)) => live,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
   };
-  let vm = match VmDb::transform_read_by_pk(key, &state.inner.pool).await {
-    Ok(vm) => vm,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
-  };
+  let vm = target.vm;
   if vm_runtime_failure_effect(
     "die",
     name,
@@ -247,10 +213,10 @@ async fn handle_vm_runtime_exit(
   };
   if !VmDb::observe_runtime_status(
     &vm,
-    live.incarnation_key,
-    operation.map(|operation| operation.key),
+    target.incarnation,
+    target.operation,
     ObjPsStatusKind::Fail,
-    guard,
+    guard.clone(),
     &state.inner.pool,
   )
   .await?
@@ -270,34 +236,21 @@ async fn handle_vm_runtime_exit(
 }
 
 async fn handle_vm_runtime_start(
-  key: &str,
   id: &str,
   event_time: Option<i64>,
   state: &SystemState,
   _guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
   let guard = std::sync::Arc::new(_guard);
-  let operation = OperationDb::current("Vm", key, &state.inner.pool).await?;
-  if operation
-    .as_ref()
-    .is_some_and(|operation| operation.outcome.is_none())
+  let Some(target) = guard.target(state).await? else {
+    return Ok(());
+  };
+  let vm = target.vm;
+  if vm.status.wanted != ObjPsStatusKind::Start
+    || vm.status.actual == ObjPsStatusKind::Start
   {
     return Ok(());
   }
-  let live = match VmDb::read_by_pk(key, &state.inner.pool).await {
-    Ok((live, _, _)) => live,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
-  };
-  let vm = match VmDb::transform_read_by_pk(key, &state.inner.pool).await {
-    Ok(vm) => vm,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
-  };
   let Some(runtime) = utils::container::vm::inspect_runtime(&vm, state).await?
   else {
     return Ok(());
@@ -310,25 +263,16 @@ async fn handle_vm_runtime_start(
     .and_then(|value| value.timestamp_nanos_opt());
   if runtime.id.as_deref() != Some(id)
     || id.is_empty()
-    || runtime.state.as_ref().and_then(|state| state.running) != Some(true)
+    || runtime.state.as_ref().and_then(observed_running) != Some(true)
+    || utils::container::vm::runtime_generation(&runtime) != Some(vm.spec.key)
     || !matches!((event_time, started_at), (Some(event), Some(start)) if event >= start)
   {
     return Ok(());
   }
-  let generation = runtime
-    .config
-    .as_ref()
-    .and_then(|config| config.labels.as_ref())
-    .and_then(|labels| labels.get("io.nanocl.vm-spec"))
-    .and_then(|value| uuid::Uuid::parse_str(value).ok());
-  let Some(generation) = generation else {
-    return Ok(());
-  };
-  utils::container::vm::validate_generation(&vm, generation, state).await?;
   VmDb::observe_runtime_status(
     &vm,
-    live.incarnation_key,
-    operation.map(|operation| operation.key),
+    target.incarnation,
+    target.operation,
     ObjPsStatusKind::Start,
     guard,
     &state.inner.pool,
@@ -473,7 +417,7 @@ async fn reduce_cargo_runtime_readiness(
   trigger: &str,
   state: &SystemState,
 ) -> IoResult<Option<bool>> {
-  let lock = utils::container::cargo::lifecycle_lock(kind_key);
+  let lock = cargo::lifecycle_lock(kind_key);
   let guard = match lock.clone().try_lock_owned() {
     Ok(guard) => guard,
     Err(_) => {
@@ -484,9 +428,13 @@ async fn reduce_cargo_runtime_readiness(
       let trigger = trigger.to_owned();
       let state = state.clone();
       rt::spawn(async move {
-        let guard = std::sync::Arc::new(lock.lock_owned().await);
-        if let Err(error) = reduce_cargo_runtime_readiness_owned(
-          &key, &id, &trigger, &state, guard,
+        let guard = lock.lock_owned().await;
+        if let Err(error) = cargo::reduce_runtime_readiness(
+          &key,
+          Some(&id),
+          &trigger,
+          &state,
+          guard,
         )
         .await
         {
@@ -496,153 +444,14 @@ async fn reduce_cargo_runtime_readiness(
       return Ok(None);
     }
   };
-  let guard = std::sync::Arc::new(guard);
-  reduce_cargo_runtime_readiness_owned(
-    kind_key, trigger_id, trigger, state, guard,
+  cargo::reduce_runtime_readiness(
+    kind_key,
+    Some(trigger_id),
+    trigger,
+    state,
+    guard,
   )
   .await
-}
-
-async fn reduce_cargo_runtime_readiness_owned(
-  kind_key: &str,
-  trigger_id: &str,
-  trigger: &str,
-  state: &SystemState,
-  guard: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
-) -> IoResult<Option<bool>> {
-  let operation =
-    OperationDb::current("Cargo", kind_key, &state.inner.pool).await?;
-  if operation
-    .as_ref()
-    .is_some_and(|operation| operation.outcome.is_none())
-  {
-    return Ok(None);
-  }
-  let (live, _, status) =
-    match CargoDb::read_by_pk(kind_key, &state.inner.pool).await {
-      Ok(current) => current,
-      Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-        return Ok(None);
-      }
-      Err(error) => return Err(error),
-    };
-  if status.wanted != ObjPsStatusKind::Start.to_string() {
-    log::debug!(
-      "ignore Cargo readiness trigger while wanted={}: key={kind_key} trigger={trigger}",
-      status.wanted
-    );
-    return Ok(None);
-  }
-  if reconciliation_owns_cargo_health(&status.actual, &status.prev_actual) {
-    // Cargo reconciliation performs a synchronous, per-replica readiness
-    // gate and owns promotion or rollback. Docker events can be delivered out
-    // of order, so they must not mutate aggregate state or delete/restore a
-    // generation while reconciliation is in progress.
-    log::debug!(
-      "ignore Cargo readiness trigger during {}: key={kind_key} trigger={trigger}",
-      status.actual
-    );
-    return Ok(None);
-  }
-  let cargo =
-    CargoDb::transform_read_by_pk(kind_key, &state.inner.pool).await?;
-  let mut instances =
-    ProcessDb::read_by_kind_key(kind_key, None, &state.inner.pool).await?;
-  let replicas =
-    CargoReplicaDb::list_by_cargo(kind_key, &state.inner.pool).await?;
-  let mut mapped_ids = HashSet::new();
-  for replica in &replicas {
-    for mapping in
-      CargoReplicaProcessDb::list_by_replica(replica.key, &state.inner.pool)
-        .await?
-    {
-      if let Some(id) = mapping.process_key {
-        mapped_ids.insert(id);
-      }
-    }
-  }
-  instances.retain(|process| {
-    mapped_ids.contains(&process.key)
-      && cargo_observation_identity_matches(
-        live.incarnation_key,
-        process
-          .data
-          .config
-          .as_ref()
-          .and_then(|config| config.labels.as_ref()),
-      )
-  });
-  if !instances.iter().any(|process| process.key == trigger_id) {
-    return Ok(None);
-  }
-  let desired_replica_keys =
-    replicas.into_iter().map(|replica| replica.key).collect();
-  let ready = utils::container::cargo::all_desired_replicas_ready(
-    &cargo,
-    &desired_replica_keys,
-    &instances,
-  );
-  let (actual, health) = if ready {
-    (ObjPsStatusKind::Start, ObjPsHealthStatusKind::Healthy)
-  } else {
-    (ObjPsStatusKind::Fail, ObjPsHealthStatusKind::Unhealthy)
-  };
-  let actual_changed = status.actual != actual.to_string();
-  let health_changed = status.health != health.to_string();
-  if !CargoDb::observe_runtime_status(
-    &cargo,
-    live.incarnation_key,
-    operation.map(|operation| operation.key),
-    actual,
-    health,
-    guard.clone(),
-    &state.inner.pool,
-  )
-  .await?
-  {
-    return Ok(None);
-  }
-  if !ready {
-    state
-      .emit_normal_native_action_sync(&cargo, NativeEventAction::Unhealthy)
-      .await;
-    return Ok(Some(false));
-  }
-  for action in
-    successful_cargo_readiness_actions(actual_changed, health_changed)
-  {
-    state.emit_normal_native_action_sync(&cargo, action).await;
-  }
-  Ok(Some(true))
-}
-
-// Legacy/bootstrap containers may have no operation labels, but callers must
-// first establish their exact durable mapping. An unchanged slot may retain
-// its creation revision after a completed rollout. Partial or foreign
-// incarnation identities never qualify as observations of the current Cargo.
-fn cargo_observation_identity_matches(
-  incarnation: uuid::Uuid,
-  labels: Option<&HashMap<String, String>>,
-) -> bool {
-  let Some(labels) = labels else {
-    return false;
-  };
-  use utils::container::cargo::{
-    LABEL_INCARNATION, LABEL_OPERATION, LABEL_SPEC,
-  };
-  match (
-    labels.get(LABEL_INCARNATION),
-    labels.get(LABEL_SPEC),
-    labels.get(LABEL_OPERATION),
-  ) {
-    (None, None, None) => true,
-    (Some(current_incarnation), Some(current_spec), Some(operation)) => {
-      current_incarnation.parse::<uuid::Uuid>() == Ok(incarnation)
-        && current_spec.parse::<uuid::Uuid>().is_ok()
-        && operation.parse::<uuid::Uuid>().is_ok()
-    }
-    _ => false,
-  }
 }
 
 async fn handle_cargo_health_event(
@@ -838,18 +647,15 @@ async fn exec_docker(
             && !name.ends_with(".init.v") =>
         {
           if let Some(guard) = vm_runtime_failure_guard(&kind_key) {
-            handle_vm_runtime_start(&kind_key, &id, event_time, state, guard)
-              .await?;
+            handle_vm_runtime_start(&id, event_time, state, guard).await?;
           } else {
             let lock = utils::container::vm::lifecycle_lock(&kind_key);
-            let key = kind_key.clone();
             let id = id.clone();
             let state = state.clone();
             rt::spawn(async move {
               let guard = lock.observe_owned().await;
               if let Err(error) =
-                handle_vm_runtime_start(&key, &id, event_time, &state, guard)
-                  .await
+                handle_vm_runtime_start(&id, event_time, &state, guard).await
               {
                 log::warn!("event::docker deferred VM start: {error}");
               }
@@ -1028,7 +834,10 @@ async fn refresh_observation_loop<F, R>(
 }
 
 /// Create a new thread with his own loop to analyze events from docker
-pub fn analyze(state: &SystemState) {
+pub fn analyze(
+  state: &SystemState,
+  inventory: tokio::sync::oneshot::Receiver<IoResult<()>>,
+) {
   const NETWORK_RECONCILE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
   const PROCESS_RECONCILE_INTERVAL: std::time::Duration =
@@ -1051,16 +860,31 @@ pub fn analyze(state: &SystemState) {
     // The single sender has one reserved slot; no extra buffer coalesces
     // reconnects into at most one pending inventory request.
     let (mut reconnect, reconnects) = mpsc::channel(0);
+    let mut initial = Some(inventory);
     let refresh = refresh_observation_loop(
-      || async {
-        // Network failures have their own periodic retry above. They must
-        // not suppress fresh process observations or their completion event.
-        if let Err(err) =
-          utils::container::network::reconcile_networks(&state).await
-        {
-          log::warn!("event::network: reconciliation failed: {err}");
+      || {
+        let initial = initial.take();
+        let state = &state;
+        async move {
+          // Startup already inventories Docker. Let the event stream run in
+          // parallel and queue reconnects without racing a second full scan.
+          if let Some(initial) = initial {
+            return initial.await.unwrap_or_else(|_| {
+              Err(nanocl_error::io::IoError::interrupted(
+                "Docker inventory",
+                "Startup scan cancelled",
+              ))
+            });
+          }
+          // Network failures have their own periodic retry above. They must
+          // not suppress fresh process observations or their completion event.
+          if let Err(err) =
+            utils::container::network::reconcile_networks(state).await
+          {
+            log::warn!("event::network: reconciliation failed: {err}");
+          }
+          utils::system::refresh_process_observations(state).await
         }
-        utils::system::refresh_process_observations(&state).await
       },
       reconnects,
       PROCESS_RECONCILE_INTERVAL,
@@ -1224,44 +1048,7 @@ mod tests {
     assert_eq!(attempts.get(), 5);
   }
 
-  #[test]
-  fn cargo_observation_rejects_foreign_and_partial_runtime_identity() {
-    use super::cargo_observation_identity_matches;
-    use crate::utils::container::cargo::{
-      LABEL_INCARNATION, LABEL_OPERATION, LABEL_SPEC,
-    };
-    let incarnation = uuid::Uuid::new_v4();
-    let spec = uuid::Uuid::new_v4();
-    let mut labels = std::collections::HashMap::from([
-      (LABEL_INCARNATION.into(), incarnation.to_string()),
-      (LABEL_SPEC.into(), spec.to_string()),
-      (LABEL_OPERATION.into(), uuid::Uuid::new_v4().to_string()),
-    ]);
-    assert!(cargo_observation_identity_matches(
-      incarnation,
-      Some(&labels)
-    ));
-    assert!(!cargo_observation_identity_matches(
-      uuid::Uuid::new_v4(),
-      Some(&labels)
-    ));
-    labels.insert(LABEL_SPEC.into(), uuid::Uuid::new_v4().to_string());
-    assert!(
-      cargo_observation_identity_matches(incarnation, Some(&labels)),
-      "exact mapped slots can retain an earlier creation revision"
-    );
-    labels.remove(LABEL_OPERATION);
-    assert!(!cargo_observation_identity_matches(
-      incarnation,
-      Some(&labels)
-    ));
-    labels.clear();
-    assert!(cargo_observation_identity_matches(
-      incarnation,
-      Some(&labels)
-    ));
-    assert!(!cargo_observation_identity_matches(incarnation, None));
-  }
+  use nanocl_stubs::system::ObjPsHealthStatusKind;
 
   use std::collections::HashMap;
 
@@ -1531,39 +1318,6 @@ mod tests {
       "demo-api.c",
       None
     ));
-  }
-
-  #[test]
-  fn reconciliation_owns_in_progress_and_failed_update_events() {
-    assert!(reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Starting.to_string(),
-      &ObjPsStatusKind::Create.to_string()
-    ));
-    assert!(reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Updating.to_string(),
-      &ObjPsStatusKind::Start.to_string()
-    ));
-    assert!(reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Fail.to_string(),
-      &ObjPsStatusKind::Updating.to_string()
-    ));
-    assert!(!reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Start.to_string(),
-      &ObjPsStatusKind::Updating.to_string()
-    ));
-    assert!(!reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Fail.to_string(),
-      &ObjPsStatusKind::Start.to_string()
-    ));
-  }
-
-  #[test]
-  fn repeated_successful_status_does_not_emit_duplicate_actions() {
-    assert_eq!(
-      successful_cargo_readiness_actions(true, true),
-      vec![NativeEventAction::Start, NativeEventAction::Healthy]
-    );
-    assert!(successful_cargo_readiness_actions(false, false).is_empty());
   }
 
   #[test]
@@ -1951,8 +1705,8 @@ mod tests {
    {
     use crate::{
       models::{
-        DistributedMutexDb, DistributedMutexPartial, OperationOwner,
-        SystemStateInner, VmObjCreateIn,
+        DistributedMutexDb, DistributedMutexPartial, OperationDb,
+        OperationOwner, SystemStateInner, VmObjCreateIn,
       },
       objects::generic::ObjCreate,
     };
@@ -2069,15 +1823,9 @@ mod tests {
         let guard = utils::container::vm::lifecycle_lock(key)
           .observe_owned()
           .await;
-        handle_vm_runtime_start(
-          key,
-          "delayed-container-id",
-          Some(1),
-          &state,
-          guard,
-        )
-        .await
-        .unwrap();
+        handle_vm_runtime_start("delayed-container-id", Some(1), &state, guard)
+          .await
+          .unwrap();
         let guard = utils::container::vm::lifecycle_lock(key)
           .observe_owned()
           .await;

@@ -80,6 +80,22 @@ Before acceptance, the owner holds VM lifecycle admission and an exclusive kerne
 
 Shared code in `repositories/operation.rs` and `utils/operation.rs` handles retained identity, currentness, queries, owned database work, and file locks/cleanup. VM transactions remain in `repositories/vm_operation.rs`; tasks, QEMU, provisioning, runtime observation, and recovery policy remain VM-specific. Cargo and Job execution are unchanged.
 
+### Missed runtime events
+
+Startup inventory, Docker event stream reconnection, and the five-minute
+refresh check observed VM status even if the Process row is missing. An
+ordinary stop can lose its local owner after the guest stops but before the
+final status write. When the VM still wants `Stop` and shows `Stopping`, the
+daemon records `Stop` only after confirming a stopped or absent runtime.
+An unexpected exit of a started VM records `Fail` and preserves wanted
+`Start`. Reconciliation can restore `Start` only when the running VM
+matches the accepted specification.
+
+These observations use the VM lifecycle guard and the same runtime identity
+checks as recovery. A running auxiliary container, conflicting generation,
+or unavailable inspection defers the change. The daemon leaves pending
+operations to recovery and never replays a guest command to repair status.
+
 ### Interrupted operations and automatic recovery
 
 After startup inventory, the daemon recovery loop scans up to 32 pending VM operations per page every ten seconds. Its cursor advances past unclassifiable owners. Recovery takes the ordinary VM mutation/observation guards, verifies the same node, opens the exact regular owner file without following symlinks, verifies its serialized accepted token, and acquires its exclusive lock nonblockingly. Same-boot recovery also requires the recorded device/inode. A live operation's lock prevents takeover even if its database mutex has expired. Missing tasks or elapsed time alone never establish abandonment.

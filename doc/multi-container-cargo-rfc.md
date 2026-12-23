@@ -298,8 +298,8 @@ A desired replica is ready only when:
 
 - its exact essential application set is present and running;
 - every essential application with an enabled Docker healthcheck is healthy;
-- it has exactly one running sandbox when the Cargo is not in host mode; and
-- it has no sandbox when the Cargo is in host mode.
+- it has exactly one running sandbox for multiple applications outside host
+  mode, and no sandbox for a single application or host mode.
 
 A Docker healthcheck with `Test: ["NONE"]` is disabled. Applications without
 an enabled healthcheck are ready when running. Nonessential applications do
@@ -316,6 +316,27 @@ unexpected-death handling. During synchronous reconciliation, the reconciler
 owns promotion and rollback so out-of-order Docker events cannot promote an
 incomplete candidate. Aggregate observations are fenced by the current
 incarnation, revision, operation pointer, and exact mapped container IDs.
+
+Startup, Docker event stream reconnection, and the five-minute inventory
+refresh also check aggregate readiness. The daemon checks even unchanged
+Process rows because a previous scan may have recorded the exit or health
+change without updating the Cargo. A possible mismatch triggers a fresh
+check of the required serving slots under the Cargo lifecycle lock. A
+confirmed exit, unhealthy application, or missing required slot changes a
+started Cargo to `Fail`/`Unhealthy`. When all required slots recover, the
+aggregate returns to `Start`/`Healthy`.
+
+The daemon publishes lifecycle events only when aggregate status changes.
+An unchanged scan leaves Process rows and timestamps alone. New probe
+timestamps with identical results do not trigger a write or an inventory
+notification. Changes to check output, exit codes, or network settings still
+refresh the Process.
+
+Removing a Process clears its slot attachment. Before reporting that slot
+missing, the daemon checks Docker for unaccounted containers belonging to
+the Cargo. It leaves ambiguous identities, incomplete observations, pending
+operations, and failed updates for a later scan or explicit recovery.
+Observation never changes the desired specification or starts containers.
 
 ## 10. Startup recovery
 

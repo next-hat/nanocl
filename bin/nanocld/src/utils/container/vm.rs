@@ -853,23 +853,28 @@ pub(crate) async fn validate_generation(
   Ok(spec)
 }
 
-async fn validate_runtime_generation(
-  vm: &Vm,
+pub(crate) fn runtime_generation(
   runtime: &bollard_next::models::ContainerInspectResponse,
-  state: &SystemState,
-) -> IoResult<()> {
-  let generation = runtime
+) -> Option<uuid::Uuid> {
+  runtime
     .config
     .as_ref()
     .and_then(|config| config.labels.as_ref())
     .and_then(|labels| labels.get("io.nanocl.vm-spec"))
     .and_then(|value| uuid::Uuid::parse_str(value).ok())
-    .ok_or_else(|| {
-      IoError::invalid_data(
-        "VM runtime",
-        "Runtime specification generation is missing or invalid",
-      )
-    })?;
+}
+
+async fn validate_runtime_generation(
+  vm: &Vm,
+  runtime: &bollard_next::models::ContainerInspectResponse,
+  state: &SystemState,
+) -> IoResult<()> {
+  let generation = runtime_generation(runtime).ok_or_else(|| {
+    IoError::invalid_data(
+      "VM runtime",
+      "Runtime specification generation is missing or invalid",
+    )
+  })?;
   validate_generation(vm, generation, state).await?;
   Ok(())
 }

@@ -287,6 +287,28 @@ where
 }
 
 impl CargoReplicaDb {
+  pub(super) fn runtime_slots_on_conn(
+    key: &str,
+    conn: &mut PgConnection,
+  ) -> QueryResult<Vec<(Self, CargoReplicaProcessDb)>> {
+    cargo_replicas::table
+      .inner_join(cargo_replica_processes::table)
+      .filter(cargo_replicas::cargo_key.eq(key))
+      .order((cargo_replicas::ordinal, cargo_replica_processes::key))
+      .load(conn)
+  }
+
+  pub(crate) async fn runtime_slots(
+    key: &str,
+    pool: &Pool,
+  ) -> IoResult<Vec<(Self, CargoReplicaProcessDb)>> {
+    let key = key.to_owned();
+    super::operation::run_query_owned(pool, (), move |conn| {
+      Ok(Self::runtime_slots_on_conn(&key, conn).map_err(Self::map_err)?)
+    })
+    .await
+  }
+
   pub(crate) async fn reconcile_assignments_owned<G: Send + 'static>(
     cargo_key: &str,
     selection: &SelectionPlan,

@@ -103,7 +103,14 @@ pub(crate) struct VmLifecycleGuard {
 
 pub(crate) struct VmLifecycleObservationGuard {
   pub _observation: tokio::sync::OwnedMutexGuard<()>,
-  pub _lock: std::sync::Arc<VmLifecycleLock>,
+  pub lock: std::sync::Arc<VmLifecycleLock>,
+}
+
+/// The live definition and operation pointer to compare at observation commit.
+pub(crate) struct VmObservationTarget {
+  pub vm: nanocl_stubs::vm::Vm,
+  pub incarnation: uuid::Uuid,
+  pub operation: Option<uuid::Uuid>,
 }
 
 /// Private restart projection for the QEMU generation mounted by Docker.

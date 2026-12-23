@@ -1,0 +1,268 @@
+//! Compare a scan with current workload status. Only a potential change
+//! requires fresh Docker evidence under the workload's lifecycle guard.
+use std::{sync::Arc, time::Duration};
+
+use bollard_next::models::ContainerInspectResponse;
+use diesel::prelude::*;
+use nanocl_error::io::{IoError, IoResult};
+use nanocl_stubs::system::{EventKind, NativeEventAction, ObjPsStatusKind};
+
+use super::{emit_process_sync, inspect_process};
+use crate::{
+  models::{CargoDb, ProcessDb, RuntimeInventory, SystemState, VmDb},
+  repositories::{generic::*, operation::run_query_owned},
+  schema::{
+    cargo_replica_processes, cargo_replicas, cargoes,
+    object_process_statuses as status, operations, resource_incarnations, vms,
+  },
+  utils::container::{cargo, process::observed_running, vm},
+};
+
+impl RuntimeInventory {
+  pub(super) async fn refresh(
+    &mut self,
+    process: &ProcessDb,
+    state: &SystemState,
+  ) {
+    self
+      .inspect(
+        &process.key,
+        &process.kind,
+        &process.kind_key,
+        Some(process),
+        state,
+      )
+      .await;
+  }
+
+  pub(super) async fn inspect(
+    &mut self,
+    id: &str,
+    kind: &str,
+    key: &str,
+    snapshot: Option<&ProcessDb>,
+    state: &SystemState,
+  ) -> Option<ContainerInspectResponse> {
+    match inspect_process(id, kind, key, snapshot, state).await {
+      Ok((instance, changed)) => {
+        self.changed |= changed;
+        if let Some(instance) = &instance {
+          self.record(kind, key, id, instance);
+        }
+        instance
+      }
+      Err(error) => {
+        log::warn!("Process inventory {id}: {error}");
+        if kind == "vm" {
+          self.vm_running.insert(key.to_owned(), None);
+        }
+        self.failure.get_or_insert(error);
+        None
+      }
+    }
+  }
+
+  pub(super) async fn finish(mut self, state: &SystemState) -> IoResult<()> {
+    if let Err(error) = self.reconcile(state).await {
+      self.failure.get_or_insert(error);
+    }
+    if self.changed {
+      emit_process_sync(state).await;
+    }
+    self.failure.map_or(Ok(()), Err)
+  }
+
+  fn record(
+    &mut self,
+    kind: &str,
+    key: &str,
+    id: &str,
+    instance: &ContainerInspectResponse,
+  ) {
+    match kind {
+      "cargo" => {
+        if let Some(ready) = cargo::observed_readiness(instance) {
+          self.cargo_ready.insert(id.to_owned(), ready);
+        }
+      }
+      "vm" if instance.name.as_deref() == Some(&format!("/{key}.v")) => {
+        self.vm_running.insert(
+          key.to_owned(),
+          instance.state.as_ref().and_then(observed_running),
+        );
+      }
+      _ => {}
+    }
+  }
+
+  /// Scan the assignments, not just changed Process rows. In particular,
+  /// ON DELETE SET NULL can detach the last process before this scan starts.
+  async fn reconcile(&mut self, state: &SystemState) -> IoResult<()> {
+    let node = state.inner.config.hostname.clone();
+    let (cargoes, vms) = run_query_owned(&state.inner.pool, (), move |conn| {
+      let cargoes = cargo_replicas::table
+        .inner_join(cargo_replica_processes::table)
+        .inner_join(cargoes::table.inner_join(status::table))
+        .filter(cargo_replicas::node_name.eq(&node))
+        .filter(
+          cargo_replica_processes::role.eq("sandbox").or(
+            cargo_replica_processes::role
+              .eq("app")
+              .and(cargo_replica_processes::essential.eq(true)),
+          ),
+        )
+        .filter(status::wanted.eq("start"))
+        .filter(
+          status::actual.eq_any(["start", "stop"]).or(
+            status::actual
+              .eq("fail")
+              .and(status::prev_actual.ne("updating")),
+          ),
+        )
+        .order(cargo_replicas::cargo_key)
+        .select((
+          cargo_replicas::cargo_key,
+          status::actual,
+          status::health,
+          cargo_replica_processes::process_key,
+        ))
+        .load::<(String, String, String, Option<String>)>(conn)
+        .map_err(CargoDb::map_err)?;
+      let vms = vms::table
+        .inner_join(status::table)
+        .inner_join(resource_incarnations::table)
+        .left_join(
+          operations::table.on(
+            resource_incarnations::current_operation_key
+              .eq(operations::key.nullable()),
+          ),
+        )
+        .filter(
+          resource_incarnations::current_operation_key.is_null().or(
+            operations::node_name
+              .eq(&node)
+              .and(operations::outcome.is_not_null()),
+          ),
+        )
+        .filter(
+          status::wanted
+            .eq("stop")
+            .and(status::actual.eq("stopping"))
+            .or(
+              status::wanted
+                .eq("start")
+                .and(status::actual.eq_any(["start", "fail", "stop"])),
+            ),
+        )
+        .select((vms::key, status::actual))
+        .load::<(String, String)>(conn)
+        .map_err(VmDb::map_err)?;
+      Ok((cargoes, vms))
+    })
+    .await?;
+    for slots in cargoes.chunk_by(|a, b| a.0 == b.0) {
+      let (key, actual, health, _) = &slots[0];
+      let ready = slots.iter().try_fold(true, |ready, (_, _, _, id)| {
+        let Some(id) = id else {
+          return Some(false);
+        };
+        self.cargo_ready.get(id).map(|observed| ready && *observed)
+      });
+      let mismatch = match ready {
+        Some(true) => actual != "start" || health != "healthy",
+        Some(false) => {
+          actual != "stop" && (actual != "fail" || health != "unhealthy")
+        }
+        None => false,
+      };
+      if mismatch && let Err(error) = reconcile_cargo(key, state).await {
+        log::warn!("Cargo inventory {key}: {error}");
+        self.failure.get_or_insert(error);
+      }
+    }
+    for (key, actual) in vms {
+      let mismatch = match self.vm_running.get(&key) {
+        Some(Some(true)) => matches!(actual.as_str(), "fail" | "stop"),
+        Some(Some(false)) => matches!(actual.as_str(), "start" | "stopping"),
+        Some(None) => false,
+        // Missing row or 404: resolve the canonical runtime under the guard.
+        None => true,
+      };
+      if mismatch && let Err(error) = reconcile_vm(&key, state).await {
+        log::warn!("VM inventory {key}: {error}");
+        self.failure.get_or_insert(error);
+      }
+    }
+    Ok(())
+  }
+}
+
+async fn reconcile_cargo(key: &str, state: &SystemState) -> IoResult<()> {
+  let Ok(guard) = cargo::lifecycle_lock(key).try_lock_owned() else {
+    return Ok(());
+  };
+  cargo::reduce_runtime_readiness(key, None, "inventory", state, guard).await?;
+  Ok(())
+}
+
+/// An ordinary stop has a local owner but no pending operation for recovery.
+/// Reuse recovery's read-only proof, never its operation completion path.
+async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
+  let Some(guard) = vm::lifecycle_lock(key).try_observe_owned() else {
+    return Ok(());
+  };
+  let guard = Arc::new(guard);
+  let Some(target) = guard.target(state).await? else {
+    return Ok(());
+  };
+  let vm = target.vm;
+  use ObjPsStatusKind::{Fail, Start, Stop, Stopping};
+  let (observed, metadata) = tokio::time::timeout(
+    Duration::from_secs(5),
+    vm::recovery::observe(&vm, state),
+  )
+  .await
+  .map_err(|_| {
+    IoError::interrupted("VM inventory", "Runtime observation timed out")
+  })??;
+  let (actual, action) = match (&vm.status.wanted, &vm.status.actual, observed)
+  {
+    (Stop, Stopping, Stop) => (Stop, NativeEventAction::Stop),
+    (Start, Start, Stop) => (Fail, NativeEventAction::Die),
+    (Start, Fail | Stop, Start)
+      if metadata["AcceptedGenerationObserved"] == true =>
+    {
+      (Start, NativeEventAction::Start)
+    }
+    _ => return Ok(()),
+  };
+  if !VmDb::observe_runtime_status(
+    &vm,
+    target.incarnation,
+    target.operation,
+    actual,
+    guard.clone(),
+    &state.inner.pool,
+  )
+  .await?
+  {
+    return Ok(());
+  }
+  if action == NativeEventAction::Die {
+    state
+      .emit_action_sync(
+        &vm.into(),
+        action,
+        EventKind::Error,
+        "state_sync",
+        Some(format!(
+          "VM {key} stopped unexpectedly during runtime observation"
+        )),
+        Some(metadata),
+      )
+      .await;
+  } else {
+    state.emit_normal_native_action_sync(&vm, action).await;
+  }
+  Ok(())
+}

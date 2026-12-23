@@ -23,8 +23,8 @@ use crate::{
   models::{
     ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, OperationOwner, ProcessDb,
     QmpClient, SystemState, VmDb, VmLifecycleGuard, VmLifecycleLock,
-    VmLifecycleLocks, VmLifecycleObservationGuard, VmOperationLease,
-    VmRestartTask,
+    VmLifecycleLocks, VmLifecycleObservationGuard, VmObservationTarget,
+    VmOperationLease, VmRestartTask,
   },
   repositories::generic::*,
 };
@@ -118,7 +118,7 @@ impl VmLifecycleLock {
     let observation = self.observation.clone().try_lock_owned().ok()?;
     Some(VmLifecycleObservationGuard {
       _observation: observation,
-      _lock: self,
+      lock: self,
     })
   }
 
@@ -128,8 +128,48 @@ impl VmLifecycleLock {
     let observation = self.observation.clone().lock_owned().await;
     VmLifecycleObservationGuard {
       _observation: observation,
-      _lock: self,
+      lock: self,
     }
+  }
+}
+
+impl VmLifecycleObservationGuard {
+  /// Read after admission. The queued Docker event or inventory hint may
+  /// predate a replacement, a new operation, or even a new VM incarnation.
+  pub(crate) async fn target(
+    &self,
+    state: &SystemState,
+  ) -> IoResult<Option<VmObservationTarget>> {
+    let key = &self.lock.key;
+    let pool = &state.inner.pool;
+    let operation = OperationDb::current("Vm", key, pool).await?;
+    if operation.as_ref().is_some_and(|op| {
+      op.outcome.is_none() || op.node_name != state.inner.config.hostname
+    }) {
+      return Ok(None);
+    }
+    let (live, spec, status) = match VmDb::read_by_pk(key, pool).await {
+      Ok(current) => current,
+      Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
+        return Ok(None);
+      }
+      Err(error) => return Err(error),
+    };
+    let incarnation = live.incarnation_key;
+    let vm = VmDb::transform((live, spec, status))?;
+    use ObjPsStatusKind::{Fail, Start, Stop, Stopping, Updating};
+    if !matches!(
+      (&vm.status.wanted, &vm.status.actual),
+      (Stop, Stopping) | (Start, Start | Fail | Stop)
+    ) || (vm.status.actual == Fail && vm.status.prev_actual == Updating)
+    {
+      return Ok(None);
+    }
+    Ok(Some(VmObservationTarget {
+      vm,
+      incarnation,
+      operation: operation.map(|op| op.key),
+    }))
   }
 }
 

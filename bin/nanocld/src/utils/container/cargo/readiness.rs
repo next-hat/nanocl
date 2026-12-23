@@ -2,14 +2,18 @@ use std::collections::{HashMap, HashSet};
 
 use bollard_next::models::{
   ContainerInspectResponse, ContainerStateStatusEnum, HealthConfig,
+  HealthStatusEnum,
 };
 use nanocl_stubs::{cargo::Cargo, process::Process, system::NativeEventAction};
 
 use crate::models::CargoReplicaProcessRole;
 
 use super::{RuntimeSlot, is_rollout_process_name, needs_sandbox};
-use crate::utils::container::cargo_compiler::{
-  LABEL_CONTAINER, LABEL_ESSENTIAL, LABEL_REPLICA, LABEL_ROLE,
+use crate::utils::container::{
+  cargo_compiler::{
+    LABEL_CONTAINER, LABEL_ESSENTIAL, LABEL_REPLICA, LABEL_ROLE,
+  },
+  process::observed_running,
 };
 
 pub(super) fn healthcheck_enabled(healthcheck: Option<&HealthConfig>) -> bool {
@@ -160,11 +164,40 @@ pub(super) fn observed_container_ready(
     .as_ref()
     .and_then(|state| state.health.as_ref())
     .and_then(|health| health.status.as_ref())
-    .is_some_and(|status| status.to_string() == "healthy")
+    == Some(&HealthStatusEnum::HEALTHY)
 }
 
 fn observed_process_ready(process: &Process) -> bool {
   observed_container_ready(&process.data)
+}
+
+/// A missing running flag or health sample is not a negative observation.
+pub(crate) fn observed_readiness(
+  observed: &ContainerInspectResponse,
+) -> Option<bool> {
+  let state = observed.state.as_ref()?;
+  let config = observed.config.as_ref()?;
+  let labels = config.labels.as_ref()?;
+  let sandbox = match labels.get(LABEL_ROLE)?.as_str() {
+    "sandbox" => true,
+    "app" if labels.get(LABEL_ESSENTIAL)?.as_str() == "true" => false,
+    _ => return None,
+  };
+  if !observed_running(state)? || container_is_paused(observed) {
+    return Some(false);
+  }
+  if sandbox {
+    return Some(true);
+  }
+  if healthcheck_enabled(config.healthcheck.as_ref())
+    && matches!(
+      state.health.as_ref()?.status?,
+      HealthStatusEnum::NONE | HealthStatusEnum::EMPTY
+    )
+  {
+    return None;
+  }
+  Some(observed_container_ready(observed))
 }
 
 #[derive(Default)]
