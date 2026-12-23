@@ -413,7 +413,7 @@ fn current_process_name(
 
 async fn reduce_cargo_runtime_readiness(
   kind_key: &str,
-  trigger_id: &str,
+  trigger_id: Option<&str>,
   trigger: &str,
   state: &SystemState,
 ) -> IoResult<Option<bool>> {
@@ -424,14 +424,14 @@ async fn reduce_cargo_runtime_readiness(
       // Recheck after the owning task without blocking the serial Docker
       // stream or losing a crash during the final operation commit.
       let key = kind_key.to_owned();
-      let id = trigger_id.to_owned();
+      let id = trigger_id.map(str::to_owned);
       let trigger = trigger.to_owned();
       let state = state.clone();
       rt::spawn(async move {
         let guard = lock.lock_owned().await;
         if let Err(error) = cargo::reduce_runtime_readiness(
           &key,
-          Some(&id),
+          id.as_deref(),
           &trigger,
           &state,
           guard,
@@ -444,14 +444,8 @@ async fn reduce_cargo_runtime_readiness(
       return Ok(None);
     }
   };
-  cargo::reduce_runtime_readiness(
-    kind_key,
-    Some(trigger_id),
-    trigger,
-    state,
-    guard,
-  )
-  .await
+  cargo::reduce_runtime_readiness(kind_key, trigger_id, trigger, state, guard)
+    .await
 }
 
 async fn handle_cargo_health_event(
@@ -460,7 +454,8 @@ async fn handle_cargo_health_event(
   action: &str,
   state: &SystemState,
 ) -> IoResult<()> {
-  let _ = reduce_cargo_runtime_readiness(kind_key, id, action, state).await?;
+  let _ =
+    reduce_cargo_runtime_readiness(kind_key, Some(id), action, state).await?;
   Ok(())
 }
 
@@ -526,7 +521,7 @@ fn process_observation<'a>(
 }
 
 /// Take actions when a docker event is received
-async fn exec_docker(
+pub(crate) async fn exec_docker(
   event: &EventMessage,
   state: &SystemState,
 ) -> IoResult<()> {
@@ -635,7 +630,7 @@ async fn exec_docker(
         {
           let _ = reduce_cargo_runtime_readiness(
             &kind_key,
-            &id,
+            Some(&id),
             "container start",
             state,
           )
@@ -724,7 +719,7 @@ async fn exec_docker(
                 .await?;
             if reduce_cargo_runtime_readiness(
               &kind_key,
-              &id,
+              Some(&id),
               "container die",
               state,
             )
@@ -772,7 +767,14 @@ async fn exec_docker(
     }
     "destroy" => {
       state.spawn_emit_event(event);
-      let _ = ProcessDb::del_by_pk(&id, &state.inner.pool).await;
+      ProcessDb::del_by_pk(&id, &state.inner.pool).await?;
+      if kind == EventActorKind::Cargo
+        && labels_describe_active_cargo_runtime(&name, Some(&attributes))
+      {
+        // The FK has detached this ID. Recheck the current serving slots,
+        // even if the die event never arrived or a status commit just won.
+        reduce_cargo_runtime_readiness(&kind_key, None, action, state).await?;
+      }
       return Ok(());
     }
     "create" => {
@@ -793,7 +795,8 @@ async fn exec_docker(
       &attributes,
     ) {
       let _ =
-        reduce_cargo_runtime_readiness(&kind_key, &id, action, state).await?;
+        reduce_cargo_runtime_readiness(&kind_key, Some(&id), action, state)
+          .await?;
     }
   }
   Ok(())
@@ -1729,6 +1732,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
+        process_sync_pending: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };

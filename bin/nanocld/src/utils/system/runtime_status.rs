@@ -66,8 +66,8 @@ impl RuntimeInventory {
     if let Err(error) = self.reconcile(state).await {
       self.failure.get_or_insert(error);
     }
-    if self.changed {
-      emit_process_sync(state).await;
+    if let Err(error) = emit_process_sync(state, self.changed).await {
+      self.failure.get_or_insert(error);
     }
     self.failure.map_or(Ok(()), Err)
   }

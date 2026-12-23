@@ -109,13 +109,17 @@ async fn confirm_missing(
 fn serving_replicas(
   cargo: &Cargo,
   slots: &[(CargoReplicaDb, CargoReplicaProcessDb)],
-  node: &str,
+  required_node: Option<&str>,
 ) -> Option<HashSet<uuid::Uuid>> {
   let mut replicas = HashSet::new();
   for (ordinal, group) in slots.chunk_by(|a, b| a.0.key == b.0.key).enumerate()
   {
     let replica = &group[0].0;
-    if replica.node_name.as_deref() != Some(node)
+    let node = replica
+      .node_name
+      .as_deref()
+      .filter(|node| !node.is_empty())?;
+    if required_node.is_some_and(|required| node != required)
       || usize::try_from(replica.ordinal) != Ok(ordinal)
       || !required_candidate_topology_complete(
         cargo,
@@ -137,10 +141,27 @@ fn serving_replicas(
 /// identity before using the fresh observation.
 fn serving_process(
   mut process: Process,
-  runtime: ContainerInspectResponse,
+  runtime: Option<ContainerInspectResponse>,
   incarnation: uuid::Uuid,
   creation_specs: &mut HashMap<uuid::Uuid, uuid::Uuid>,
 ) -> Option<Process> {
+  if let Some(runtime) = runtime {
+    if !super::recovery::observed_identity_matches(
+      runtime
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref()),
+      process
+        .data
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref()),
+    ) {
+      return None;
+    }
+    process.data = runtime;
+  }
+  let runtime = &process.data;
   let name = runtime
     .name
     .as_deref()
@@ -149,29 +170,20 @@ fn serving_process(
   let labels = runtime.config.as_ref()?.labels.as_ref()?;
   if runtime.id.as_ref() != Some(&process.key)
     || is_rollout_process_name(name)
-    || observed_readiness(&runtime).is_none()
+    || observed_readiness(runtime).is_none()
     || labels.get(LABEL_KIND).map(String::as_str) != Some("cargo")
     || labels.get(LABEL_CARGO_KEY) != Some(&process.kind_key)
-    || !super::recovery::observed_identity_matches(
-      Some(labels),
-      process
-        .data
-        .config
-        .as_ref()
-        .and_then(|config| config.labels.as_ref()),
-    )
     || !record_creation(creation_specs, incarnation, Some(labels))
   {
     return None;
   }
   process.name = name.to_owned();
-  process.data = runtime;
   Some(process)
 }
 
-/// Called under the Cargo lifecycle guard. Only the exact serving slots of
-/// every locally assigned replica participate. Init and optional containers
-/// do not gate steady-state readiness.
+/// Called under the Cargo lifecycle guard. Inventory needs a wholly local
+/// serving set. For an existing Docker event, preserve the original reducer's
+/// use of persisted observations for siblings assigned elsewhere.
 async fn observe_readiness(
   cargo: &Cargo,
   incarnation: uuid::Uuid,
@@ -180,8 +192,9 @@ async fn observe_readiness(
 ) -> IoResult<Option<CargoReadinessObservation>> {
   let key = &cargo.spec.cargo_key;
   let slots = CargoReplicaDb::runtime_slots(key, &state.inner.pool).await?;
+  let local = state.inner.config.hostname.as_str();
   let Some(replicas) =
-    serving_replicas(cargo, &slots, &state.inner.config.hostname)
+    serving_replicas(cargo, &slots, trigger.is_none().then_some(local))
   else {
     return Ok(None);
   };
@@ -190,8 +203,9 @@ async fn observe_readiness(
     .filter_map(|(_, slot)| slot.process_key.as_deref())
     .collect::<HashSet<_>>();
   if trigger.is_some_and(|id| {
-    !slots.iter().any(|(_, slot)| {
-      slot.process_key.as_deref() == Some(id)
+    !slots.iter().any(|(replica, slot)| {
+      replica.node_name.as_deref() == Some(local)
+        && slot.process_key.as_deref() == Some(id)
         && requires_steady_state_readiness(slot.role, slot.essential)
     })
   }) {
@@ -228,7 +242,11 @@ async fn observe_readiness(
     if !requires_steady_state_readiness(slot.role, slot.essential) {
       continue;
     }
+    let is_local = replica.node_name.as_deref() == Some(local);
     let Some(id) = &slot.process_key else {
+      if !is_local {
+        return Ok(None);
+      }
       missing = true;
       continue;
     };
@@ -236,22 +254,25 @@ async fn observe_readiness(
       return Ok(None);
     };
     if process.kind != ProcessKind::Cargo
-      || process.node_name != state.inner.config.hostname
+      || Some(&process.node_name) != replica.node_name.as_ref()
     {
       return Ok(None);
     }
-    let runtime = match state.inner.docker_api.inspect_container(id, None).await
-    {
-      Ok(runtime) => runtime,
-      Err(bollard_next::errors::Error::DockerResponseServerError {
-        status_code: 404,
-        ..
-      }) => {
-        mapped.remove(id.as_str());
-        missing = true;
-        continue;
+    let runtime = if is_local {
+      match state.inner.docker_api.inspect_container(id, None).await {
+        Ok(runtime) => Some(runtime),
+        Err(bollard_next::errors::Error::DockerResponseServerError {
+          status_code: 404,
+          ..
+        }) => {
+          mapped.remove(id.as_str());
+          missing = true;
+          continue;
+        }
+        Err(error) => return Err(*error.map_err_context(|| "Cargo readiness")),
       }
-      Err(error) => return Err(*error.map_err_context(|| "Cargo readiness")),
+    } else {
+      None
     };
     let Some(process) =
       serving_process(process, runtime, incarnation, &mut creation_specs)
@@ -314,10 +335,12 @@ pub(crate) async fn reduce_runtime_readiness(
   let guard = std::sync::Arc::new(guard);
   let operation =
     OperationDb::current("Cargo", kind_key, &state.inner.pool).await?;
-  if operation.as_ref().is_some_and(|operation| {
-    operation.outcome.is_none()
-      || operation.node_name != state.inner.config.hostname
-  }) {
+  // A completed operation's coordinator need not own the serving slots.
+  // The concrete assignment and operation pointer are checked separately.
+  if operation
+    .as_ref()
+    .is_some_and(|operation| operation.outcome.is_none())
+  {
     return Ok(None);
   }
   let (live, spec, status) =

@@ -784,17 +784,34 @@ pub(crate) async fn refresh_process_observations(
   inventory.finish(state).await
 }
 
-/// Notify Process subscribers once for a changed scan, including partial results.
-async fn emit_process_sync(state: &SystemState) {
-  if let Err(error) = state
-    .emit_event(EventPartial::process_inventory_sync(
-      state.inner.config.hostname.clone(),
-      vars::CONTROLLER_NAME.to_owned(),
-    ))
-    .await
-  {
-    log::warn!("Process inventory notification: {error}");
+/// Claim any failed notification as well as this scan's changes. Deferred
+/// Job refreshes can finish concurrently. A successful send must not clear a
+/// failure recorded by another sender while it was awaiting the store.
+async fn emit_process_sync(state: &SystemState, changed: bool) -> IoResult<()> {
+  use std::sync::atomic::Ordering;
+
+  let pending = &state.inner.process_sync_pending;
+  if !pending.swap(false, Ordering::Relaxed) && !changed {
+    return Ok(());
   }
+  // Avoid persisting a notification we already know cannot be delivered.
+  let result = if state.inner.event_emitter.is_closed() {
+    Err(IoError::interrupted(
+      "Process inventory",
+      "Event emitter closed",
+    ))
+  } else {
+    state
+      .emit_event(EventPartial::process_inventory_sync(
+        state.inner.config.hostname.clone(),
+        vars::CONTROLLER_NAME.to_owned(),
+      ))
+      .await
+  };
+  if result.is_err() {
+    pending.store(true, Ordering::Relaxed);
+  }
+  result
 }
 
 /// The caller holds the Job lifecycle lock from inspection through the Process write.
@@ -867,8 +884,8 @@ async fn sync_deferred_job_processes(
       "Bootstrap Job {key}: exhausted Process refresh retries for {ids:?}"
     );
   }
-  if changed {
-    emit_process_sync(&state).await;
+  if let Err(error) = emit_process_sync(&state, changed).await {
+    log::warn!("Deferred Job inventory notification: {error}");
   }
 }
 

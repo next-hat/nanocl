@@ -1670,6 +1670,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
+        process_sync_pending: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };

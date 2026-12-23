@@ -23,6 +23,8 @@ pub struct SystemStateInner {
   pub(crate) event_emitter: mpsc::UnboundedSender<Event>,
   /// Http event client
   pub(crate) event_emitter_raw: RawEventEmitter,
+  /// A changed Process scan still needs to notify subscribers.
+  pub(crate) process_sync_pending: std::sync::atomic::AtomicBool,
   /// task event loop
   pub(crate) arbiter: rt::Arbiter,
 }

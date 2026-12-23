@@ -435,7 +435,7 @@ impl CargoDb {
           || pending_phase(&status.actual)
           || pending_phase(&actual)
           || (status.actual == actual && status.health == health)
-          || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn)?
+          || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn, true)?
             != observed.slots
         {
           return Ok(false);

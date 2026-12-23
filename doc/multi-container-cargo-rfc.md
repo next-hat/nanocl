@@ -330,12 +330,15 @@ The daemon publishes lifecycle events only when aggregate status changes.
 An unchanged scan leaves Process rows and timestamps alone. New probe
 timestamps with identical results do not trigger a write or an inventory
 notification. Changes to check output, exit codes, or network settings still
-refresh the Process.
+refresh the Process. If notification fails, the daemon keeps a pending flag
+in memory and retries on the next scan even when the rows are unchanged.
 
-Removing a Process clears its slot attachment. Before reporting that slot
-missing, the daemon checks Docker for unaccounted containers belonging to
-the Cargo. It leaves ambiguous identities, incomplete observations, pending
-operations, and failed updates for a later scan or explicit recovery.
+Removing a Process clears its slot attachment. A destroy event for a
+required container triggers a guarded recheck after detachment. Before
+reporting a slot missing, the daemon checks Docker for unaccounted containers
+belonging to the Cargo. It locks the mappings for the final status comparison
+and write. Ambiguous identities, incomplete observations, pending operations,
+and failed updates remain for a later scan or explicit recovery.
 Observation never changes the desired specification or starts containers.
 
 ## 10. Startup recovery
