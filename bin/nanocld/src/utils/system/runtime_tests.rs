@@ -681,6 +681,49 @@ async fn confirmed_cargo_restarts_are_unready_until_serving_again() {
 }
 
 #[ntex::test]
+async fn unknown_sibling_health_cannot_mask_a_confirmed_exit() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  let first = format!("{node}-0-app");
+  let last = format!("{node}-1-app");
+  let set_state = |id: &str, state: Value| {
+    f.docker.lock().unwrap().containers.get_mut(id).unwrap()["State"] = state;
+  };
+  let running = f.docker.lock().unwrap().containers[&first]["State"].clone();
+  for (unknown, exited) in [(&first, &last), (&last, &first)] {
+    let healthy = f.status(&key).await;
+    let mut incomplete = running.clone();
+    incomplete["Health"] = Value::Null;
+    set_state(unknown, incomplete);
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(&key).await, healthy);
+    f.exit(exited);
+    if exited == &first {
+      f.cargo_event(&key, exited, "die").await;
+    } else {
+      refresh_process_observations(&f.state).await.unwrap();
+    }
+    let failed = f.status(&key).await;
+    assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+    assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+    set_state(exited, running.clone());
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(&key).await, failed, "recovery needs both replicas");
+    set_state(unknown, running.clone());
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  }
+  // An inspection error has the same asymmetry. The scan reports the
+  // error, and the other replica can still prove a failure independently.
+  f.docker.lock().unwrap().unavailable.insert(first);
+  f.exit(&last);
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn event_address_changes_notify_on_the_next_unchanged_scan() {
   let f = Fixture::new().await;
   let key = f.cargo().await;
@@ -1096,18 +1139,25 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   let peer = f.add_peer().await;
   let app = format!("{node}-0-app");
   let sibling = format!("{node}-1-");
+  let assign = |node: Option<String>| {
+    let cargo = key.clone();
+    run_query_owned(&pool, (), move |conn| {
+      transaction(conn, |conn| {
+        diesel::update(
+          cargo_replicas::table
+            .filter(cargo_replicas::cargo_key.eq(&cargo))
+            .filter(cargo_replicas::ordinal.eq(1)),
+        )
+        .set(cargo_replicas::node_name.eq(&node))
+        .execute(conn)?;
+        Ok(())
+      })
+    })
+  };
   let owner = peer.clone();
-  let cargo = key.clone();
   let prefix = sibling.clone();
   run_query_owned(&pool, (), move |conn| {
     transaction(conn, |conn| {
-      diesel::update(
-        cargo_replicas::table
-          .filter(cargo_replicas::cargo_key.eq(&cargo))
-          .filter(cargo_replicas::ordinal.eq(1)),
-      )
-      .set(cargo_replicas::node_name.eq(&owner))
-      .execute(conn)?;
       diesel::update(
         processes::table.filter(processes::key.like(format!("{prefix}%"))),
       )
@@ -1118,11 +1168,22 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   })
   .await
   .unwrap();
+  assign(None).await.unwrap();
   f.docker
     .lock()
     .unwrap()
     .containers
     .retain(|id, _| !id.starts_with(&sibling));
+  // The local trigger is attached, but the sibling assignment is not
+  // available for this event. A subsequent scan must revalidate both.
+  f.set_status(&key, "start", "fail", "start").await;
+  f.cargo_event(&key, &app, "start").await;
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  assign(Some(peer.clone())).await.unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert!(f.state.inner.pending_observations.cargo_events().is_empty());
   let running = f.docker.lock().unwrap().containers[&app]["State"].clone();
   f.exit(&app);
   // A local failure is sufficient to disprove readiness. Local inventory

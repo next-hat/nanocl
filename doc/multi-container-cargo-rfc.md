@@ -327,13 +327,14 @@ started Cargo to `Fail`/`Unhealthy`. Docker can report `Running=true` between
 automatic restart attempts. A required container with matching `restarting`
 status and restart flags is unavailable during that interval. Contradictory
 flags leave readiness unconfirmed. When all required slots recover, the
-aggregate returns to `Start`/`Healthy`. A confirmed local failure is sufficient
-to disprove readiness. Inventory only confirms recovery when it can inspect
-the entire serving set locally. A Docker event for a mapped container can
-still use persisted observations for siblings assigned elsewhere. A detached
-sibling cannot prove recovery or mask a confirmed local failure. The daemon
-checks the complete set of Process rows for this Cargo, including rows beyond
-the default API page.
+aggregate returns to `Start`/`Healthy`. A confirmed local failure disproves
+readiness even if a sibling's health sample is missing or its inspection
+fails. Unknown readiness alone never establishes failure or recovery.
+Inventory only confirms recovery when it can inspect the entire serving set
+locally. A Docker event for a mapped container can still use persisted
+observations for siblings assigned elsewhere. A detached sibling cannot
+prove recovery or mask a confirmed local failure. The daemon checks all
+Process rows for this Cargo, including rows beyond the default API page.
 
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
@@ -343,11 +344,11 @@ uses the current scan even when no Process row changed.
 
 The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
-If inspection or persistence fails, or a required sibling's readiness is
-unknown after validation of a mapped recovery event, the daemon keeps one
-trigger ID per Cargo in memory. A retry requires
-the same incarnation, specification, operation, status timestamp and
-attachment. The daemon checks readiness again.
+If a recovery event encounters a failed slot lookup, incomplete assignments,
+unknown readiness or a persistence error, the daemon can keep one trigger ID
+per Cargo in memory. A retry requires the same incarnation, specification,
+operation and status timestamp. The ID must be attached to a required local
+slot. The daemon validates the complete mapping and checks readiness again.
 The local event loop receives the events only after commit.
 An unchanged scan leaves Process rows and timestamps alone. Repeated
 identical probes do not trigger a write or an inventory notification, even

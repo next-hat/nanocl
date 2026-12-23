@@ -210,15 +210,36 @@ async fn observe_readiness(
     );
     Ok(None)
   };
+  // A retry is only a request to check this exact lifecycle decision.
+  // Never reuse an earlier observation of readiness.
+  let pending = state
+    .inner
+    .pending_observations
+    .cargo_events()
+    .get(key)
+    .filter(|event| {
+      event.incarnation == incarnation
+        && event.spec == cargo.spec.key
+        && event.operation == operation
+        && event.updated_at == cargo.status.updated_at
+    })
+    .cloned();
+  if let Some(id) = trigger
+    && (cargo.status.actual != ObjPsStatusKind::Start
+      || cargo.status.health != ObjPsHealthStatusKind::Healthy)
+  {
+    // The slot query itself can fail or time out. Until it succeeds, a
+    // queued event must not displace a previous trigger for this decision.
+    *retry = Some(PendingCargoEvent {
+      id: pending.as_ref().map_or(id, |event| &event.id).to_owned(),
+      incarnation,
+      spec: cargo.spec.key,
+      operation,
+      updated_at: cargo.status.updated_at,
+    });
+  }
   let slots = CargoReplicaDb::runtime_slots(key, &state.inner.pool).await?;
   let local = state.inner.config.hostname.as_str();
-  let Some(replicas) = serving_replicas(cargo, &slots) else {
-    return defer("incomplete serving topology");
-  };
-  let mapped = slots
-    .iter()
-    .filter_map(|(_, slot)| slot.process_key.as_deref())
-    .collect::<HashSet<_>>();
   let is_mapped = |id: &str| {
     slots.iter().any(|(replica, slot)| {
       replica.node_name.as_deref() == Some(local)
@@ -226,39 +247,26 @@ async fn observe_readiness(
         && requires_steady_state_readiness(slot.role, slot.essential)
     })
   };
-  if trigger.is_some_and(|id| !is_mapped(id)) {
-    return defer("trigger is not a required local attachment");
+  if let Some(id) = trigger {
+    if !is_mapped(id) {
+      return defer("trigger is not a required local attachment");
+    }
+    if let Some(event) = retry.as_mut()
+      && event.id != id
+    {
+      id.clone_into(&mut event.id);
+    }
   }
-  // Arm the retry only after validating the mapped trigger, before any
-  // further query or inspection can time out. Keep it on errors or if
-  // a required sibling's readiness is still unknown.
-  if let Some(id) = trigger
-    && (cargo.status.actual != ObjPsStatusKind::Start
-      || cargo.status.health != ObjPsHealthStatusKind::Healthy)
-  {
-    *retry = Some(PendingCargoEvent {
-      id: id.to_owned(),
-      incarnation,
-      spec: cargo.spec.key,
-      operation,
-      updated_at: cargo.status.updated_at,
-    });
-  }
-  // Retry a failed mapped transition only on the exact same lifecycle
-  // decision. Re-read all observations, including the triggering container.
-  let mapped_event = trigger.is_some()
-    || state
-      .inner
-      .pending_observations
-      .cargo_events()
-      .get(key)
-      .is_some_and(|retry| {
-        retry.incarnation == incarnation
-          && retry.spec == cargo.spec.key
-          && retry.operation == operation
-          && retry.updated_at == cargo.status.updated_at
-          && is_mapped(&retry.id)
-      });
+  let Some(replicas) = serving_replicas(cargo, &slots) else {
+    retain_trigger(key, retry.take(), state);
+    return defer("incomplete serving topology");
+  };
+  let mapped_event =
+    trigger.is_some() || pending.is_some_and(|event| is_mapped(&event.id));
+  let mapped = slots
+    .iter()
+    .filter_map(|(_, slot)| slot.process_key.as_deref())
+    .collect::<HashSet<_>>();
   let mut instances =
     ProcessDb::runtime_observations(key, &state.inner.pool).await?;
   let unaccounted = instances.iter().any(|process| {
@@ -293,8 +301,8 @@ async fn observe_readiness(
   let mut creation_specs = HashMap::new();
   let mut local_ids = mapped;
   let mut missing = false;
-  let mut unverified_sibling = false;
-  let mut unknown_readiness = false;
+  let mut unconfirmed = false;
+  let mut inspection_error = None;
   let mut local_failure = false;
   for (replica, slot) in &slots {
     let is_local = replica.node_name.as_deref() == Some(local);
@@ -307,7 +315,7 @@ async fn observe_readiness(
     // Inventory cannot verify another node. An event also needs a mapped
     // sibling to use its stored observation. Neither gap masks a local loss.
     if !is_local && (!mapped_event || slot.process_key.is_none()) {
-      unverified_sibling = true;
+      unconfirmed = true;
       continue;
     }
     let Some(id) = &slot.process_key else {
@@ -333,7 +341,11 @@ async fn observe_readiness(
           missing = true;
           continue;
         }
-        Err(error) => return Err(*error.map_err_context(|| "Cargo readiness")),
+        Err(error) => {
+          // A different required slot may still prove a local failure.
+          inspection_error.get_or_insert(error);
+          continue;
+        }
       }
     } else {
       None
@@ -355,26 +367,32 @@ async fn observe_readiness(
       return defer("replica or slot labels do not match");
     }
     match observed_readiness(&process.data) {
-      None => unknown_readiness = true,
+      None => unconfirmed = true,
       Some(false) if is_local => local_failure = true,
       _ => {}
     }
     observed.push(process);
   }
-  if missing
-    && (unaccounted
-      || !confirm_missing(key, &local_ids, &observed, state).await?)
-  {
-    return defer("unaccounted container or incomplete removal evidence");
+  // A verified local exit or failed healthcheck is conclusive on its own.
+  // A missing attachment needs a separate absence check, and recovery
+  // needs affirmative evidence for every required slot.
+  if !local_failure {
+    if let Some(error) = inspection_error {
+      return Err(*error.map_err_context(|| "Cargo readiness"));
+    }
+    if missing {
+      if unaccounted
+        || !confirm_missing(key, &local_ids, &observed, state).await?
+      {
+        return defer("unaccounted container or incomplete removal evidence");
+      }
+    } else if unconfirmed {
+      retain_trigger(key, retry.take(), state);
+      return defer("required container or sibling readiness is unconfirmed");
+    }
   }
-  if unknown_readiness || (unverified_sibling && !missing && !local_failure) {
-    // All available identities and mappings have been checked. The trigger
-    // authorizes a fresh check, never a cached decision about the sibling.
-    retain_trigger(key, retry.take(), state);
-    return defer("required container or sibling readiness is unconfirmed");
-  }
-  let ready = !missing
-    && !unverified_sibling
+  let ready = !local_failure
+    && !missing
     && all_desired_replicas_ready(cargo, &replicas, &observed);
   Ok(Some(CargoReadinessObservation {
     slots,

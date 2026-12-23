@@ -188,12 +188,22 @@ impl RuntimeInventory {
       {
         stale.remove(key);
       }
-      let ready = slots.iter().try_fold(true, |ready, (_, _, _, id)| {
-        let Some(id) = id else {
-          return Some(false);
-        };
-        self.cargo_ready.get(id).map(|observed| ready && *observed)
-      });
+      // Unknown evidence can block recovery, but cannot hide a local
+      // failure. A detached slot also warrants a guarded absence check.
+      let mut ready = Some(true);
+      for (_, _, _, id) in slots {
+        match id
+          .as_ref()
+          .map_or(Some(false), |id| self.cargo_ready.get(id).copied())
+        {
+          Some(false) => {
+            ready = Some(false);
+            break;
+          }
+          None => ready = None,
+          Some(true) => {}
+        }
+      }
       let mismatch = match ready {
         Some(true) => actual != "start" || health != "healthy",
         Some(false) => {
