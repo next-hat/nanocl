@@ -294,6 +294,10 @@ async fn observe_readiness(
           process.key == id && observed_readiness(&process.data) == Some(false)
         }))
     {
+      // A repeated start can precede a missed healthy event.
+      if !ready {
+        retain_trigger(key, retry.take(), state);
+      }
       return Ok(None);
     }
   }

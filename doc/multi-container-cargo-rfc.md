@@ -349,8 +349,9 @@ The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
 If a recovery event encounters a failed slot lookup, incomplete assignments,
 unknown readiness or a persistence error, the daemon can keep one trigger ID
-per Cargo in memory. It also keeps the trigger when a sibling is still
-unready and the aggregate remains unhealthy. The sibling may recover without
+per Cargo in memory. If the aggregate remains unhealthy, it also keeps the
+trigger while a sibling is unready or the triggering container is still
+waiting for its first successful health check. Either can recover without
 another event. A retry requires the same incarnation, specification,
 operation and status timestamp. The ID must be attached to a required local
 slot. The daemon validates the complete mapping and checks readiness again.

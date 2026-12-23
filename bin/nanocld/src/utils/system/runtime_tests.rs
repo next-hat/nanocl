@@ -635,6 +635,7 @@ async fn duplicate_event_skips_siblings_but_inventory_still_finds_a_missed_exit(
   let before = f.status(&key).await;
   f.cargo_event(&key, &app, "start").await;
   assert_eq!(f.status(&key).await, before);
+  assert!(f.state.inner.pending_observations.cargo_events().is_empty());
   {
     let requests = &f.docker.lock().unwrap().requests;
     assert_eq!(requests.len(), 1);
@@ -1366,6 +1367,26 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
     .unwrap()["State"] = running;
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert!(f.state.inner.pending_observations.cargo_events().is_empty());
+  // A start event can arrive before the first successful health probe.
+  // Skip sibling inspections, but recover even if the healthy event is lost.
+  f.set_status(&key, "start", "fail", "start").await;
+  let failed = f.status(&key).await;
+  let running = f.docker.lock().unwrap().containers[&app]["State"].clone();
+  f.docker.lock().unwrap().containers.get_mut(&app).unwrap()["State"]["Health"] =
+    json!({"Status":"starting"});
+  let requests = f.docker.lock().unwrap().requests.len();
+  f.cargo_event(&key, &app, "start").await;
+  assert_eq!(f.docker.lock().unwrap().requests.len(), requests + 1);
+  assert_eq!(f.status(&key).await, failed);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, failed);
+  f.docker.lock().unwrap().containers.get_mut(&app).unwrap()["State"] = running;
+  refresh_process_observations(&f.state).await.unwrap();
+  let recovered = f.status(&key).await;
+  assert_eq!(recovered.actual, ObjPsStatusKind::Start);
+  assert_eq!(recovered.health, ObjPsHealthStatusKind::Healthy);
   refresh_process_observations(&f.state).await.unwrap();
   assert!(f.state.inner.pending_observations.cargo_events().is_empty());
   // The mapped app event refreshed its own Process, but a different local
