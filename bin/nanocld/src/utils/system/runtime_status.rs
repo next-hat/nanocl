@@ -1,9 +1,12 @@
 //! Compare a scan with current workload status. Only a potential change
 //! requires fresh Docker evidence under the workload's lifecycle guard.
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use bollard_next::models::ContainerInspectResponse;
-use diesel::prelude::*;
+use diesel::{
+  dsl::{exists, not},
+  prelude::*,
+};
 use nanocl_error::io::{IoError, IoResult};
 use nanocl_stubs::system::{EventKind, NativeEventAction, ObjPsStatusKind};
 
@@ -12,7 +15,7 @@ use crate::{
   models::{CargoDb, ProcessDb, RuntimeInventory, SystemState, VmDb},
   repositories::{generic::*, operation::run_query_owned},
   schema::{
-    cargo_replica_processes, cargo_replicas, cargoes,
+    cargo_replica_processes, cargo_replicas, cargoes, nodes,
     object_process_statuses as status, operations, resource_incarnations, vms,
   },
   utils::container::{cargo, process::observed_running, vm},
@@ -128,6 +131,10 @@ impl RuntimeInventory {
         ))
         .load::<(String, String, String, Option<String>)>(conn)
         .map_err(CargoDb::map_err)?;
+      // VMs predating operation tracking have no placement on the VM row.
+      // Without a local runtime, only the sole registered node can infer
+      // absence. Keep the node check independent of the number of VMs.
+      let sole_node = not(exists(nodes::table.filter(nodes::name.ne(&node))));
       let vms = vms::table
         .inner_join(status::table)
         .inner_join(resource_incarnations::table)
@@ -154,8 +161,14 @@ impl RuntimeInventory {
                 .and(status::actual.eq_any(["start", "fail", "stop"])),
             ),
         )
-        .select((vms::key, status::actual))
-        .load::<(String, String)>(conn)
+        .select((
+          vms::key,
+          status::actual,
+          resource_incarnations::current_operation_key
+            .is_not_null()
+            .or(sole_node),
+        ))
+        .load::<(String, String, bool)>(conn)
         .map_err(VmDb::map_err)?;
       Ok((cargoes, vms))
     })
@@ -180,13 +193,13 @@ impl RuntimeInventory {
         self.failure.get_or_insert(error);
       }
     }
-    for (key, actual) in vms {
+    for (key, actual, can_check_absence) in vms {
       let mismatch = match self.vm_running.get(&key) {
         Some(Some(true)) => matches!(actual.as_str(), "fail" | "stop"),
         Some(Some(false)) => matches!(actual.as_str(), "start" | "stopping"),
         Some(None) => false,
         // Missing row or 404: resolve the canonical runtime under the guard.
-        None => true,
+        None => can_check_absence,
       };
       if mismatch && let Err(error) = reconcile_vm(&key, state).await {
         log::warn!("VM inventory {key}: {error}");
@@ -211,15 +224,14 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
   let Some(guard) = vm::lifecycle_lock(key).try_observe_owned() else {
     return Ok(());
   };
-  let guard = Arc::new(guard);
   let Some(target) = guard.target(state).await? else {
     return Ok(());
   };
-  let vm = target.vm;
+  let vm = &target.vm;
   use ObjPsStatusKind::{Fail, Start, Stop, Stopping};
   let (observed, metadata) = tokio::time::timeout(
     Duration::from_secs(5),
-    vm::recovery::observe(&vm, state),
+    vm::recovery::observe(vm, state),
   )
   .await
   .map_err(|_| {
@@ -236,33 +248,30 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
     }
     _ => return Ok(()),
   };
-  if !VmDb::observe_runtime_status(
-    &vm,
-    target.incarnation,
-    target.operation,
-    actual,
-    guard.clone(),
-    &state.inner.pool,
-  )
-  .await?
-  {
-    return Ok(());
-  }
-  if action == NativeEventAction::Die {
-    state
-      .emit_action_sync(
-        &vm.into(),
-        action,
-        EventKind::Error,
-        "state_sync",
-        Some(format!(
-          "VM {key} stopped unexpectedly during runtime observation"
-        )),
-        Some(metadata),
-      )
-      .await;
+  let runtime_id = metadata["ContainerId"].as_str().map(str::to_owned);
+  let actor = vm.clone().into();
+  let event = if action == NativeEventAction::Die {
+    state.action_event(
+      &actor,
+      action,
+      EventKind::Error,
+      "state_sync",
+      Some(format!(
+        "VM {key} stopped unexpectedly during runtime observation"
+      )),
+      Some(metadata),
+    )
   } else {
-    state.emit_normal_native_action_sync(&vm, action).await;
-  }
+    state.normal_action_event(&actor, action)
+  };
+  VmDb::observe_runtime_status(
+    target,
+    actual,
+    runtime_id,
+    vec![event],
+    guard,
+    state,
+  )
+  .await?;
   Ok(())
 }

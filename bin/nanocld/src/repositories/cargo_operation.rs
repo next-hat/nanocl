@@ -1,6 +1,9 @@
 use diesel::prelude::*;
 use nanocl_error::io::IoResult;
-use nanocl_stubs::{cargo::Cargo, system::ObjPsHealthStatusKind};
+use nanocl_stubs::{
+  cargo::Cargo,
+  system::{EventPartial, ObjPsHealthStatusKind},
+};
 
 use super::{
   generic::RepositoryReadByTransform,
@@ -12,7 +15,7 @@ use crate::{
   models::{
     AcceptedCargoOperation, CargoDb, CargoReadinessObservation, CargoReplicaDb,
     DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, Pool,
-    SpecDb,
+    SpecDb, SystemState,
   },
   schema::{
     cargoes, distributed_mutexes, object_process_statuses, operations,
@@ -385,91 +388,89 @@ impl CargoDb {
   }
 
   pub(crate) async fn observe_runtime_status<G: Send + 'static>(
-    expected: &Cargo,
+    expected: Cargo,
     expected_incarnation: uuid::Uuid,
     expected_operation: Option<uuid::Uuid>,
     observed: CargoReadinessObservation,
+    events: Vec<EventPartial>,
     keepalive: G,
-    pool: &Pool,
+    state: &SystemState,
   ) -> IoResult<bool> {
-    let expected = expected.clone();
     let (actual, health) = observed.status();
     let actual = actual.to_string();
     let health = health.to_string();
-    run_query_owned(pool, keepalive, move |conn| {
-      transaction(conn, |conn| {
-        let identity = operation::lock_incarnation(conn, expected_incarnation)?;
-        if identity.deleted_at.is_some()
-          || identity.resource_kind != "Cargo"
-          || identity.resource_key != expected.spec.cargo_key
-          || identity.current_operation_key != expected_operation
-        {
-          return Ok(false);
-        }
-        let Some(cargo) = cargoes::table
-          .find(&expected.spec.cargo_key)
+    super::event::run_observation_owned(state, keepalive, events, move |conn| {
+      let identity = operation::lock_incarnation(conn, expected_incarnation)?;
+      if identity.deleted_at.is_some()
+        || identity.resource_kind != "Cargo"
+        || identity.resource_key != expected.spec.cargo_key
+        || identity.current_operation_key != expected_operation
+      {
+        return Ok(false);
+      }
+      let Some(cargo) = cargoes::table
+        .find(&expected.spec.cargo_key)
+        .for_update()
+        .first::<CargoDb>(conn)
+        .optional()?
+      else {
+        return Ok(false);
+      };
+      let status = object_process_statuses::table
+        .find(&cargo.status_key)
+        .for_update()
+        .first::<ObjPsStatusDb>(conn)?;
+      if let Some(key) = identity.current_operation_key
+        && operations::table
+          .find(key)
           .for_update()
-          .first::<CargoDb>(conn)
-          .optional()?
-        else {
-          return Ok(false);
-        };
-        let status = object_process_statuses::table
-          .find(&cargo.status_key)
-          .for_update()
-          .first::<ObjPsStatusDb>(conn)?;
-        if let Some(key) = identity.current_operation_key
-          && operations::table
-            .find(key)
-            .for_update()
-            .first::<OperationDb>(conn)?
-            .outcome
-            .is_none()
+          .first::<OperationDb>(conn)?
+          .outcome
+          .is_none()
+      {
+        return Ok(false);
+      }
+      if cargo.incarnation_key != expected_incarnation
+        || cargo.spec_key != expected.spec.key
+        || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
+          != expected.status
+        || pending_phase(&status.actual)
+        || pending_phase(&actual)
+        || (status.actual == actual && status.health == health)
+        || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn, true)?
+          != observed.slots
+      {
+        return Ok(false);
+      }
+      // Unchanged slots can retain an earlier creation revision. Check the
+      // exact accepted operation/spec pairs, not just UUID syntax or equality
+      // with today's desired spec.
+      if !observed.creation_specs.is_empty() {
+        let generations = operations::table
+          .filter(operations::key.eq_any(observed.creation_specs.keys()))
+          .filter(operations::resource_kind.eq("Cargo"))
+          .filter(operations::resource_key.eq(&cargo.key))
+          .filter(operations::incarnation_key.eq(expected_incarnation))
+          .select((operations::key, operations::spec_key))
+          .load::<(uuid::Uuid, uuid::Uuid)>(conn)?;
+        if generations.len() != observed.creation_specs.len()
+          || generations
+            .iter()
+            .any(|(op, spec)| observed.creation_specs.get(op) != Some(spec))
         {
           return Ok(false);
         }
-        if cargo.incarnation_key != expected_incarnation
-          || cargo.spec_key != expected.spec.key
-          || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
-            != expected.status
-          || pending_phase(&status.actual)
-          || pending_phase(&actual)
-          || (status.actual == actual && status.health == health)
-          || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn, true)?
-            != observed.slots
-        {
-          return Ok(false);
-        }
-        // Unchanged slots can retain an earlier creation revision. Check the
-        // exact accepted operation/spec pairs, not just UUID syntax or equality
-        // with today's desired spec.
-        if !observed.creation_specs.is_empty() {
-          let generations = operations::table
-            .filter(operations::key.eq_any(observed.creation_specs.keys()))
-            .filter(operations::resource_kind.eq("Cargo"))
-            .filter(operations::resource_key.eq(&cargo.key))
-            .filter(operations::incarnation_key.eq(expected_incarnation))
-            .select((operations::key, operations::spec_key))
-            .load::<(uuid::Uuid, uuid::Uuid)>(conn)?;
-          if generations.len() != observed.creation_specs.len()
-            || generations
-              .iter()
-              .any(|(op, spec)| observed.creation_specs.get(op) != Some(spec))
-          {
-            return Ok(false);
-          }
-        }
-        write_status(
-          conn,
-          &status,
-          ObjPsStatusUpdate {
-            actual: Some(actual.clone()),
-            health: Some(health.clone()),
-            ..Default::default()
-          },
-        )?;
-        Ok(true)
-      })
+      }
+      write_status(
+        conn,
+        &status,
+        ObjPsStatusUpdate {
+          actual: Some(actual.clone()),
+          health: Some(health.clone()),
+          ..Default::default()
+        },
+      )?;
+      Ok(true)
     })
     .await
   }

@@ -96,12 +96,13 @@ async fn confirm_missing(
   else {
     return Ok(false);
   };
-  // The list must agree with the required slots just inspected. A truncated
-  // result or a concurrent replacement cannot establish absence.
+  // Only locally inspected slots can be checked against this Docker list.
+  // A truncated result or a concurrent replacement cannot establish absence.
   Ok(
     listed.is_subset(mapped)
       && observed
         .iter()
+        .filter(|process| process.node_name == state.inner.config.hostname)
         .all(|process| listed.contains(process.key.as_str())),
   )
 }
@@ -109,17 +110,12 @@ async fn confirm_missing(
 fn serving_replicas(
   cargo: &Cargo,
   slots: &[(CargoReplicaDb, CargoReplicaProcessDb)],
-  required_node: Option<&str>,
 ) -> Option<HashSet<uuid::Uuid>> {
   let mut replicas = HashSet::new();
   for (ordinal, group) in slots.chunk_by(|a, b| a.0.key == b.0.key).enumerate()
   {
     let replica = &group[0].0;
-    let node = replica
-      .node_name
-      .as_deref()
-      .filter(|node| !node.is_empty())?;
-    if required_node.is_some_and(|required| node != required)
+    if replica.node_name.as_deref().is_none_or(str::is_empty)
       || usize::try_from(replica.ordinal) != Ok(ordinal)
       || !required_candidate_topology_complete(
         cargo,
@@ -181,9 +177,9 @@ fn serving_process(
   Some(process)
 }
 
-/// Called under the Cargo lifecycle guard. Inventory needs a wholly local
-/// serving set. For an existing Docker event, preserve the original reducer's
-/// use of persisted observations for siblings assigned elsewhere.
+/// Called under the Cargo lifecycle guard. A confirmed local failure disproves
+/// readiness even when a sibling is assigned elsewhere. Only a mapped event
+/// can use that sibling's persisted health to establish readiness.
 async fn observe_readiness(
   cargo: &Cargo,
   incarnation: uuid::Uuid,
@@ -193,12 +189,10 @@ async fn observe_readiness(
   let key = &cargo.spec.cargo_key;
   let slots = CargoReplicaDb::runtime_slots(key, &state.inner.pool).await?;
   let local = state.inner.config.hostname.as_str();
-  let Some(replicas) =
-    serving_replicas(cargo, &slots, trigger.is_none().then_some(local))
-  else {
+  let Some(replicas) = serving_replicas(cargo, &slots) else {
     return Ok(None);
   };
-  let mut mapped = slots
+  let mapped = slots
     .iter()
     .filter_map(|(_, slot)| slot.process_key.as_deref())
     .collect::<HashSet<_>>();
@@ -237,12 +231,16 @@ async fn observe_readiness(
     .collect::<HashMap<_, _>>();
   let mut observed = Vec::new();
   let mut creation_specs = HashMap::new();
+  let mut local_ids = mapped;
   let mut missing = false;
   for (replica, slot) in &slots {
+    let is_local = replica.node_name.as_deref() == Some(local);
+    if !is_local && let Some(id) = &slot.process_key {
+      local_ids.remove(id.as_str());
+    }
     if !requires_steady_state_readiness(slot.role, slot.essential) {
       continue;
     }
-    let is_local = replica.node_name.as_deref() == Some(local);
     let Some(id) = &slot.process_key else {
       if !is_local {
         return Ok(None);
@@ -265,7 +263,7 @@ async fn observe_readiness(
           status_code: 404,
           ..
         }) => {
-          mapped.remove(id.as_str());
+          local_ids.remove(id.as_str());
           missing = true;
           continue;
         }
@@ -291,7 +289,18 @@ async fn observe_readiness(
     observed.push(process);
   }
   if missing
-    && (unaccounted || !confirm_missing(key, &mapped, &observed, state).await?)
+    && (unaccounted
+      || !confirm_missing(key, &local_ids, &observed, state).await?)
+  {
+    return Ok(None);
+  }
+  if trigger.is_none()
+    && !missing
+    && observed.iter().any(|process| process.node_name != local)
+    && !observed.iter().any(|process| {
+      process.node_name == local
+        && observed_readiness(&process.data) == Some(false)
+    })
   {
     return Ok(None);
   }
@@ -332,7 +341,6 @@ pub(crate) async fn reduce_runtime_readiness(
   state: &SystemState,
   guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> IoResult<Option<bool>> {
-  let guard = std::sync::Arc::new(guard);
   let operation =
     OperationDb::current("Cargo", kind_key, &state.inner.pool).await?;
   // A completed operation's coordinator need not own the serving slots.
@@ -386,31 +394,30 @@ pub(crate) async fn reduce_runtime_readiness(
   let (actual, health) = observed.status();
   let actual_changed = cargo.status.actual != actual;
   let health_changed = cargo.status.health != health;
-  if (!actual_changed && !health_changed)
-    || !CargoDb::observe_runtime_status(
-      &cargo,
-      incarnation,
-      operation.map(|operation| operation.key),
-      observed,
-      guard.clone(),
-      &state.inner.pool,
-    )
-    .await?
-  {
+  if !actual_changed && !health_changed {
     return Ok(None);
   }
-  if !ready {
-    state
-      .emit_normal_native_action_sync(&cargo, NativeEventAction::Unhealthy)
-      .await;
-    return Ok(Some(false));
-  }
-  for action in
+  let actions = if ready {
     successful_cargo_readiness_actions(actual_changed, health_changed)
-  {
-    state.emit_normal_native_action_sync(&cargo, action).await;
-  }
-  Ok(Some(true))
+  } else {
+    vec![NativeEventAction::Unhealthy]
+  };
+  let actor = cargo.clone().into();
+  let events = actions
+    .into_iter()
+    .map(|action| state.normal_action_event(&actor, action))
+    .collect();
+  let changed = CargoDb::observe_runtime_status(
+    cargo,
+    incarnation,
+    operation.map(|operation| operation.key),
+    observed,
+    events,
+    guard,
+    state,
+  )
+  .await?;
+  Ok(changed.then_some(ready))
 }
 
 #[cfg(test)]

@@ -324,9 +324,14 @@ change without updating the Cargo. A possible mismatch triggers a fresh
 check of the required serving slots under the Cargo lifecycle lock. A
 confirmed exit, unhealthy application, or missing required slot changes a
 started Cargo to `Fail`/`Unhealthy`. When all required slots recover, the
-aggregate returns to `Start`/`Healthy`.
+aggregate returns to `Start`/`Healthy`. A confirmed local failure is sufficient
+to disprove readiness. Inventory only confirms recovery when it can inspect
+the entire serving set locally. A Docker event for a mapped container can
+still use persisted observations for siblings assigned elsewhere.
 
-The daemon publishes lifecycle events only when aggregate status changes.
+The daemon records the aggregate change and its lifecycle events in one
+transaction. If the event insert fails, the next scan can retry the change.
+The local event loop receives the events only after commit.
 An unchanged scan leaves Process rows and timestamps alone. New probe
 timestamps with identical results do not trigger a write or an inventory
 notification. Changes to check output, exit codes, or network settings still

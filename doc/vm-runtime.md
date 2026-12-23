@@ -93,7 +93,10 @@ matches the accepted specification.
 
 These observations use the VM lifecycle guard and the same runtime identity
 checks as recovery. A running auxiliary container, conflicting generation,
-or unavailable inspection defers the change. The daemon leaves pending
+or unavailable inspection defers the change. For older VMs without an
+operation record, only the sole registered node can infer runtime absence.
+The final transaction rechecks the canonical Process identity and records
+the status change and its lifecycle event together. The daemon leaves pending
 operations to recovery and never replays a guest command to repair status.
 
 ### Interrupted operations and automatic recovery

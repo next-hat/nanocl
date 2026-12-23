@@ -183,13 +183,12 @@ async fn handle_vm_runtime_exit(
   id: &str,
   event_time: Option<i64>,
   state: &SystemState,
-  _guard: VmLifecycleObservationGuard,
+  guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
-  let guard = std::sync::Arc::new(_guard);
   let Some(target) = guard.target(state).await? else {
     return Ok(());
   };
-  let vm = target.vm;
+  let vm = &target.vm;
   if vm_runtime_failure_effect(
     "die",
     name,
@@ -201,7 +200,7 @@ async fn handle_vm_runtime_exit(
   }
   // A delayed die event can describe a replaced runtime or an earlier run of
   // a restarted container. Confirm that the current runtime is still exited.
-  let Some(exit) = utils::container::vm::inspect_runtime(&vm, state)
+  let Some(exit) = utils::container::vm::inspect_runtime(vm, state)
     .await?
     .filter(|runtime| vm_runtime_has_exited(id, event_time, runtime))
     .and_then(|runtime| runtime.state)
@@ -211,27 +210,24 @@ async fn handle_vm_runtime_exit(
     );
     return Ok(());
   };
-  if !VmDb::observe_runtime_status(
-    &vm,
-    target.incarnation,
-    target.operation,
-    ObjPsStatusKind::Fail,
-    guard.clone(),
-    &state.inner.pool,
-  )
-  .await?
-  {
-    return Ok(());
-  }
   let (note, metadata) = vm_exit_diagnostic(key, name, id, event_time, &exit);
-  state.emit_action(
-    &vm.into(),
+  let event = state.action_event(
+    &vm.clone().into(),
     NativeEventAction::Die,
     EventKind::Error,
     "state_sync",
     Some(note),
     Some(metadata),
   );
+  VmDb::observe_runtime_status(
+    target,
+    ObjPsStatusKind::Fail,
+    Some(id.to_owned()),
+    vec![event],
+    guard,
+    state,
+  )
+  .await?;
   Ok(())
 }
 
@@ -239,19 +235,18 @@ async fn handle_vm_runtime_start(
   id: &str,
   event_time: Option<i64>,
   state: &SystemState,
-  _guard: VmLifecycleObservationGuard,
+  guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
-  let guard = std::sync::Arc::new(_guard);
   let Some(target) = guard.target(state).await? else {
     return Ok(());
   };
-  let vm = target.vm;
+  let vm = &target.vm;
   if vm.status.wanted != ObjPsStatusKind::Start
     || vm.status.actual == ObjPsStatusKind::Start
   {
     return Ok(());
   }
-  let Some(runtime) = utils::container::vm::inspect_runtime(&vm, state).await?
+  let Some(runtime) = utils::container::vm::inspect_runtime(vm, state).await?
   else {
     return Ok(());
   };
@@ -270,12 +265,12 @@ async fn handle_vm_runtime_start(
     return Ok(());
   }
   VmDb::observe_runtime_status(
-    &vm,
-    target.incarnation,
-    target.operation,
+    target,
     ObjPsStatusKind::Start,
+    Some(id.to_owned()),
+    Vec::new(),
     guard,
-    &state.inner.pool,
+    state,
   )
   .await?;
   Ok(())

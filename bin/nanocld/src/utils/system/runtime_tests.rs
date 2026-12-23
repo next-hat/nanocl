@@ -29,7 +29,7 @@ struct Docker {
   unavailable: HashSet<String>,
   omitted: HashSet<String>,
   requests: Vec<String>,
-  pause: Option<(String, Arc<Notify>, Arc<Notify>)>,
+  pause: Option<(String, usize, Arc<Notify>, Arc<Notify>)>,
 }
 
 async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
@@ -45,20 +45,19 @@ async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
     let mut docker = docker.lock().unwrap();
     docker.requests.push(format!("{} {path}", request.method()));
     // Let inventory see the old outcome, then pause its guarded recheck.
-    if docker.pause.as_ref().is_some_and(|(key, _, _)| key == id)
-      && docker
-        .requests
-        .iter()
-        .filter(|path| path.ends_with(&format!("/{id}/json")))
-        .count()
-        == 2
-    {
+    if docker.pause.as_mut().is_some_and(|(key, remaining, _, _)| {
+      if key != id {
+        return false;
+      }
+      *remaining -= 1;
+      *remaining == 0
+    }) {
       docker.pause.take()
     } else {
       None
     }
   };
-  if let Some((_, reached, resume)) = pause {
+  if let Some((_, _, reached, resume)) = pause {
     reached.notify_one();
     resume.notified().await;
   }
@@ -333,7 +332,21 @@ impl Fixture {
     });
   }
 
+  async fn add_peer(&self) -> String {
+    let node = &self.state.inner.config.hostname;
+    let pool = &self.state.inner.pool;
+    let mut other = NodeDb::read_by_pk(node, pool).await.unwrap();
+    let name = format!("{node}-peer");
+    other.name = name.clone();
+    NodeDb::create_from(other, pool).await.unwrap();
+    name
+  }
+
   async fn vm(&self) -> (String, String) {
+    self.create_vm(true).await
+  }
+
+  async fn create_vm(&self, with_operation: bool) -> (String, String) {
     let node = &self.state.inner.config.hostname;
     let vm = VmDb::fn_create_obj(
       &VmObjCreateIn {
@@ -351,13 +364,15 @@ impl Fixture {
     .await
     .unwrap();
     let key = vm.spec.vm_key;
-    let live = VmDb::read_by_pk(&key, &self.state.inner.pool)
-      .await
-      .unwrap()
-      .0;
-    self
-      .operation("Vm", &key, live.incarnation_key, vm.spec.key)
-      .await;
+    if with_operation {
+      let live = VmDb::read_by_pk(&key, &self.state.inner.pool)
+        .await
+        .unwrap()
+        .0;
+      self
+        .operation("Vm", &key, live.incarnation_key, vm.spec.key)
+        .await;
+    }
     self.set_status(&key, "start", "start", "starting").await;
     let id = format!("{node}-vm-{}", uuid::Uuid::new_v4());
     self.add(&key, "vm", &id, &format!("{key}.v"), json!({
@@ -384,6 +399,7 @@ impl Fixture {
   async fn during_confirmation(
     &self,
     id: &str,
+    inspection: usize,
     change: impl Future<Output = ()>,
   ) {
     let reached = Arc::new(Notify::new());
@@ -391,7 +407,8 @@ impl Fixture {
     {
       let mut docker = self.docker.lock().unwrap();
       docker.requests.clear();
-      docker.pause = Some((id.into(), reached.clone(), resume.clone()));
+      docker.pause =
+        Some((id.into(), inspection, reached.clone(), resume.clone()));
     }
     let concurrent = async {
       tokio::time::timeout(
@@ -620,6 +637,50 @@ async fn interrupted_ordinary_vm_stop_is_settled_only_on_confirmation() {
 }
 
 #[ntex::test]
+async fn legacy_vm_needs_local_evidence_when_placement_is_ambiguous() {
+  let f = Fixture::new().await;
+  let (key, id) = f.create_vm(false).await;
+  let peer = f.add_peer().await;
+  let pool = &f.state.inner.pool;
+  assert!(
+    OperationDb::current("Vm", &key, pool)
+      .await
+      .unwrap()
+      .is_none()
+  );
+  let running = f.status(&key).await;
+  f.exit(&id);
+  let exited = f.docker.lock().unwrap().containers.remove(&id).unwrap();
+  let owner = peer.clone();
+  let remote = id.clone();
+  run_query_owned(pool, (), move |conn| {
+    diesel::update(processes::table.find(remote))
+      .set(processes::node_name.eq(owner))
+      .execute(conn)
+      .map_err(ProcessDb::map_err)?;
+    Ok(())
+  })
+  .await
+  .unwrap();
+  // Neither a foreign row nor the absence of that row proves a local exit.
+  refresh_process_observations(&f.state).await.unwrap();
+  ProcessDb::del_by_pk(&id, pool).await.unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, running);
+  assert!(f.events().await.is_empty());
+  assert!(f.docker.lock().unwrap().requests.is_empty());
+  sync_processes(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, running);
+
+  // A local runtime with the retained boot revision is positive evidence.
+  f.docker.lock().unwrap().containers.insert(id, exited);
+  sync_processes(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  NodeDb::del_by_pk(&peer, pool).await.unwrap();
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn incomplete_inventory_and_detached_cargo_slots_require_proof() {
   let f = Fixture::new().await;
   let key = f.cargo().await;
@@ -697,6 +758,38 @@ async fn failed_inventory_notification_retries_once_without_another_write() {
 }
 
 #[ntex::test]
+async fn unavailable_event_loop_rolls_back_aggregate_changes_until_retry() {
+  let mut f = Fixture::new().await;
+  let cargo = f.cargo().await;
+  let (vm, id) = f.vm().await;
+  f.exit(&format!("{}-0-app", f.state.inner.config.hostname));
+  f.exit(&id);
+  let healthy = f.status(&cargo).await;
+  let running = f.status(&vm).await;
+  let (sender, receiver) = futures::channel::mpsc::unbounded();
+  drop(receiver);
+  Arc::get_mut(&mut f.state.inner).unwrap().event_emitter = sender;
+  let error = refresh_process_observations(&f.state).await.unwrap_err();
+  assert!(
+    error.to_string().contains("Event emitter closed"),
+    "{error}"
+  );
+  assert_eq!(f.status(&cargo).await, healthy);
+  assert_eq!(f.status(&vm).await, running);
+  assert!(f.events().await.is_empty());
+
+  Arc::get_mut(&mut f.state.inner).unwrap().event_emitter =
+    f.system.state.inner.event_emitter.clone();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&cargo).await.actual, ObjPsStatusKind::Fail);
+  assert_eq!(f.status(&vm).await.actual, ObjPsStatusKind::Fail);
+  assert_eq!(f.events().await, ["die", "unhealthy", "update"]);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.events().await, ["die", "unhealthy", "update"]);
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn completed_coordinator_does_not_block_local_inventory() {
   use crate::schema::operations;
 
@@ -751,17 +844,14 @@ async fn destroy_after_a_healthy_commit_rechecks_the_detached_slot() {
 }
 
 #[ntex::test]
-async fn local_exit_event_keeps_persisted_sibling_observations() {
+async fn local_failure_checks_preserve_mapped_sibling_observations() {
   let f = Fixture::new().await;
   let key = f.cargo().await;
   let pool = f.state.inner.pool.clone();
   let node = &f.state.inner.config.hostname;
-  let peer = format!("{node}-peer");
+  let peer = f.add_peer().await;
   let app = format!("{node}-0-app");
   let sibling = format!("{node}-1-");
-  let mut other = NodeDb::read_by_pk(node, &pool).await.unwrap();
-  other.name = peer.clone();
-  NodeDb::create_from(other, &pool).await.unwrap();
   let owner = peer.clone();
   let cargo = key.clone();
   let prefix = sibling.clone();
@@ -791,15 +881,24 @@ async fn local_exit_event_keeps_persisted_sibling_observations() {
     .retain(|id, _| !id.starts_with(&sibling));
   let running = f.docker.lock().unwrap().containers[&app]["State"].clone();
   f.exit(&app);
-  // Local inventory cannot prove a mixed assignment. The existing event
-  // reducer can still use the recorded sibling without a local Docker GET.
+  // A local failure is sufficient to disprove readiness. Local inventory
+  // cannot prove recovery of a sibling assigned elsewhere.
   refresh_process_observations(&f.state).await.unwrap();
-  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
   f.cargo_event(&key, &app, "die").await;
-  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  assert_eq!(f.status(&key).await, failed);
   f.docker.lock().unwrap().containers.get_mut(&app).unwrap()["State"] = running;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, failed);
   f.cargo_event(&key, &app, "start").await;
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  f.docker.lock().unwrap().containers.remove(&app);
+  f.cargo_event(&key, &app, "destroy").await;
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.set_status(&key, "start", "start", "starting").await;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
   assert!(
     f.docker
       .lock()
@@ -871,7 +970,7 @@ async fn cargo_rechecks_live_slots_and_fences_same_spec_successors() {
   let healthy = f.status(&key).await;
   let original = f.docker.lock().unwrap().containers[&id]["State"].clone();
   f.exit(&id);
-  f.during_confirmation(&id, async {
+  f.during_confirmation(&id, 2, async {
     assert!(cargo::lifecycle_lock(&key).try_lock_owned().is_err());
     f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"] =
       original;
@@ -884,7 +983,7 @@ async fn cargo_rechecks_live_slots_and_fences_same_spec_successors() {
     .await
     .unwrap()
     .0;
-  f.during_confirmation(&id, async {
+  f.during_confirmation(&id, 2, async {
     // The local guard serializes this daemon. Simulate a durable successor
     // with an identical status, revision and incarnation at commit time.
     f.operation("Cargo", &key, live.incarnation_key, live.spec_key)
@@ -892,7 +991,7 @@ async fn cargo_rechecks_live_slots_and_fences_same_spec_successors() {
   })
   .await;
   assert_eq!(f.status(&key).await, healthy);
-  f.during_confirmation(&id, async {
+  f.during_confirmation(&id, 2, async {
     ProcessDb::del_by_pk(&id, &f.state.inner.pool)
       .await
       .unwrap();
@@ -1138,13 +1237,25 @@ async fn vm_exit_removal_and_reuse_require_the_current_incarnation() {
   f.exit(&id);
   let before = f.status(&key).await;
   let live = VmDb::read_by_pk(&key, pool).await.unwrap().0;
-  f.during_confirmation(&id, async {
+  f.during_confirmation(&id, 3, async {
     f.operation("Vm", &key, live.incarnation_key, live.spec_key)
       .await;
   })
   .await;
   assert_eq!(f.status(&key).await, before);
-  ProcessDb::del_by_pk(&id, pool).await.unwrap();
+  // Replace the canonical Process after the name lookup and the ownership
+  // check but while Docker is confirming the original immutable ID.
+  let mut replacement = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+  replacement.key = format!("{id}-replacement");
+  replacement.data["Id"] = json!(replacement.key);
+  let replacement_id = replacement.key.clone();
+  f.during_confirmation(&id, 3, async {
+    ProcessDb::del_by_pk(&id, pool).await.unwrap();
+    ProcessDb::create_from(replacement, pool).await.unwrap();
+  })
+  .await;
+  assert_eq!(f.status(&key).await, before);
+  ProcessDb::del_by_pk(&replacement_id, pool).await.unwrap();
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
   f.docker
