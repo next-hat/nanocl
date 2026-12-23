@@ -759,6 +759,44 @@ async fn a_stalled_sibling_cannot_erase_a_confirmed_exit() {
 }
 
 #[ntex::test]
+async fn a_stalled_sibling_cannot_hide_a_detached_local_slot() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  let missing = format!("{node}-1-app");
+  let sibling = format!("{node}-0-app");
+  f.docker.lock().unwrap().containers.remove(&missing);
+  for exited in [false, true] {
+    if exited {
+      f.set_status(&key, "start", "start", "starting").await;
+      f.exit(&sibling);
+    }
+    // A cached failure is only a hint. In either case the filtered list
+    // can prove removal even if a sibling's second inspection would stall.
+    let resume = Arc::new(Notify::new());
+    f.docker.lock().unwrap().pause =
+      Some((sibling.clone(), 2, Arc::new(Notify::new()), resume.clone()));
+    let result = refresh_process_observations(&f.state).await;
+    resume.notify_one();
+    f.docker.lock().unwrap().pause = None;
+    let failed = f.status(&key).await;
+    assert_eq!(failed.actual, ObjPsStatusKind::Fail, "{result:?}");
+    assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+    result.unwrap();
+  }
+  // Conversely, an unavailable list cannot mask a confirmed exit.
+  f.set_status(&key, "start", "start", "starting").await;
+  f.docker
+    .lock()
+    .unwrap()
+    .unavailable
+    .insert("containers".into());
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn an_inspection_error_does_not_hide_a_verified_removal() {
   let f = Fixture::new().await;
   let key = f.cargo().await;
@@ -1524,6 +1562,18 @@ async fn cargo_rechecks_live_slots_and_fences_same_spec_successors() {
   })
   .await;
   assert_eq!(f.status(&key).await, healthy);
+
+  // The slot is now detached. A complete list proves the removal, but
+  // a successor accepted during that request still owns the status.
+  f.docker.lock().unwrap().containers.remove(&id);
+  f.during_confirmation("containers", 1, async {
+    f.operation("Cargo", &key, live.incarnation_key, live.spec_key)
+      .await;
+  })
+  .await;
+  assert_eq!(f.status(&key).await, healthy);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
   f.cleanup().await;
 }
 

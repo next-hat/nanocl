@@ -373,10 +373,13 @@ Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck after detachment. Before
 reporting a slot missing, the daemon checks Docker for unaccounted containers
 belonging to the Cargo. The list must account for every other required local
-attachment, including any sibling whose inspection failed. The daemon locks
-the mappings for the final status comparison and write. Ambiguous identities,
-incomplete observations, pending operations, and failed updates remain for a
-later scan or explicit recovery.
+attachment, including any sibling whose inspection failed. For a detached
+slot the daemon checks this list before waiting on siblings. If the list
+proves removal, the daemon can skip their inspections. If the list fails,
+an independent inspection can still confirm an exit. The daemon locks the
+mappings for the final status comparison and write.
+Ambiguous identities, incomplete observations, pending operations,
+and failed updates remain for a later scan or explicit recovery.
 Debug logs identify deferred checks and the evidence that was missing.
 Observation never changes the desired specification or starts containers.
 

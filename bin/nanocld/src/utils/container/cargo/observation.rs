@@ -308,30 +308,52 @@ async fn observe_readiness(
   let mut observed = Vec::new();
   let mut creation_specs = HashMap::new();
   let mut local_ids = mapped;
-  let mut missing = false;
+  let mut detached = false;
   let mut unconfirmed = false;
   let mut inspection_error = None;
   let mut local_failure = false;
-  // Check a suspected failure before a slow sibling can exhaust the
-  // deadline. The cached state only selects the first inspection. Keep
-  // the original slot order for the final transactional comparison.
-  let first = slots
-    .iter()
-    .position(|(replica, slot)| {
-      replica.node_name.as_deref() == Some(local)
-        && slot
-          .process_key
-          .as_ref()
-          .and_then(|id| instances.get(id))
-          .is_some_and(|p| observed_readiness(&p.data) == Some(false))
-    })
-    .unwrap_or(0);
-  let (before, rest) = slots.split_at(first);
+  // Only local attachments belong in the Docker list check. Look for
+  // gaps and a suspected failure without reordering the slots checked
+  // by the status transaction.
+  let mut first = None;
+  for (index, (replica, slot)) in slots.iter().enumerate() {
+    if replica.node_name.as_deref() != Some(local) {
+      if let Some(id) = &slot.process_key {
+        local_ids.remove(id.as_str());
+      }
+      continue;
+    }
+    let Some(id) = &slot.process_key else {
+      detached |= requires_steady_state_readiness(slot.role, slot.essential);
+      continue;
+    };
+    if first.is_none()
+      && instances
+        .get(id)
+        .is_some_and(|p| observed_readiness(&p.data) == Some(false))
+    {
+      first = Some(index);
+    }
+  }
+  // A scoped list can prove a detached slot is absent before any sibling
+  // recheck times out. If listing fails, a live exit can still prove loss.
+  if detached && !unaccounted {
+    match confirm_missing(key, &local_ids, &slots, state).await {
+      Ok(true) => {
+        return Ok(Some(CargoReadinessObservation {
+          slots,
+          creation_specs,
+          ready: false,
+        }));
+      }
+      Ok(false) => {}
+      Err(error) => inspection_error = Some(error),
+    }
+  }
+  let mut not_found = false;
+  let (before, rest) = slots.split_at(first.unwrap_or(0));
   for (replica, slot) in rest.iter().chain(before) {
     let is_local = replica.node_name.as_deref() == Some(local);
-    if !is_local && let Some(id) = &slot.process_key {
-      local_ids.remove(id.as_str());
-    }
     if !requires_steady_state_readiness(slot.role, slot.essential) {
       continue;
     }
@@ -342,7 +364,6 @@ async fn observe_readiness(
       continue;
     }
     let Some(id) = &slot.process_key else {
-      missing = true;
       continue;
     };
     let Some(process) = instances.remove(id) else {
@@ -361,12 +382,14 @@ async fn observe_readiness(
           ..
         }) => {
           local_ids.remove(id.as_str());
-          missing = true;
+          not_found = true;
           continue;
         }
         Err(error) => {
           // A different required slot may still prove a local failure.
-          inspection_error.get_or_insert(error);
+          inspection_error.get_or_insert_with(|| {
+            *error.map_err_context(|| "Cargo readiness")
+          });
           continue;
         }
       }
@@ -402,16 +425,15 @@ async fn observe_readiness(
     }
     observed.push(process);
   }
-  // Absence needs independent confirmation. A sibling inspection error
-  // cannot invalidate a conclusive list, but still precludes recovery.
-  if !local_failure && missing && !unaccounted {
+  // A new 404 changes which IDs the list must account for.
+  if !local_failure && not_found && !unaccounted {
     local_failure = confirm_missing(key, &local_ids, &slots, state).await?;
   }
   if !local_failure {
     if let Some(error) = inspection_error {
-      return Err(*error.map_err_context(|| "Cargo readiness"));
+      return Err(error);
     }
-    if missing {
+    if detached || not_found {
       return defer("unaccounted container or incomplete removal evidence");
     }
     if unconfirmed {
