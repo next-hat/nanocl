@@ -26,6 +26,7 @@ use crate::{
 #[derive(Default)]
 struct Docker {
   containers: BTreeMap<String, Value>,
+  networks: BTreeMap<String, Value>,
   unavailable: HashSet<String>,
   omitted: HashSet<String>,
   requests: Vec<String>,
@@ -65,6 +66,9 @@ async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
   if docker.unavailable.contains(id) {
     return web::HttpResponse::InternalServerError()
       .json(&json!({"message":"unavailable"}));
+  }
+  if path.contains("/networks/") {
+    return web::HttpResponse::Ok().json(&docker.networks[id]);
   }
   if path.ends_with("/containers/json") {
     let labels = url::form_urlencoded::parse(request.query_string().as_bytes())
@@ -724,6 +728,110 @@ async fn unknown_sibling_health_cannot_mask_a_confirmed_exit() {
 }
 
 #[ntex::test]
+async fn a_stalled_sibling_cannot_erase_a_confirmed_exit() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  let first = format!("{node}-0-app");
+  let last = format!("{node}-1-app");
+  for (exited, sibling) in [(&first, &last), (&last, &first)] {
+    let running = f.docker.lock().unwrap().containers[exited]["State"].clone();
+    f.exit(exited);
+    // The inventory read succeeds. A second inspection of the other
+    // replica would stall until the deadline, in either ordinal order.
+    let resume = Arc::new(Notify::new());
+    f.docker.lock().unwrap().pause =
+      Some((sibling.clone(), 2, Arc::new(Notify::new()), resume.clone()));
+    let result = refresh_process_observations(&f.state).await;
+    resume.notify_one();
+    f.docker.lock().unwrap().pause = None;
+    let failed = f.status(&key).await;
+    assert_eq!(failed.actual, ObjPsStatusKind::Fail, "{result:?}");
+    assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+    result.unwrap();
+    f.docker.lock().unwrap().containers.get_mut(exited).unwrap()["State"] =
+      running;
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  }
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn an_inspection_error_does_not_hide_a_verified_removal() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  let missing = format!("{node}-0-app");
+  {
+    let mut docker = f.docker.lock().unwrap();
+    docker.containers.remove(&missing);
+    docker.unavailable.insert(format!("{node}-1-app"));
+  }
+  // A 404 during the guarded recheck can precede Process detachment.
+  let result = cargo::reduce_runtime_readiness(
+    &key,
+    None,
+    "inventory",
+    &f.state,
+    cargo::lifecycle_lock(&key).lock_owned().await,
+  )
+  .await
+  .unwrap();
+  assert_eq!(result, Some(false));
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+
+  // The regular scan detaches the row. A truncated list still cannot
+  // prove absence, and the sibling's inspection error remains visible.
+  f.set_status(&key, "start", "start", "starting").await;
+  let healthy = f.status(&key).await;
+  for omitted in ["0-_sandbox", "1-app"] {
+    f.docker
+      .lock()
+      .unwrap()
+      .omitted
+      .insert(format!("{node}-{omitted}"));
+    assert!(refresh_process_observations(&f.state).await.is_err());
+    assert_eq!(f.status(&key).await, healthy, "omitted {omitted}");
+    f.docker.lock().unwrap().omitted.clear();
+  }
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+  assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn gateway_changes_notify_controllers_without_process_changes() {
+  use crate::utils::container::network::refresh_network;
+  let f = Fixture::new().await;
+  let name = "private-api";
+  let inspect = || refresh_network(name, Some(name), &f.state);
+  f.docker.lock().unwrap().networks.insert(
+    name.into(),
+    json!({
+      "Name":name, "Id":"network", "IPAM":{"Config":[{"Subnet":"192.0.2.0/24"}]}
+    }),
+  );
+  inspect().await.unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  let before = f.inventory_updates().await;
+  for (index, gateway) in ["192.0.2.1", "192.0.2.2"].iter().enumerate() {
+    f.docker.lock().unwrap().networks.get_mut(name).unwrap()["IPAM"]["Config"]
+      [0]["Gateway"] = json!(gateway);
+    inspect().await.unwrap();
+    inspect().await.unwrap();
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.inventory_updates().await, before + index + 1);
+    inspect().await.unwrap();
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.inventory_updates().await, before + index + 1);
+  }
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn event_address_changes_notify_on_the_next_unchanged_scan() {
   let f = Fixture::new().await;
   let key = f.cargo().await;
@@ -1238,6 +1346,24 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
     .containers
     .get_mut(&sandbox)
     .unwrap()["State"]["Running"] = json!(true);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert!(f.state.inner.pending_observations.cargo_events().is_empty());
+  // An app can recover while its sandbox is still down. The sandbox
+  // recovers silently, so inventory needs the mapped app trigger.
+  f.set_status(&key, "start", "fail", "start").await;
+  let failed = f.status(&key).await;
+  let running = f.docker.lock().unwrap().containers[&sandbox]["State"].clone();
+  f.exit(&sandbox);
+  f.cargo_event(&key, &app, "start").await;
+  assert_eq!(f.status(&key).await, failed);
+  f.docker
+    .lock()
+    .unwrap()
+    .containers
+    .get_mut(&sandbox)
+    .unwrap()["State"] = running;
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
   refresh_process_observations(&f.state).await.unwrap();

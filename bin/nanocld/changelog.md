@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refresh aggregate Cargo readiness and VM status after missed Docker events.
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.
+- Notify controllers when Docker network snapshots change so DNS rules
+  can pick up a new gateway even when no Process changed.
 - After a daemon restart, mark an abandoned Cargo update as interrupted when
   the previous generation is intact and serving. Recovery leaves those containers
   running and preserves the requested specification for an explicit retry.

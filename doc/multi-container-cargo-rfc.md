@@ -329,7 +329,10 @@ status and restart flags is unavailable during that interval. Contradictory
 flags leave readiness unconfirmed. When all required slots recover, the
 aggregate returns to `Start`/`Healthy`. A confirmed local failure disproves
 readiness even if a sibling's health sample is missing or its inspection
-fails. Unknown readiness alone never establishes failure or recovery.
+fails. A cached failure tells the daemon which slot to inspect first. Once
+a guarded inspection confirms that failure, the daemon can skip the remaining
+inspections. It still checks the generation and all slot assignments before
+writing. Unknown readiness alone never establishes failure or recovery.
 Inventory only confirms recovery when it can inspect the entire serving set
 locally. A Docker event for a mapped container can still use persisted
 observations for siblings assigned elsewhere. A detached sibling cannot
@@ -346,7 +349,9 @@ The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
 If a recovery event encounters a failed slot lookup, incomplete assignments,
 unknown readiness or a persistence error, the daemon can keep one trigger ID
-per Cargo in memory. A retry requires the same incarnation, specification,
+per Cargo in memory. It also keeps the trigger when a sibling is still
+unready and the aggregate remains unhealthy. The sibling may recover without
+another event. A retry requires the same incarnation, specification,
 operation and status timestamp. The ID must be attached to a required local
 slot. The daemon validates the complete mapping and checks readiness again.
 The local event loop receives the events only after commit.
@@ -357,15 +362,20 @@ output, and changes to health or network settings still refresh the Process.
 A Docker event can also record a changed address without changing workload
 readiness. The daemon coalesces material Cargo and VM Process changes, including
 removals, into one inventory notification at the next scan. This lets ncproxy
-and ncdns pick up changes that are already present in the database. If the
+and ncdns pick up changes that are already present in the database. A new
+or changed Docker network snapshot also requests this notification so ncdns
+can resolve a named gateway even when no Process changed. Identical network
+inspections leave the stored snapshot and its timestamp alone. If the
 notification fails, the pending flag stays set for the next scan.
 
 Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck after detachment. Before
 reporting a slot missing, the daemon checks Docker for unaccounted containers
-belonging to the Cargo. It locks the mappings for the final status comparison
-and write. Ambiguous identities, incomplete observations, pending operations,
-and failed updates remain for a later scan or explicit recovery.
+belonging to the Cargo. The list must account for every other required local
+attachment, including any sibling whose inspection failed. The daemon locks
+the mappings for the final status comparison and write. Ambiguous identities,
+incomplete observations, pending operations, and failed updates remain for a
+later scan or explicit recovery.
 Debug logs identify deferred checks and the evidence that was missing.
 Observation never changes the desired specification or starts containers.
 

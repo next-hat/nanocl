@@ -73,7 +73,7 @@ fn record_creation(
 async fn confirm_missing(
   key: &str,
   mapped: &HashSet<&str>,
-  observed: &[Process],
+  slots: &[(CargoReplicaDb, CargoReplicaProcessDb)],
   state: &SystemState,
 ) -> IoResult<bool> {
   let containers = state
@@ -96,14 +96,18 @@ async fn confirm_missing(
   else {
     return Ok(false);
   };
-  // Only locally inspected slots can be checked against this Docker list.
-  // A truncated result or a concurrent replacement cannot establish absence.
+  // The list must account for every required local attachment except
+  // confirmed 404s, including siblings whose inspection failed.
   Ok(
     listed.is_subset(mapped)
-      && observed
+      && slots
         .iter()
-        .filter(|process| process.node_name == state.inner.config.hostname)
-        .all(|process| listed.contains(process.key.as_str())),
+        .filter(|(_, slot)| {
+          requires_steady_state_readiness(slot.role, slot.essential)
+        })
+        .filter_map(|(_, slot)| slot.process_key.as_deref())
+        .filter(|id| mapped.contains(id))
+        .all(|id| listed.contains(id)),
   )
 }
 
@@ -304,7 +308,22 @@ async fn observe_readiness(
   let mut unconfirmed = false;
   let mut inspection_error = None;
   let mut local_failure = false;
-  for (replica, slot) in &slots {
+  // Check a suspected failure before a slow sibling can exhaust the
+  // deadline. The cached state only selects the first inspection. Keep
+  // the original slot order for the final transactional comparison.
+  let first = slots
+    .iter()
+    .position(|(replica, slot)| {
+      replica.node_name.as_deref() == Some(local)
+        && slot
+          .process_key
+          .as_ref()
+          .and_then(|id| instances.get(id))
+          .is_some_and(|p| observed_readiness(&p.data) == Some(false))
+    })
+    .unwrap_or(0);
+  let (before, rest) = slots.split_at(first);
+  for (replica, slot) in rest.iter().chain(before) {
     let is_local = replica.node_name.as_deref() == Some(local);
     if !is_local && let Some(id) = &slot.process_key {
       local_ids.remove(id.as_str());
@@ -368,32 +387,36 @@ async fn observe_readiness(
     }
     match observed_readiness(&process.data) {
       None => unconfirmed = true,
-      Some(false) if is_local => local_failure = true,
+      Some(false) if is_local => {
+        // This serving slot alone disproves readiness. Do not lose that
+        // proof to the deadline while waiting on another Docker request.
+        // The transaction still checks its generation and the full mapping.
+        local_failure = true;
+        break;
+      }
       _ => {}
     }
     observed.push(process);
   }
-  // A verified local exit or failed healthcheck is conclusive on its own.
-  // A missing attachment needs a separate absence check, and recovery
-  // needs affirmative evidence for every required slot.
+  // Absence needs independent confirmation. A sibling inspection error
+  // cannot invalidate a conclusive list, but still precludes recovery.
+  if !local_failure && missing && !unaccounted {
+    local_failure = confirm_missing(key, &local_ids, &slots, state).await?;
+  }
   if !local_failure {
     if let Some(error) = inspection_error {
       return Err(*error.map_err_context(|| "Cargo readiness"));
     }
     if missing {
-      if unaccounted
-        || !confirm_missing(key, &local_ids, &observed, state).await?
-      {
-        return defer("unaccounted container or incomplete removal evidence");
-      }
-    } else if unconfirmed {
+      return defer("unaccounted container or incomplete removal evidence");
+    }
+    if unconfirmed {
       retain_trigger(key, retry.take(), state);
       return defer("required container or sibling readiness is unconfirmed");
     }
   }
-  let ready = !local_failure
-    && !missing
-    && all_desired_replicas_ready(cargo, &replicas, &observed);
+  let ready =
+    !local_failure && all_desired_replicas_ready(cargo, &replicas, &observed);
   Ok(Some(CargoReadinessObservation {
     slots,
     creation_specs,
@@ -499,6 +522,10 @@ pub(crate) async fn reduce_runtime_readiness(
   let actual_changed = cargo.status.actual != actual;
   let health_changed = cargo.status.health != health;
   if !actual_changed && !health_changed {
+    // A mapped event can precede another slot's silent recovery.
+    if !ready {
+      retain_trigger(kind_key, retry.take(), state);
+    }
     log::debug!("Cargo {kind_key} already matches the guarded readiness check");
     return Ok(None);
   }

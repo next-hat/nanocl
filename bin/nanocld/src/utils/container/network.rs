@@ -1,6 +1,6 @@
 use std::{
   collections::{BTreeSet, HashMap},
-  sync::OnceLock,
+  sync::{OnceLock, atomic::Ordering},
 };
 
 use bollard_next::{
@@ -103,7 +103,15 @@ async fn persist_network(
     data: network,
     metadata: None,
   };
-  NetworkDb::upsert(&network, &state.inner.pool).await?;
+  if NetworkDb::upsert(&network, &state.inner.pool).await? {
+    // ncdns resolves named gateways on the inventory notification. A
+    // gateway can appear or change without a single Process row changing.
+    state
+      .inner
+      .pending_observations
+      .process_sync
+      .store(true, Ordering::Relaxed);
+  }
   Ok(name)
 }
 

@@ -95,19 +95,18 @@ impl RepositoryReadByTransform for NetworkDb {
 }
 
 impl NetworkDb {
-  /// Insert or refresh a Docker network inspection atomically.
+  /// Return whether the stored Docker network inspection changed.
   ///
   /// Metadata is accepted for the first insert and deliberately omitted from
   /// the conflict update so user-defined metadata survives daemon refreshes.
-  pub async fn upsert(
-    network: &NetworkPartial,
-    pool: &Pool,
-  ) -> IoResult<NetworkDb> {
+  pub async fn upsert(network: &NetworkPartial, pool: &Pool) -> IoResult<bool> {
+    use diesel::query_dsl::methods::FilterDsl;
+
     let network = NetworkDb::try_from(network)?;
     let pool = pool.clone();
     ntex::rt::spawn_blocking(move || {
       let mut conn = utils::store::get_pool_conn(&pool)?;
-      let network = diesel::insert_into(networks::table)
+      let changed = diesel::insert_into(networks::table)
         .values(&network)
         // The readable dotted key is user-facing. Target the independently
         // unique component pair so a theoretical dotted-key collision fails
@@ -120,9 +119,10 @@ impl NetworkDb {
           networks::node_name.eq(excluded(networks::node_name)),
           networks::data.eq(excluded(networks::data)),
         ))
-        .get_result(&mut conn)
+        .filter(networks::data.ne(excluded(networks::data)))
+        .execute(&mut conn)
         .map_err(NetworkDb::map_err)?;
-      Ok(network)
+      Ok(changed != 0)
     })
     .await
     .map_err(|err| {
