@@ -15,10 +15,7 @@ fn generate_man_recurr(base_name: &str, app: &clap::Command) -> Result<()> {
   generate_man_page(base_name, app, MAN_PATH)?;
   for subcommand in app.get_subcommands() {
     let name = subcommand.get_name();
-    generate_man_page(&format!("{base_name}-{name}"), subcommand, MAN_PATH)?;
-    if subcommand.has_subcommands() {
-      generate_man_recurr(&format!("{base_name}-{name}"), subcommand)?;
-    }
+    generate_man_recurr(&format!("{base_name}-{name}"), subcommand)?;
   }
   Ok(())
 }
