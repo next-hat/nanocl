@@ -1981,14 +1981,7 @@ async fn check_deferred_lookup_failures(f: &Fixture, key: &str, app: &str) {
   }
 }
 
-async fn check_pending_successor(
-  f: &Fixture,
-  previous: &OperationDb,
-  app: &str,
-) {
-  use crate::models::{CargoReadinessTrigger, DeferredCargoEvents};
-  use crate::repositories::cargo_operation::completion_fault::fail_next_completion;
-
+async fn pending_start(f: &Fixture, previous: &OperationDb) -> OperationDb {
   let pool = &f.state.inner.pool;
   let key = &previous.resource_key;
   let owner = OperationOwner {
@@ -2006,6 +1999,83 @@ async fn check_pending_successor(
   })
   .await
   .unwrap();
+  next
+}
+
+#[ntex::test]
+async fn delegated_start_returns_504_before_the_coordinator_times_out() {
+  use nanocl_error::http_client::HttpClientError;
+  use nanocl_stubs::node::{CargoReplicaTask, StartNodeCargoOperationParams};
+  use nanocld_client::{ConnectOpts, NanocldClient};
+
+  let f = Fixture::new().await;
+  let key = f.cargo_with_replicas(1).await;
+  let pool = &f.state.inner.pool;
+  let previous = OperationDb::current("Cargo", &key, pool)
+    .await
+    .unwrap()
+    .unwrap();
+  let next = pending_start(&f, &previous).await;
+  let replicas = CargoReplicaDb::list_by_cargo(&key, pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| CargoReplicaTask {
+      key: r.key,
+      ordinal: r.ordinal,
+    })
+    .collect();
+  let state = f.state.clone();
+  let server = web::test::server(async move |_| {
+    web::App::<SystemState>::new()
+      .configure(crate::services::ntex_config)
+      .build_with(state.clone())
+  });
+  let client = NanocldClient::connect_to(&ConnectOpts {
+    url: format!("http://{}", server.addr()),
+    ..Default::default()
+  })
+  .unwrap();
+  let lock = cargo::lifecycle_lock(&key);
+  let observer = lock.clone().try_observe_owned().unwrap();
+  let requests = f.docker.lock().unwrap().requests.len();
+  let error = client
+    .start_node_cargo_operation(&StartNodeCargoOperationParams {
+      cargo_key: key.clone(),
+      operation_key: next.key,
+      incarnation_key: next.incarnation_key,
+      spec_key: next.spec_key,
+      replicas,
+    })
+    .await
+    .unwrap_err();
+  let HttpClientError::HttpError(response) = error else {
+    panic!("expected an HTTP response before the transport timeout: {error}");
+  };
+  assert_eq!(response.status, ntex::http::StatusCode::GATEWAY_TIMEOUT);
+  assert!(lock.mutation.try_lock().is_ok());
+  drop(observer);
+  assert_eq!(f.docker.lock().unwrap().requests.len(), requests);
+  assert!(
+    CargoDb::complete_operation(&next, "completed", None, (), pool)
+      .await
+      .unwrap()
+  );
+  drop(server);
+  f.cleanup().await;
+}
+
+async fn check_pending_successor(
+  f: &Fixture,
+  previous: &OperationDb,
+  app: &str,
+) {
+  use crate::models::{CargoReadinessTrigger, DeferredCargoEvents};
+  use crate::repositories::cargo_operation::completion_fault::fail_next_completion;
+
+  let pool = &f.state.inner.pool;
+  let key = &previous.resource_key;
+  let next = pending_start(f, previous).await;
   let complete =
     || CargoDb::complete_operation(&next, "completed", None, (), pool);
   let fault = fail_next_completion(key, "start");
@@ -2786,7 +2856,10 @@ async fn vm_events_and_inventory_agree_on_the_current_run() {
     .await
     .unwrap();
   assert_eq!(f.status(&key).await, failed);
-  crate::system::exec_docker(&event("start", "2026-01-01T00:00:03Z"), &f.state)
+  // The valid start must refresh the run before committing its status.
+  f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["StartedAt"] =
+    json!("2026-01-01T00:00:04Z");
+  crate::system::exec_docker(&event("start", "2026-01-01T00:00:04Z"), &f.state)
     .await
     .unwrap();
   let resumed = f.status(&key).await;
@@ -2813,6 +2886,54 @@ async fn vm_events_and_inventory_agree_on_the_current_run() {
     .collect::<Vec<_>>();
   actions.sort();
   assert_eq!(actions, ["die", "start"]);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn vm_exit_rechecks_the_stored_run_but_allows_unrelated_process_updates()
+{
+  let f = Fixture::new().await;
+  let (key, id) = f.vm().await;
+  let started = f.status(&key).await;
+  let pool = &f.state.inner.pool;
+  let mut restarted = f.docker.lock().unwrap().containers[&id].clone();
+  restarted["State"]["StartedAt"] = json!("2026-01-01T00:00:03Z");
+  f.exit(&id);
+  let mut exited_again = restarted.clone();
+  exited_again["State"]["Status"] = json!("exited");
+  exited_again["State"]["Running"] = json!(false);
+  exited_again["State"]["FinishedAt"] = json!("2026-01-01T00:00:04Z");
+  // The final Docker reply describes the earlier exit. A concurrent
+  // event already recorded the next run, which may itself have exited.
+  for newer in [restarted, exited_again] {
+    f.during_confirmation(&id, 3, async {
+      let row = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+      let instance = serde_json::from_value(newer).unwrap();
+      assert!(
+        update_process_observation(&row, &row.name, &instance, &f.state)
+          .await
+          .unwrap()
+      );
+    })
+    .await;
+    assert_eq!(f.status(&key).await, started);
+    assert!(!f.events().await.iter().any(|action| action == "die"));
+  }
+  // A new Process timestamp alone must not veto an otherwise valid exit.
+  f.during_confirmation(&id, 3, async {
+    let row = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+    let mut data = row.data.clone();
+    data["RestartCount"] = json!(2);
+    assert!(
+      row
+        .update_observation_if_current(row.name.clone(), data, pool)
+        .await
+        .unwrap()
+    );
+  })
+  .await;
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  assert_eq!(f.events().await.iter().filter(|a| *a == "die").count(), 1);
   f.cleanup().await;
 }
 

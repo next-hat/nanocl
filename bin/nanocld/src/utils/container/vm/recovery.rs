@@ -134,7 +134,10 @@ pub(crate) async fn observe_with_identity(
       "AcceptedGenerationObserved": generation == vm.spec.key,
       "StartedAt": runtime.state.as_ref().and_then(|state| state.started_at.clone()),
     }),
-    VmRuntimeIdentity::Present(id),
+    VmRuntimeIdentity::Present {
+      id,
+      started_at: started_at.to_owned(),
+    },
   ))
 }
 

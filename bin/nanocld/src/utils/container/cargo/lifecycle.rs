@@ -46,6 +46,10 @@ pub(crate) fn lifecycle_lock(key: &str) -> Arc<CargoLifecycleLock> {
 }
 
 impl CargoLifecycleLock {
+  // Leave time to send HTTP 504 before NanocldClient's 20-second deadline.
+  pub(crate) const REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
   pub(crate) fn deferred_events(
     &self,
   ) -> std::sync::MutexGuard<'_, Option<DeferredCargoEvents>> {
@@ -95,9 +99,13 @@ impl CargoLifecycleLock {
     self: Arc<Self>,
     admission: &CargoAdmission,
   ) -> IoResult<CargoLifecycleGuard> {
-    self
-      .admit_with_timeout(admission, std::time::Duration::from_secs(30))
-      .await
+    let wait = match admission {
+      CargoAdmission::SecretRefresh { .. } => {
+        std::time::Duration::from_secs(30)
+      }
+      _ => Self::REQUEST_TIMEOUT,
+    };
+    self.admit_with_timeout(admission, wait).await
   }
 
   async fn admit_with_timeout(

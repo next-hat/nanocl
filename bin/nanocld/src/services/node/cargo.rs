@@ -6,7 +6,10 @@ use nanocl_stubs::node::{
   StartNodeCargoOperationParams, StartNodeCargoParams,
 };
 
-use crate::models::{OperationDb, SystemState};
+use crate::models::{
+  CargoAdmission, CargoLifecycleGuard, CargoLifecycleLock, OperationDb,
+  SystemState,
+};
 
 /// Legacy route retained to reject unfenced Cargo execution explicitly.
 #[cfg_attr(feature = "dev", utoipa::path(
@@ -68,33 +71,48 @@ fn node_operation_matches(
     && operation.completed_at.is_none()
 }
 
-async fn current_node_operation(
+async fn admit_node_operation(
   cargo_key: &str,
   operation_key: uuid::Uuid,
   incarnation_key: uuid::Uuid,
   spec_key: uuid::Uuid,
   action: &str,
   state: &SystemState,
-) -> HttpResult<OperationDb> {
+) -> HttpResult<(OperationDb, CargoLifecycleGuard)> {
   crate::utils::key::parse_resource_key(cargo_key)?;
-  let operation = OperationDb::current("Cargo", cargo_key, &state.inner.pool)
-    .await?
-    .filter(|operation| {
-      node_operation_matches(
-        operation,
-        cargo_key,
-        operation_key,
-        incarnation_key,
-        spec_key,
-        action,
-      )
-    })
-    .ok_or_else(|| {
-      HttpError::conflict(
-        "Cargo node request does not identify the current pending operation",
-      )
-    })?;
-  Ok(operation)
+  // The lookup consumes the same budget as the lock wait. Only preflight
+  // work is cancellable here. Once admitted, the worker owns the guard.
+  tokio::time::timeout(CargoLifecycleLock::REQUEST_TIMEOUT, async {
+    let operation = OperationDb::current("Cargo", cargo_key, &state.inner.pool)
+      .await?
+      .filter(|operation| {
+        node_operation_matches(
+          operation,
+          cargo_key,
+          operation_key,
+          incarnation_key,
+          spec_key,
+          action,
+        )
+      })
+      .ok_or_else(|| {
+        HttpError::conflict(
+          "Cargo node request does not identify the current pending operation",
+        )
+      })?;
+    let guard = crate::utils::container::cargo::lifecycle_lock(cargo_key)
+      .admit_owned(&CargoAdmission::Required)
+      .await
+      .map_err(crate::tasks::cargo::http_error)?;
+    Ok((operation, guard))
+  })
+  .await
+  .map_err(|_| {
+    HttpError::new(
+      ntex::http::StatusCode::GATEWAY_TIMEOUT,
+      "Timed out before Cargo node admission",
+    )
+  })?
 }
 
 /// Execute a captured start on this node. The detached worker retains ownership
@@ -107,7 +125,7 @@ async fn current_node_operation(
   responses(
     (status = 200, description = "Accepted Cargo replicas started on this node"),
     (status = 409, description = "Cargo operation is stale or mismatched"),
-    (status = 504, description = "Timed out waiting for a Cargo observation"),
+    (status = 504, description = "Timed out before Cargo node admission"),
   ),
 ))]
 pub async fn start_node_cargo_operation(
@@ -116,7 +134,7 @@ pub async fn start_node_cargo_operation(
   params: web::types::Json<StartNodeCargoOperationParams>,
 ) -> HttpResult<web::HttpResponse> {
   let params = params.into_inner();
-  let operation = current_node_operation(
+  let (operation, guard) = admit_node_operation(
     &params.cargo_key,
     params.operation_key,
     params.incarnation_key,
@@ -125,7 +143,7 @@ pub async fn start_node_cargo_operation(
     state,
   )
   .await?;
-  crate::tasks::cargo::run_node_start(operation, params.replicas, state)
+  crate::tasks::cargo::run_node(operation, Some(params.replicas), guard, state)
     .await
     .map_err(|error| {
       node_start_error(
@@ -174,7 +192,7 @@ pub(crate) fn node_start_error(
   responses(
     (status = 200, description = "Accepted Cargo runtime deleted on this node"),
     (status = 409, description = "Cargo operation is stale or mismatched"),
-    (status = 504, description = "Timed out waiting for a Cargo observation"),
+    (status = 504, description = "Timed out before Cargo node admission"),
   ),
 ))]
 pub async fn delete_node_cargo_operation(
@@ -182,7 +200,7 @@ pub async fn delete_node_cargo_operation(
   _request_state: (),
   params: web::types::Query<DeleteNodeCargoOperationParams>,
 ) -> HttpResult<web::HttpResponse> {
-  let operation = current_node_operation(
+  let (operation, guard) = admit_node_operation(
     &params.cargo_key,
     params.operation_key,
     params.incarnation_key,
@@ -191,7 +209,7 @@ pub async fn delete_node_cargo_operation(
     state,
   )
   .await?;
-  crate::tasks::cargo::run_node_delete(operation, state)
+  crate::tasks::cargo::run_node(operation, None, guard, state)
     .await
     .map_err(crate::tasks::cargo::http_error)?;
   Ok(web::HttpResponse::Ok().build())

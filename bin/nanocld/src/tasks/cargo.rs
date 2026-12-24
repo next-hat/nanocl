@@ -15,10 +15,11 @@ use nanocl_stubs::{
 
 use crate::{
   models::{
-    AcceptedCargoOperation, CargoAdmission, CargoDb, CargoOperationLease,
-    CargoReplicaAssignment, CargoReplicaDb, CargoRuntimeContext,
-    CargoRuntimeError, EventDb, NodeDb, ObjPsStatusDb, ObjPsStatusUpdate,
-    OperationDb, OperationOwner, ProcessDb, RuntimeError, SystemState,
+    AcceptedCargoOperation, CargoAdmission, CargoDb, CargoLifecycleGuard,
+    CargoOperationLease, CargoReplicaAssignment, CargoReplicaDb,
+    CargoRuntimeContext, CargoRuntimeError, EventDb, NodeDb, ObjPsStatusDb,
+    ObjPsStatusUpdate, OperationDb, OperationOwner, ProcessDb, RuntimeError,
+    SystemState,
   },
   repositories::generic::*,
   utils::{self, container::generic::SelectionPlan},
@@ -1204,27 +1205,12 @@ fn is_targeted_action(action: &str) -> bool {
 
 /// The receiver owns delegated work independently from the HTTP request.
 /// Only the coordinator settles the shared operation after node acknowledgments.
-pub(crate) async fn run_node_start(
-  operation: OperationDb,
-  replicas: Vec<CargoReplicaTask>,
-  state: &SystemState,
-) -> IoResult<()> {
-  run_node(operation, Some(replicas), state).await
-}
-pub(crate) async fn run_node_delete(
-  operation: OperationDb,
-  state: &SystemState,
-) -> IoResult<()> {
-  run_node(operation, None, state).await
-}
-async fn run_node(
+pub(crate) async fn run_node(
   operation: OperationDb,
   replicas: Option<Vec<CargoReplicaTask>>,
+  guard: CargoLifecycleGuard,
   state: &SystemState,
 ) -> IoResult<()> {
-  let guard = utils::container::cargo::lifecycle_lock(&operation.resource_key)
-    .admit_owned(&CargoAdmission::Required)
-    .await?;
   let lease = (std::sync::Arc::new(guard), None);
   let state = CargoRuntimeContext {
     operation,

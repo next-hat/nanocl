@@ -113,10 +113,13 @@ pub(crate) struct VmObservationTarget {
   pub operation: Option<uuid::Uuid>,
 }
 
-/// Identity checked under the VM observation guard. An absent runtime can
-/// still have canonical Process rows whose immutable IDs returned 404.
+/// A Docker restart preserves the container ID but changes StartedAt.
+/// An absent runtime can still have Process rows whose IDs returned 404.
 pub(crate) enum VmRuntimeIdentity {
-  Present(String),
+  Present {
+    id: String,
+    started_at: String,
+  },
   Absent(
     std::collections::HashMap<
       String,

@@ -342,12 +342,14 @@ prove recovery or mask a confirmed local failure. The daemon checks all
 Process rows for this Cargo, including rows beyond the default API page.
 
 A lifecycle request can reserve mutation admission while a readiness
-check finishes. As with VMs, it waits up to 30 seconds. Local requests and
-delegated node requests return HTTP 504 if that wait expires before the
-worker starts. A competing mutation still gets HTTP 409. Secret refresh
-queues behind earlier mutations so it can observe an explicit stop. Once
-it holds admission, the same 30-second limit applies. A timeout releases
-admission and reports a refresh error without starting an update.
+check finishes. Local requests wait up to 15 seconds. Delegated requests
+include the operation lookup in those 15 seconds so the node can return
+HTTP 504 before the client's 20-second deadline. An admission timeout
+releases the reservation without starting a worker. An admitted worker
+continues if the client disconnects. A competing mutation still gets
+HTTP 409. Secret refresh queues behind earlier mutations so it can observe
+an explicit stop. Once it holds admission, it waits up to 30 seconds for
+the observation and reports a refresh error if the wait expires.
 Inventory skips busy Cargoes and checks again on a later pass.
 
 Docker events for a busy Cargo share one waiting readiness check. The

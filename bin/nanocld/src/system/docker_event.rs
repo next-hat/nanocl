@@ -211,6 +211,9 @@ async fn handle_vm_runtime_exit(
     return Ok(());
   };
   let (note, metadata) = vm_exit_diagnostic(key, name, id, event_time, &exit);
+  let Some(started_at) = exit.started_at else {
+    return Ok(());
+  };
   let event = state.action_event(
     &vm.clone().into(),
     NativeEventAction::Die,
@@ -222,7 +225,10 @@ async fn handle_vm_runtime_exit(
   VmDb::observe_runtime_status(
     target,
     ObjPsStatusKind::Fail,
-    VmRuntimeIdentity::Present(id.to_owned()),
+    VmRuntimeIdentity::Present {
+      id: id.to_owned(),
+      started_at,
+    },
     vec![event],
     guard,
     state,
@@ -250,17 +256,21 @@ async fn handle_vm_runtime_start(
   else {
     return Ok(());
   };
-  let started_at = runtime
+  let Some(started_at) = runtime
     .state
     .as_ref()
     .and_then(|state| state.started_at.as_deref())
-    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+  else {
+    return Ok(());
+  };
+  let start_time = chrono::DateTime::parse_from_rfc3339(started_at)
+    .ok()
     .and_then(|value| value.timestamp_nanos_opt());
   if runtime.id.as_deref() != Some(id)
     || id.is_empty()
     || runtime.state.as_ref().and_then(observed_running) != Some(true)
     || utils::container::vm::runtime_generation(&runtime) != Some(vm.spec.key)
-    || !matches!((event_time, started_at), (Some(event), Some(start)) if event >= start)
+    || !matches!((event_time, start_time), (Some(event), Some(start)) if event >= start)
   {
     return Ok(());
   }
@@ -269,7 +279,10 @@ async fn handle_vm_runtime_start(
   VmDb::observe_runtime_status(
     target,
     ObjPsStatusKind::Start,
-    VmRuntimeIdentity::Present(id.to_owned()),
+    VmRuntimeIdentity::Present {
+      id: id.to_owned(),
+      started_at: started_at.to_owned(),
+    },
     vec![event],
     guard,
     state,
@@ -609,6 +622,7 @@ pub(crate) async fn exec_docker(
   let name = attributes.get("name").cloned().unwrap_or_default();
   let action = action.as_str();
   let mut observation_refreshed = false;
+  let mut vm_start_refresh = Ok(());
   let exit_code = attributes
     .get("exitCode")
     .and_then(|code| code.parse().ok());
@@ -661,6 +675,14 @@ pub(crate) async fn exec_docker(
               &current_name,
               Some(&attributes),
             );
+      } else if kind == EventActorKind::Vm {
+        // Record the new run before looking at aggregate status, even if it
+        // still says Start. A missing row must not suppress the VM event.
+        vm_start_refresh =
+          refresh_process_observation(&id, &name, &kind, state)
+            .await
+            .map(|_| ());
+        observation_refreshed = true;
       }
       let actual_status =
         ObjPsStatusDb::read_by_pk(&kind_key, &state.inner.pool).await?;
@@ -849,7 +871,7 @@ pub(crate) async fn exec_docker(
           .await?;
     }
   }
-  Ok(())
+  vm_start_refresh
 }
 
 async fn refresh_observation_loop<F, R>(

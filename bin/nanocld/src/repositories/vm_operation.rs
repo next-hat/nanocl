@@ -260,9 +260,16 @@ impl VmDb {
       }
       // Check both the canonical name and every ID we inspected. Deletion
       // can race this commit, but a replacement or reassignment must veto it.
-      let ids = match &runtime {
-        VmRuntimeIdentity::Present(id) => vec![id],
-        VmRuntimeIdentity::Absent(missing) => missing.keys().collect(),
+      // Check the stored run and running state while locking the row.
+      // Unrelated Process updates (e.g. health probes) can change updated_at.
+      let (ids, expected_run) = match &runtime {
+        VmRuntimeIdentity::Present { id, started_at } => (
+          vec![id],
+          serde_json::json!({"State": {"StartedAt": started_at, "Running": actual == "start"}}),
+        ),
+        VmRuntimeIdentity::Absent(missing) => {
+          (missing.keys().collect(), serde_json::json!({}))
+        }
       };
       let name = format!("{}.v", vm.key);
       let owners = processes::table
@@ -277,7 +284,8 @@ impl VmDb {
             .eq(&node)
             .and(processes::kind.eq("vm"))
             .and(processes::kind_key.eq(&vm.key))
-            .and(processes::name.eq(&name)),
+            .and(processes::name.eq(&name))
+            .and(processes::data.contains(expected_run)),
         ))
         .for_update()
         .load::<(String, chrono::NaiveDateTime, chrono::NaiveDateTime, bool)>(
@@ -285,7 +293,7 @@ impl VmDb {
         )?;
       for (id, created, updated, owned) in owners {
         let matches = match &runtime {
-          VmRuntimeIdentity::Present(expected) => &id == expected,
+          VmRuntimeIdentity::Present { id: expected, .. } => &id == expected,
           VmRuntimeIdentity::Absent(missing) => {
             missing.get(&id) == Some(&(created, updated))
           }
@@ -1039,7 +1047,10 @@ mod tests {
           operation: Some(successor.key),
         },
         ObjPsStatusKind::Start,
-        VmRuntimeIdentity::Present("running-without-process-row".into()),
+        VmRuntimeIdentity::Present {
+          id: "running-without-process-row".into(),
+          started_at: "2026-01-01T00:00:01Z".into(),
+        },
         Vec::new(),
         (),
         &fixture.system.state

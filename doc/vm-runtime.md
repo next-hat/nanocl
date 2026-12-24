@@ -98,6 +98,13 @@ or unavailable, or a generation conflicts, the daemon defers the change.
 For older VMs without an operation record, only the sole registered node
 can infer runtime absence.
 
+Docker can restart a VM under the same container ID. When the runtime
+exists and has a Process row, the status transaction checks the stored
+`StartedAt` and `Running` values against the confirmed run. A start event
+refreshes the row even when aggregate status still says `Start`. An earlier
+exit cannot then record `Fail` or emit a VM `die` event for the new run.
+Unrelated probe updates do not prevent a valid status change.
+
 If Process cleanup fails, the daemon still checks the canonical name and
 every recorded canonical ID. Each retained ID must return Docker 404 before
 the daemon can confirm absence. The final transaction rejects a new
