@@ -8,7 +8,7 @@ use futures::{
   future::{Either, LocalBoxFuture, select},
   stream::FuturesUnordered,
 };
-use ntex::rt;
+use ntex::{rt, time::timeout};
 
 use nanocl_error::io::{IoError, IoResult};
 
@@ -28,6 +28,7 @@ use crate::{models::SystemStateRef, utils, vars};
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(30);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(300);
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn cargo_has_committed_start(
   cargo: &nanocld_client::stubs::cargo::CargoInspect,
@@ -329,9 +330,9 @@ async fn consume_events<S, E, H, HF, R, RF, LF>(
     // Poll the retained timer first so a busy event stream cannot postpone it.
     let marker = match select(&mut retry, stream.next()).await {
       // Read before rebuilding so a concurrent change remains observable.
-      // A lookup error must never prevent startup or a pending recovery.
-      Either::Left(_) => match latest().await {
-        Ok(event) => {
+      // Bound the entire read while live events and recovery are waiting.
+      Either::Left(_) => match timeout(HISTORY_TIMEOUT, latest()).await {
+        Ok(Ok(event)) => {
           let key = event.map(|event| event.key);
           if !retry_scheduled && (key.is_none() || key == last_seen) {
             retry = Box::pin(ntex::time::sleep(inventory_interval));
@@ -339,8 +340,12 @@ async fn consume_events<S, E, H, HF, R, RF, LF>(
           }
           key
         }
-        Err(err) => {
+        Ok(Err(err)) => {
           log::warn!("event::loop: inventory lookup failed: {err}");
+          None
+        }
+        Err(()) => {
+          log::warn!("event::loop: inventory lookup timed out");
           None
         }
       },
@@ -579,6 +584,50 @@ mod tests {
     .unwrap();
     // Bootstrap, live marker, missed marker and its retry.
     assert_eq!(attempts, [1, 2, 4, 5]);
+  }
+
+  #[ntex::test]
+  async fn stalled_inventory_lookup_allows_retry_and_queued_secret() {
+    let (events, stream) =
+      futures::channel::mpsc::unbounded::<Result<Event, IoError>>();
+    let attempts = std::cell::Cell::new(0);
+    let mut handled = 0;
+    timeout(
+      Duration::from_secs(5),
+      consume_events(
+        stream,
+        |_| {
+          assert_eq!(attempts.get(), 2);
+          handled += 1;
+          futures::future::ready(Ok(()))
+        },
+        || {
+          attempts.set(attempts.get() + 1);
+          futures::future::ready(if attempts.get() == 1 {
+            Err(IoError::other("Recovery", "temporarily unavailable"))
+          } else {
+            Ok(())
+          })
+        },
+        || async {
+          if attempts.get() == 0 {
+            return Ok(None);
+          }
+          // A live event arrives while the retry is waiting for history.
+          let mut event = state_sync_event();
+          event.actor.as_mut().unwrap().kind = EventActorKind::Secret;
+          events.unbounded_send(Ok(event)).unwrap();
+          events.close_channel();
+          futures::future::pending().await
+        },
+        Duration::from_millis(1),
+        MAX_RECOVERY_RETRY_DELAY,
+        INVENTORY_INTERVAL,
+      ),
+    )
+    .await
+    .expect("a stalled lookup blocked the proxy retry");
+    assert_eq!(handled, 1);
   }
 
   #[ntex::test]

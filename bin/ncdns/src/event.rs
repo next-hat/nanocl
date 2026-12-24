@@ -4,7 +4,7 @@ use futures::{
   Stream, StreamExt,
   future::{Either, LocalBoxFuture, select},
 };
-use ntex::rt;
+use ntex::{rt, time::timeout};
 
 use nanocl_error::io::{FromIo, IoError, IoResult};
 use nanocl_utils::versioning;
@@ -23,6 +23,7 @@ use crate::{models::SystemState, utils, vars};
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(30);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(300);
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) async fn ensure_self_config(client: &NanocldClient) -> IoResult<()> {
   let formatted_version = versioning::format_version(vars::VERSION);
@@ -176,9 +177,9 @@ async fn consume_events<S, E, R, RF, LF>(
     // stream cannot postpone recovery indefinitely.
     let marker = match select(&mut retry, stream.next()).await {
       // Read before rebuilding so a concurrent change remains observable.
-      // A lookup error must never prevent startup or a pending recovery.
-      Either::Left(_) => match latest().await {
-        Ok(event) => {
+      // Bound the entire read while live events and recovery are waiting.
+      Either::Left(_) => match timeout(HISTORY_TIMEOUT, latest()).await {
+        Ok(Ok(event)) => {
           let key = event.map(|event| event.key);
           if !retry_scheduled && (key.is_none() || key == last_seen) {
             retry = Box::pin(ntex::time::sleep(inventory_interval));
@@ -186,8 +187,12 @@ async fn consume_events<S, E, R, RF, LF>(
           }
           key
         }
-        Err(err) => {
+        Ok(Err(err)) => {
           log::warn!("event::loop: inventory lookup failed: {err}");
+          None
+        }
+        Err(()) => {
+          log::warn!("event::loop: inventory lookup timed out");
           None
         }
       },
@@ -400,6 +405,35 @@ mod tests {
       assert!(consuming.now_or_never().is_none());
       assert_eq!(recoveries.get(), subscription);
     }
+  }
+
+  #[ntex::test]
+  async fn stalled_inventory_lookup_allows_startup_and_live_sync() {
+    let order = std::cell::RefCell::new(Vec::new());
+    let stream = futures::stream::iter([Ok::<_, IoError>(state_sync_event())]);
+    timeout(
+      Duration::from_secs(5),
+      consume_events(
+        stream.inspect(|_| order.borrow_mut().push("event")),
+        || {
+          order.borrow_mut().push("recover");
+          futures::future::ready(Ok(()))
+        },
+        || async {
+          order.borrow_mut().push("lookup");
+          futures::future::pending().await
+        },
+        RETRY_DELAY,
+        MAX_RECOVERY_RETRY_DELAY,
+        INVENTORY_INTERVAL,
+      ),
+    )
+    .await
+    .expect("a stalled lookup blocked DNS recovery");
+    assert_eq!(
+      order.into_inner(),
+      ["lookup", "recover", "event", "recover"]
+    );
   }
 
   #[ntex::test]
