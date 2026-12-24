@@ -40,6 +40,7 @@ pub fn generate_man_pages() -> Result<()> {
 /// the git commit hash and the target arch will be statically linked into the binary.
 ///
 fn main() -> Result<()> {
+  println!("cargo:rerun-if-changed=src/models");
   set_env_target_arch()?;
   set_channel()?;
   set_env_git_commit_hash()?;

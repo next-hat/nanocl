@@ -1,20 +1,41 @@
-use std::io::{Error, Result};
+use std::{
+  io::{Error, Result},
+  path::Path,
+  process::Command,
+};
 
 /// Execute the git command to extract the hash of the current commit
 /// and set it as an environment variable for the produced binary
 pub fn set_env_git_commit_hash() -> Result<()> {
-  let Ok(output) = std::process::Command::new("git")
-    .args(["rev-parse", "HEAD"])
+  let revision = Command::new("git")
+    .args([
+      "rev-parse",
+      "HEAD",
+      "--git-path",
+      "HEAD",
+      "--git-common-dir",
+      "--symbolic-full-name",
+      "HEAD",
+    ])
     .output()
-  else {
-    println!("cargo:rustc-env=GIT_HASH=<unknown>");
-    return Ok(());
-  };
-  let mut git_hash = String::from_utf8(output.stdout).unwrap();
-  if git_hash.is_empty() {
-    "<unknown>".clone_into(&mut git_hash);
+    .ok()
+    .filter(|output| output.status.success())
+    .and_then(|output| String::from_utf8(output.stdout).ok())
+    .unwrap_or_default();
+  let mut lines = revision.lines();
+  let hash = lines.next().unwrap_or("<unknown>");
+  println!("cargo:rustc-env=GIT_HASH={hash}");
+  // A checkout changes HEAD, but a commit on the same branch changes only
+  // its ref. Git resolves each path relative to the build script's directory.
+  if let Some(head) = lines.next() {
+    println!("cargo:rerun-if-changed={head}");
   }
-  println!("cargo:rustc-env=GIT_HASH={git_hash}");
+  if let (Some(dir), Some(reference)) = (lines.next(), lines.next())
+    && reference.starts_with("refs/")
+  {
+    let path = Path::new(dir).join(reference);
+    println!("cargo:rerun-if-changed={}", path.display());
+  }
   Ok(())
 }
 
@@ -27,6 +48,7 @@ pub fn set_env_target_arch() -> Result<()> {
 
 /// Set the release channel as an environment variable for the produced binary
 pub fn set_channel() -> Result<()> {
+  println!("cargo:rerun-if-env-changed=NANOCL_CHANNEL");
   let default_channel = if cfg!(feature = "dev") {
     "nightly"
   } else {
