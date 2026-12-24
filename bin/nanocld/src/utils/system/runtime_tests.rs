@@ -12,8 +12,8 @@ use tokio::sync::Notify;
 use super::*;
 use crate::{
   models::{
-    CargoObjCreateIn, EventDb, NodeDb, ObjPsStatusUpdate, OperationOwner,
-    SystemStateInner, VmDb, VmObjCreateIn,
+    CargoAdmission, CargoObjCreateIn, EventDb, NodeDb, ObjPsStatusUpdate,
+    OperationOwner, SystemStateInner, VmDb, VmObjCreateIn,
   },
   objects::generic::ObjCreate,
   repositories::operation,
@@ -1062,7 +1062,7 @@ async fn busy_bootstrap_leaves_mutation_admission_available() {
     let bootstrap = sync_bootstrap_cargo(&key, &observed, &f.state);
     futures::pin_mut!(bootstrap);
     let attempt = bootstrap.as_mut().now_or_never();
-    let request = lock.clone().try_admit_owned();
+    let request = lock.clone().admit_owned(&CargoAdmission::Required);
     futures::pin_mut!(request);
     assert!(
       request.as_mut().now_or_never().is_none(),
@@ -1142,6 +1142,38 @@ async fn busy_installer_retries_with_fresh_inventory_without_delaying_vm_stop()
       .iter()
       .any(|r| r.ends_with("/containers/json"))
   );
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn deferred_bootstrap_rechecks_a_missing_process_before_adoption() {
+  let f = Fixture::new().await;
+  let (key, id) = f.installer().await;
+  let pool = &f.state.inner.pool;
+  let pending = &f.state.inner.pending_observations;
+  let guard = cargo::lifecycle_lock(&key).try_observe_owned().unwrap();
+  assert_eq!(
+    sync_processes(&f.state).await.unwrap_err().inner.kind(),
+    std::io::ErrorKind::WouldBlock
+  );
+  drop(guard);
+  ProcessDb::del_by_pk(&id, pool).await.unwrap();
+  f.docker.lock().unwrap().unavailable.insert(id.clone());
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  assert!(pending.bootstraps()[&key].contains(&id));
+  assert!(ProcessDb::read_by_pk(&id, pool).await.is_err());
+
+  // Recover the missing observation without adopting an incomplete scan.
+  f.docker.lock().unwrap().unavailable.clear();
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  assert!(ProcessDb::read_by_pk(&id, pool).await.is_ok());
+  assert!(CargoDb::read_by_pk(&key, pool).await.is_err());
+  assert!(pending.bootstraps()[&key].contains(&id));
+  refresh_process_observations(&f.state).await.unwrap();
+  assert!(!pending.bootstraps().contains_key(&key));
+  let slots = CargoReplicaDb::runtime_slots(&key, pool).await.unwrap();
+  assert_eq!(slots.len(), 1);
+  assert_eq!(slots[0].1.process_key.as_ref(), Some(&id));
   f.cleanup().await;
 }
 
@@ -1365,6 +1397,59 @@ async fn vm_auxiliary_error_keeps_a_canonical_stop_for_guarded_confirmation() {
   assert_eq!(stopped.actual, ObjPsStatusKind::Stop);
   let events = f.events().await;
   assert_eq!(events.iter().filter(|action| *action == "stop").count(), 1);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn vm_absence_survives_failed_cleanup_but_rejects_a_new_attachment() {
+  let f = Fixture::new().await;
+  let (key, id) = f.vm().await;
+  f.set_status(&key, "stop", "stopping", "start").await;
+  let stopping = f.status(&key).await;
+  let pool = &f.state.inner.pool;
+  let row = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+  f.docker.lock().unwrap().containers.remove(&id);
+
+  // The scan deletes the old row. A new attachment appears after the
+  // guarded Process snapshot. Its immutable ID has not been checked.
+  f.during_confirmation(&format!("{key}.v"), 1, async {
+    ProcessDb::create_from(row.clone(), pool).await.unwrap();
+  })
+  .await;
+  assert_eq!(f.status(&key).await, stopping);
+
+  // Simulate the delete returning a storage error after a real 404. The
+  // status transaction may accept only the row independently checked again.
+  let mut inventory = RuntimeInventory::default();
+  assert!(
+    inspect_process(&id, "vm", &key, Some(&row), &f.state)
+      .await
+      .unwrap()
+      .is_none()
+  );
+  assert!(!inventory.record_removal(
+    &id,
+    Err(IoError::interrupted("Process", "delete failed"))
+  ));
+  assert_eq!(
+    inventory.finish(&f.state).await.unwrap_err().context(),
+    Some("Process")
+  );
+  assert!(ProcessDb::read_by_pk(&id, pool).await.is_ok());
+  let stopped = f.status(&key).await;
+  assert_eq!(stopped.wanted, ObjPsStatusKind::Stop);
+  assert_eq!(stopped.actual, ObjPsStatusKind::Stop);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert!(ProcessDb::read_by_pk(&id, pool).await.is_err());
+  assert_eq!(f.status(&key).await, stopped);
+  assert_eq!(
+    f.events()
+      .await
+      .iter()
+      .filter(|action| *action == "stop")
+      .count(),
+    1
+  );
   f.cleanup().await;
 }
 
@@ -1870,7 +1955,13 @@ async fn check_deferred_lookup_failures(f: &Fixture, key: &str, app: &str) {
     assert!(pending.cargo_events().is_empty());
 
     if table == "operations" {
-      // The first read failed before an operation could be identified.
+      // The destroy arrived before we could identify the operation. The
+      // next successful lookup finds a successor still awaiting settlement.
+      set(None).await.unwrap();
+      let result = check(CargoReadinessTrigger::Destroy).await;
+      set(Some(timestamp)).await.unwrap();
+      assert!(result.is_err());
+      check_pending_successor(f, &op, app).await;
       continue;
     }
     // A replacement operation may reuse exactly the same attachment.
@@ -1888,6 +1979,80 @@ async fn check_deferred_lookup_failures(f: &Fixture, key: &str, app: &str) {
     f.cargo_event(key, app, "start").await;
     assert_eq!(f.status(key).await.actual, ObjPsStatusKind::Start);
   }
+}
+
+async fn check_pending_successor(
+  f: &Fixture,
+  previous: &OperationDb,
+  app: &str,
+) {
+  use crate::models::{CargoReadinessTrigger, DeferredCargoEvents};
+  use crate::repositories::cargo_operation::completion_fault::fail_next_completion;
+
+  let pool = &f.state.inner.pool;
+  let key = &previous.resource_key;
+  let owner = OperationOwner {
+    key: uuid::Uuid::new_v4(),
+    ..previous.owner()
+  };
+  let next = OperationDb::new(&owner, "Cargo", key, previous.spec_key, "start");
+  let accepted = next.clone();
+  run_query_owned(pool, (), move |conn| {
+    transaction(conn, |conn| {
+      let identity =
+        operation::lock_incarnation(conn, accepted.incarnation_key)?;
+      operation::accept_on_conn(conn, &identity, &accepted)
+    })
+  })
+  .await
+  .unwrap();
+  let complete =
+    || CargoDb::complete_operation(&next, "completed", None, (), pool);
+  let fault = fail_next_completion(key, "start");
+  assert!(complete().await.is_err());
+  assert!(fault.was_triggered());
+  let before = f.status(key).await;
+  let original = f.docker.lock().unwrap().containers.remove(app).unwrap();
+  let requests = f.docker.lock().unwrap().requests.len();
+  let pending = &f.state.inner.pending_observations;
+  for pass in 0..2 {
+    if pass == 1 {
+      // Another mapped event arrives while the outcome is still unset.
+      cargo::reduce_runtime_readiness(
+        key,
+        CargoReadinessTrigger::Deferred(DeferredCargoEvents {
+          ids: [app.to_owned()].into(),
+          requires_scan: false,
+        }),
+        "deferred Docker events",
+        &f.state,
+        cargo::lifecycle_lock(key).try_observe_owned().unwrap(),
+      )
+      .await
+      .unwrap();
+    }
+    RuntimeInventory::default().finish(&f.state).await.unwrap();
+    let lookups = pending.cargo_lookups();
+    let (operation, events) = lookups[key].cargo.as_ref().unwrap();
+    assert_eq!(*operation, Some(next.key));
+    assert!(events.requires_scan);
+    assert_eq!(events.ids.contains(app), pass == 1);
+  }
+  assert_eq!(f.docker.lock().unwrap().requests.len(), requests);
+  assert_eq!(f.status(key).await, before);
+  assert!(complete().await.unwrap());
+  cargo::retry_pending_readiness(key, &f.state);
+  // The settlement check reserves the observer before returning.
+  drop(cargo::lifecycle_lock(key).observe_owned().await);
+  assert_eq!(f.status(key).await.actual, ObjPsStatusKind::Fail);
+  assert!(pending.cargo_lookups().is_empty());
+  f.docker
+    .lock()
+    .unwrap()
+    .containers
+    .insert(app.to_owned(), original);
+  f.cargo_event(key, app, "start").await;
+  assert_eq!(f.status(key).await.actual, ObjPsStatusKind::Start);
 }
 
 #[ntex::test]
@@ -2256,7 +2421,7 @@ async fn busy_cargo_coalesces_events_before_mutation_admission() {
   tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
     .await
     .unwrap();
-  let next = lock.clone().try_admit_owned();
+  let next = lock.clone().admit_owned(&CargoAdmission::Required);
   futures::pin_mut!(next);
   assert!(next.as_mut().now_or_never().is_none());
   // More events arrive during this check. They must schedule one follow-up

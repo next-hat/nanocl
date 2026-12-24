@@ -54,12 +54,19 @@ impl RuntimeInventory {
     state: &SystemState,
   ) -> (Option<ContainerInspectResponse>, bool) {
     match inspect_process(id, kind, key, snapshot, state).await {
-      Ok((instance, changed)) => {
+      Ok(Some((instance, changed))) => {
         self.changed |= changed;
-        if let Some(instance) = &instance {
-          self.record(kind, key, id, instance);
-        }
-        (instance, changed)
+        self.record(kind, key, id, &instance);
+        (Some(instance), changed)
+      }
+      Ok(None) => {
+        // A cleanup error must not turn a Docker 404 into an unavailable
+        // inspection. The guarded VM check independently proves absence.
+        let Some(row) = snapshot else {
+          return (None, false);
+        };
+        let result = row.delete_observation_if_current(&state.inner.pool).await;
+        (None, self.record_removal(id, result))
       }
       Err(error) => {
         log::warn!("Process inventory {id}: {error}");
@@ -70,6 +77,24 @@ impl RuntimeInventory {
         }
         self.failure.get_or_insert(error);
         (None, false)
+      }
+    }
+  }
+
+  pub(super) fn record_removal(
+    &mut self,
+    id: &str,
+    result: IoResult<bool>,
+  ) -> bool {
+    match result {
+      Ok(removed) => {
+        self.changed |= removed;
+        removed
+      }
+      Err(error) => {
+        log::warn!("Process inventory cleanup {id}: {error}");
+        self.failure.get_or_insert(error);
+        false
       }
     }
   }
@@ -280,9 +305,9 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
   };
   let vm = &target.vm;
   use ObjPsStatusKind::{Fail, Start, Stop, Stopping};
-  let (observed, metadata) = tokio::time::timeout(
+  let (observed, metadata, identity) = tokio::time::timeout(
     Duration::from_secs(5),
-    vm::recovery::observe(vm, state),
+    vm::recovery::observe_with_identity(vm, state),
   )
   .await
   .map_err(|_| {
@@ -305,7 +330,6 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
       return Ok(());
     }
   };
-  let runtime_id = metadata["ContainerId"].as_str().map(str::to_owned);
   let actor = vm.clone().into();
   let event = if action == NativeEventAction::Die {
     state.action_event(
@@ -324,7 +348,7 @@ async fn reconcile_vm(key: &str, state: &SystemState) -> IoResult<()> {
   let changed = VmDb::observe_runtime_status(
     target,
     actual,
-    runtime_id,
+    identity,
     vec![event],
     guard,
     state,

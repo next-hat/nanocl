@@ -588,6 +588,40 @@ fn successful_cargo_readiness_actions(
   actions
 }
 
+/// A failed completion can release the local guard while the operation
+/// is still pending. Recheck saved events once settlement releases it.
+pub(crate) fn retry_pending_readiness(key: &str, state: &SystemState) {
+  if !state
+    .inner
+    .pending_observations
+    .cargo_lookups()
+    .contains_key(key)
+  {
+    return;
+  }
+  // A competing observer or mutation leaves the work for the next scan.
+  let Ok(guard) = super::lifecycle_lock(key).try_observe_owned() else {
+    return;
+  };
+  // Reserve the one observer before spawning. A slow check must not delay
+  // the operation receipt or the recovery worker's next Cargo.
+  let state = state.clone();
+  let key = key.to_owned();
+  ntex::rt::spawn(async move {
+    if let Err(error) = reduce_runtime_readiness(
+      &key,
+      CargoReadinessTrigger::Retry,
+      "operation settlement",
+      &state,
+      guard,
+    )
+    .await
+    {
+      log::warn!("Cargo {key} readiness after settlement: {error}");
+    }
+  });
+}
+
 pub(crate) async fn reduce_runtime_readiness(
   kind_key: &str,
   source: CargoReadinessTrigger<'_>,
@@ -614,20 +648,25 @@ pub(crate) async fn reduce_runtime_readiness(
     };
   // A completed operation's coordinator need not own the serving slots.
   // The concrete assignment and operation pointer are checked separately.
-  if operation
-    .as_ref()
-    .is_some_and(|operation| operation.outcome.is_none())
-  {
-    log::debug!(
-      "Cargo {kind_key} readiness deferred while an operation is pending"
-    );
-    return Ok(None);
-  }
+  let unsettled = operation.as_ref().is_some_and(|op| op.outcome.is_none());
   let operation = operation.map(|operation| operation.key);
   let source = match saved.cargo.take() {
     Some((expected, events)) if expected == operation => source.merge(events),
     _ => source,
   };
+  if unsettled {
+    // The operation is now known, even if the original lookup failed.
+    // Never let its events follow a different owner after this point.
+    saved.cargo = source.into_events().map(|events| (operation, events));
+    saved.slots = saved
+      .slots
+      .filter(|(version, _)| version.operation == operation);
+    saved.retain(kind_key, state);
+    log::debug!(
+      "Cargo {kind_key} readiness deferred while an operation is pending"
+    );
+    return Ok(None);
+  }
   let (live, spec, status) =
     match CargoDb::read_by_pk(kind_key, &state.inner.pool).await {
       Ok(current) => current,

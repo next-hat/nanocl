@@ -113,6 +113,18 @@ pub(crate) struct VmObservationTarget {
   pub operation: Option<uuid::Uuid>,
 }
 
+/// Identity checked under the VM observation guard. An absent runtime can
+/// still have canonical Process rows whose immutable IDs returned 404.
+pub(crate) enum VmRuntimeIdentity {
+  Present(String),
+  Absent(
+    std::collections::HashMap<
+      String,
+      (chrono::NaiveDateTime, chrono::NaiveDateTime),
+    >,
+  ),
+}
+
 /// Private restart projection for the QEMU generation mounted by Docker.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]

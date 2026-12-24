@@ -15,6 +15,7 @@ use crate::{
   models::{
     AcceptedVmOperation, DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate,
     OperationDb, Pool, SpecDb, SystemState, VmDb, VmObservationTarget,
+    VmRuntimeIdentity,
   },
   schema::{
     distributed_mutexes, nodes, object_process_statuses, operations, processes,
@@ -192,7 +193,7 @@ impl VmDb {
   pub(crate) async fn observe_runtime_status<G: Send + 'static>(
     target: VmObservationTarget,
     actual: ObjPsStatusKind,
-    runtime_id: Option<String>,
+    runtime: VmRuntimeIdentity,
     events: Vec<EventPartial>,
     keepalive: G,
     state: &SystemState,
@@ -246,7 +247,9 @@ impl VmDb {
       // A VM predating operation tracking has no durable placement. If the
       // runtime disappeared during observation, only the sole registered node
       // can establish absence. Recheck that assumption at commit.
-      if expected_operation.is_none() && runtime_id.is_none() {
+      if expected_operation.is_none()
+        && matches!(runtime, VmRuntimeIdentity::Absent(_))
+      {
         let registered = nodes::table
           .select(nodes::name)
           .limit(2)
@@ -255,19 +258,41 @@ impl VmDb {
           return Ok(false);
         }
       }
-      // A Process row is optional, but a newly attached canonical runtime
-      // must still match the immutable ID we just confirmed.
+      // Check both the canonical name and every ID we inspected. Deletion
+      // can race this commit, but a replacement or reassignment must veto it.
+      let ids = match &runtime {
+        VmRuntimeIdentity::Present(id) => vec![id],
+        VmRuntimeIdentity::Absent(missing) => missing.keys().collect(),
+      };
+      let name = format!("{}.v", vm.key);
       let owners = processes::table
         .filter(processes::kind_key.eq(&vm.key))
-        .filter(processes::name.eq(format!("{}.v", vm.key)))
-        .select((processes::key, processes::node_name))
+        .filter(processes::name.eq(&name))
+        .or_filter(processes::key.eq_any(ids))
+        .select((
+          processes::key,
+          processes::created_at,
+          processes::updated_at,
+          processes::node_name
+            .eq(&node)
+            .and(processes::kind.eq("vm"))
+            .and(processes::kind_key.eq(&vm.key))
+            .and(processes::name.eq(&name)),
+        ))
         .for_update()
-        .load::<(String, String)>(conn)?;
-      if owners
-        .iter()
-        .any(|(id, owner)| owner != &node || Some(id) != runtime_id.as_ref())
-      {
-        return Ok(false);
+        .load::<(String, chrono::NaiveDateTime, chrono::NaiveDateTime, bool)>(
+          conn,
+        )?;
+      for (id, created, updated, owned) in owners {
+        let matches = match &runtime {
+          VmRuntimeIdentity::Present(expected) => &id == expected,
+          VmRuntimeIdentity::Absent(missing) => {
+            missing.get(&id) == Some(&(created, updated))
+          }
+        };
+        if !owned || !matches {
+          return Ok(false);
+        }
       }
       diesel::update(object_process_statuses::table.find(&vm.status_key))
         .set(ObjPsStatusUpdate {
@@ -972,7 +997,7 @@ mod tests {
           operation: Some(first.key),
         },
         ObjPsStatusKind::Fail,
-        None,
+        VmRuntimeIdentity::Absent(Default::default()),
         Vec::new(),
         (),
         &fixture.system.state
@@ -998,7 +1023,7 @@ mod tests {
           operation: Some(first.key),
         },
         ObjPsStatusKind::Fail,
-        None,
+        VmRuntimeIdentity::Absent(Default::default()),
         Vec::new(),
         (),
         &fixture.system.state
@@ -1014,7 +1039,7 @@ mod tests {
           operation: Some(successor.key),
         },
         ObjPsStatusKind::Start,
-        None,
+        VmRuntimeIdentity::Present("running-without-process-row".into()),
         Vec::new(),
         (),
         &fixture.system.state
@@ -1256,7 +1281,7 @@ mod tests {
           operation: Some(deletion.key),
         },
         ObjPsStatusKind::Fail,
-        None,
+        VmRuntimeIdentity::Absent(Default::default()),
         Vec::new(),
         (),
         &fixture.system.state

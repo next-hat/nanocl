@@ -5,11 +5,11 @@ use super::{
 };
 use crate::{
   models::{
-    CargoDb, CargoLifecycleGuard, CargoLifecycleLock, CargoLifecycleLocks,
-    CargoObservationGuard, CargoReplicaDb, CargoReplicaProcessDb,
-    CargoReplicaProcessRole, CargoRuntimeContext, CargoRuntimeError,
-    DeferredCargoEvents, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb,
-    ProcessDb, RuntimeError, SystemState,
+    CargoAdmission, CargoDb, CargoLifecycleGuard, CargoLifecycleLock,
+    CargoLifecycleLocks, CargoObservationGuard, CargoReplicaDb,
+    CargoReplicaProcessDb, CargoReplicaProcessRole, CargoRuntimeContext,
+    CargoRuntimeError, DeferredCargoEvents, ObjPsStatusDb, ObjPsStatusUpdate,
+    OperationDb, ProcessDb, RuntimeError, SystemState,
   },
   repositories::generic::*,
   utils::container::process::docker_request_rejected,
@@ -81,6 +81,7 @@ impl CargoLifecycleLock {
     })
   }
 
+  #[cfg(test)]
   pub(crate) async fn lock_owned(self: Arc<Self>) -> CargoLifecycleGuard {
     CargoLifecycleGuard {
       _mutation: self.mutation.clone().lock_owned().await,
@@ -88,29 +89,34 @@ impl CargoLifecycleLock {
     }
   }
 
-  /// As for VMs, reserve mutation admission first, then wait for any
-  /// in-flight readiness check to finish its guarded write.
-  pub(crate) async fn try_admit_owned(
+  /// Secret refresh queues behind earlier mutations so it can recheck
+  /// their result. All callers bound the wait once they hold admission.
+  pub(crate) async fn admit_owned(
     self: Arc<Self>,
+    admission: &CargoAdmission,
   ) -> IoResult<CargoLifecycleGuard> {
     self
-      .try_admit_before(
-        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-      )
+      .admit_with_timeout(admission, std::time::Duration::from_secs(30))
       .await
   }
 
-  async fn try_admit_before(
+  async fn admit_with_timeout(
     self: Arc<Self>,
-    deadline: tokio::time::Instant,
+    admission: &CargoAdmission,
+    wait: std::time::Duration,
   ) -> IoResult<CargoLifecycleGuard> {
-    let mutation = self.mutation.clone().try_lock_owned().map_err(|_| {
-      std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        "A Cargo lifecycle action is active",
-      )
-    })?;
-    let observation = tokio::time::timeout_at(deadline, self.observe_owned())
+    let mutation = match admission {
+      CargoAdmission::SecretRefresh { .. } => {
+        self.mutation.clone().lock_owned().await
+      }
+      _ => self.mutation.clone().try_lock_owned().map_err(|_| {
+        std::io::Error::new(
+          std::io::ErrorKind::WouldBlock,
+          "A Cargo lifecycle action is active",
+        )
+      })?,
+    };
+    let observation = tokio::time::timeout(wait, self.observe_owned())
       .await
       .map_err(|_| {
         IoError::with_context(
@@ -905,12 +911,32 @@ mod tests {
     // Poll once, then drop the pending request without releasing the observer.
     assert!(
       lifecycle_lock(key)
-        .try_admit_owned()
+        .admit_owned(&CargoAdmission::Required)
         .now_or_never()
         .is_none()
     );
+    let refresh = CargoAdmission::SecretRefresh {
+      spec: uuid::Uuid::nil(),
+      observed_operation: None,
+    };
+    // Queue refresh behind an existing mutation. Only the subsequent
+    // observation wait should expire and release the mutation reservation.
+    let prior = lifecycle_lock(key)
+      .mutation
+      .clone()
+      .try_lock_owned()
+      .unwrap();
+    let request = lifecycle_lock(key)
+      .admit_with_timeout(&refresh, std::time::Duration::ZERO);
+    futures::pin_mut!(request);
+    assert!(request.as_mut().now_or_never().is_none());
+    drop(prior);
+    let Err(error) = request.await else {
+      panic!("refresh must expire while the observer holds the lock");
+    };
+    assert_eq!(error.inner.kind(), std::io::ErrorKind::TimedOut);
     let Err(error) = lifecycle_lock(key)
-      .try_admit_before(tokio::time::Instant::now())
+      .admit_with_timeout(&CargoAdmission::Required, std::time::Duration::ZERO)
       .await
     else {
       panic!("admission must expire while the observer holds the lock");
@@ -918,7 +944,10 @@ mod tests {
     assert_eq!(error.inner.kind(), std::io::ErrorKind::TimedOut);
     assert!(lifecycle_lock(key).try_observe_owned().is_err());
     drop(observer);
-    let mutation = lifecycle_lock(key).try_admit_owned().await.unwrap();
+    let mutation = lifecycle_lock(key)
+      .admit_owned(&CargoAdmission::Required)
+      .await
+      .unwrap();
     assert!(lifecycle_lock(key).try_observe_owned().is_err());
     assert!(lifecycle_lock(key).try_lock_owned().is_err());
     drop(mutation);

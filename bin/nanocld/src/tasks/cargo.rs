@@ -189,10 +189,7 @@ where
   F: Future<Output = HttpResult<AcceptedCargoOperation>> + 'static,
 {
   let lock = utils::container::cargo::lifecycle_lock(key);
-  let guard = match admission {
-    CargoAdmission::SecretRefresh { .. } => lock.lock_owned().await,
-    _ => lock.try_admit_owned().await.map_err(http_error)?,
-  };
+  let guard = lock.admit_owned(&admission).await.map_err(http_error)?;
   let key = key.to_owned();
   let state = state.clone();
   let (reply, response) = tokio::sync::oneshot::channel();
@@ -1187,9 +1184,16 @@ async fn execute(
           "Cargo operation {} notification failed: {error}",
           accepted.operation.key
         );
-        return Err(error);
+        reported = Err(error);
+        break;
       }
     }
+  }
+  if settled {
+    utils::container::cargo::retry_pending_readiness(
+      &accepted.operation.resource_key,
+      &event_state,
+    );
   }
   reported
 }
@@ -1219,7 +1223,7 @@ async fn run_node(
   state: &SystemState,
 ) -> IoResult<()> {
   let guard = utils::container::cargo::lifecycle_lock(&operation.resource_key)
-    .try_admit_owned()
+    .admit_owned(&CargoAdmission::Required)
     .await?;
   let lease = (std::sync::Arc::new(guard), None);
   let state = CargoRuntimeContext {

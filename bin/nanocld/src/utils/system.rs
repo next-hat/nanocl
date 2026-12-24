@@ -712,7 +712,7 @@ async fn inspect_process(
   key: &str,
   snapshot: Option<&ProcessDb>,
   state: &SystemState,
-) -> IoResult<(Option<ContainerInspectResponse>, bool)> {
+) -> IoResult<Option<(ContainerInspectResponse, bool)>> {
   let pool = &state.inner.pool;
   if snapshot.is_some_and(|row| row.kind != kind || row.kind_key != key) {
     return Err(IoError::invalid_data(
@@ -730,13 +730,7 @@ async fn inspect_process(
     Err(bollard_next::errors::Error::DockerResponseServerError {
       status_code: 404,
       ..
-    }) => {
-      let removed = match snapshot {
-        Some(process) => process.delete_observation_if_current(pool).await?,
-        None => false,
-      };
-      return Ok((None, removed));
-    }
+    }) => return Ok(None),
     Err(error) => return Err(*error.map_err_context(|| "Process inventory")),
   };
   let labels = instance
@@ -792,7 +786,7 @@ async fn inspect_process(
     })
     .await?
   };
-  Ok((Some(instance), changed))
+  Ok(Some((instance, changed)))
 }
 
 /// Refresh existing observations, including unchanged rows. A previous
@@ -829,7 +823,15 @@ pub(crate) async fn refresh_process_observations(
   }
   for (key, ids) in deferred {
     let observed = fresh.remove(&key).unwrap_or_default();
-    match retry_bootstrap_cargo(&key, &ids, &observed, state).await {
+    match retry_bootstrap_cargo(
+      &key,
+      &ids,
+      &observed,
+      &mut inventory.changed,
+      state,
+    )
+    .await
+    {
       Ok(()) => {
         pending.bootstraps().remove(&key);
       }
@@ -847,15 +849,34 @@ async fn retry_bootstrap_cargo(
   key: &str,
   ids: &HashSet<String>,
   observed: &[CargoBootstrapProcess],
+  changed: &mut bool,
   state: &SystemState,
 ) -> IoResult<()> {
-  if observed.len() != ids.len()
-    || observed.iter().any(|process| {
-      !ids.contains(&process.process_key)
-        || !bootstrap_labels_are_unowned(&process.labels)
-    })
-  {
+  if observed.iter().any(|process| {
+    !ids.contains(&process.process_key)
+      || !bootstrap_labels_are_unowned(&process.labels)
+  }) {
     return Ok(());
+  }
+  if observed.len() != ids.len() {
+    // A missing Process row is not a Docker removal. Inspect just the
+    // missing startup IDs and let the next complete scan decide adoption.
+    let seen = observed
+      .iter()
+      .map(|p| &p.process_key)
+      .collect::<HashSet<_>>();
+    for id in ids.iter().filter(|id| !seen.contains(id)) {
+      let Some((_, inserted)) =
+        inspect_process(id, "cargo", key, None, state).await?
+      else {
+        return Ok(());
+      };
+      *changed |= inserted;
+    }
+    return Err(IoError::interrupted(
+      "CargoBootstrap",
+      &format!("Incomplete Process snapshot for {key} during bootstrap retry"),
+    ));
   }
   // The regular refresh already inspected each immutable ID. Rule out
   // new siblings before allowing adoption of the original set.
@@ -936,9 +957,13 @@ async fn sync_listed_job_process(
     Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => None,
     Err(error) => return Err(error),
   };
-  let (_, changed) =
-    inspect_process(id, "job", key, snapshot.as_ref(), state).await?;
-  Ok(changed)
+  match inspect_process(id, "job", key, snapshot.as_ref(), state).await? {
+    Some((_, changed)) => Ok(changed),
+    None => match snapshot {
+      Some(process) => process.delete_observation_if_current(pool).await,
+      None => Ok(false),
+    },
+  }
 }
 
 /// The caller holds the Job lock. Only failed immutable IDs need another inspection.

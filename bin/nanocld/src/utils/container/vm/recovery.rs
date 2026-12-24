@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-  models::{OperationDb, ProcessDb, SystemState, VmDb},
+  models::{OperationDb, ProcessDb, SystemState, VmDb, VmRuntimeIdentity},
   repositories::generic::*,
   utils::{self, container::process::observed_running},
 };
@@ -21,6 +21,14 @@ pub(crate) async fn observe(
   vm: &Vm,
   state: &SystemState,
 ) -> IoResult<(ObjPsStatusKind, Value)> {
+  let (actual, metadata, _) = observe_with_identity(vm, state).await?;
+  Ok((actual, metadata))
+}
+
+pub(crate) async fn observe_with_identity(
+  vm: &Vm,
+  state: &SystemState,
+) -> IoResult<(ObjPsStatusKind, Value, VmRuntimeIdentity)> {
   let processes =
     ProcessDb::runtime_observations(&vm.spec.vm_key, &state.inner.pool).await?;
   if processes.iter().any(|process| {
@@ -34,10 +42,6 @@ pub(crate) async fn observe(
   }
   let listed = ensure_auxiliary_stopped(vm, state).await?;
   let name = format!("{}.v", vm.spec.vm_key);
-  let processes = processes
-    .iter()
-    .filter(|process| process.name == name)
-    .collect::<Vec<_>>();
   let runtime = super::lifecycle::inspect_runtime(vm, state).await?;
   if listed.as_ref() != runtime.as_ref().and_then(|runtime| runtime.id.as_ref())
   {
@@ -45,7 +49,9 @@ pub(crate) async fn observe(
   }
   let Some(runtime) = runtime else {
     // A mutable-name miss must not hide an immutable runtime that was renamed.
-    for process in processes {
+    let mut missing = std::collections::HashMap::new();
+    for process in processes.into_iter().filter(|process| process.name == name)
+    {
       match state
         .inner
         .docker_api
@@ -55,7 +61,9 @@ pub(crate) async fn observe(
         Err(bollard_next::errors::Error::DockerResponseServerError {
           status_code: 404,
           ..
-        }) => {}
+        }) => {
+          missing.insert(process.key, (process.created_at, process.updated_at));
+        }
         Ok(_) => {
           return Err(conflict(
             "An owned runtime still exists under a different name",
@@ -71,6 +79,7 @@ pub(crate) async fn observe(
     return Ok((
       ObjPsStatusKind::Stop,
       json!({"Runtime": "absent", "ContainerId": null, "Specification": null, "StartedAt": null}),
+      VmRuntimeIdentity::Absent(missing),
     ));
   };
   let generation = super::runtime_generation(&runtime).ok_or_else(|| {
@@ -125,6 +134,7 @@ pub(crate) async fn observe(
       "AcceptedGenerationObserved": generation == vm.spec.key,
       "StartedAt": runtime.state.as_ref().and_then(|state| state.started_at.clone()),
     }),
+    VmRuntimeIdentity::Present(id),
   ))
 }
 

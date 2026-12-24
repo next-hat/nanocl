@@ -372,6 +372,8 @@ pub(crate) async fn recover_one(
       Some(note),
       metadata,
     );
+    drop(lease);
+    super::retry_pending_readiness(&candidate.resource_key, state);
   }
   Ok(finished)
 }

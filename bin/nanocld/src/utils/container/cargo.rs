@@ -76,6 +76,7 @@ pub(crate) use init::{fail_next_init_wait, pause_next_init_start};
 
 pub(crate) use observation::{
   listed_cargo_ids, reconciliation_owns_cargo_health, reduce_runtime_readiness,
+  retry_pending_readiness,
 };
 pub use readiness::has_container_healthcheck;
 pub(crate) use readiness::{

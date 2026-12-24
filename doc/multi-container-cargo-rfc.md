@@ -344,8 +344,11 @@ Process rows for this Cargo, including rows beyond the default API page.
 A lifecycle request can reserve mutation admission while a readiness
 check finishes. As with VMs, it waits up to 30 seconds. Local requests and
 delegated node requests return HTTP 504 if that wait expires before the
-worker starts. A competing mutation still gets HTTP 409. Inventory skips
-busy Cargoes and checks again on a later pass.
+worker starts. A competing mutation still gets HTTP 409. Secret refresh
+queues behind earlier mutations so it can observe an explicit stop. Once
+it holds admission, the same 30-second limit applies. A timeout releases
+admission and reports a refresh error without starting an update.
+Inventory skips busy Cargoes and checks again on a later pass.
 
 Docker events for a busy Cargo share one waiting readiness check. The
 daemon keeps distinct container IDs and records whether a removal needs
@@ -368,7 +371,10 @@ again even if inventory has no sample for that ID. A change to a known
 operation or status version invalidates the saved request. If the first
 operation lookup failed, the request has no owner to compare. It can
 trigger a fresh check of a completed successor even without an inventory
-mismatch. No retry reuses an earlier readiness result.
+mismatch. If the operation is still pending when the lookup succeeds, the
+daemon saves the request against that operation. Completion or recovery
+tries the check after releasing the lifecycle lock. A busy lock leaves it
+for the next event or scan. No retry reuses an earlier readiness result.
 
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
@@ -455,8 +461,10 @@ If a readiness check or lifecycle request holds the local lock at startup,
 adoption defers immediately so other workloads can recover. The inventory
 worker retries on its existing backoff. It retains the original container IDs
 in memory and uses fresh inspections and a filtered Docker list to check
-the complete set again. A list timeout after five seconds leaves the work
-pending. A new generation cancels that adoption attempt. The same lifecycle
+the complete set again. If a Process row is missing, the worker inspects
+that immutable ID. A live container can restore the row for the next scan.
+A confirmed removal or a new generation cancels adoption. An unavailable
+inspection or a five-second list timeout leaves it pending. The same lifecycle
 and database ownership checks apply on every attempt. Stop or delete intent,
 a transitional status, or an accepted operation prevents adoption and ends
 the retry. Completing an operation leaves its identity on the incarnation,

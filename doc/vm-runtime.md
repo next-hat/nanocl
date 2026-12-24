@@ -97,9 +97,14 @@ the canonical observation for this check. If an auxiliary is still running
 or unavailable, or a generation conflicts, the daemon defers the change.
 For older VMs without an operation record, only the sole registered node
 can infer runtime absence.
-The final transaction rechecks the canonical Process identity and records
-the status change and its lifecycle event together. The daemon leaves pending
-operations to recovery and never replays a guest command to repair status.
+
+If Process cleanup fails, the daemon still checks the canonical name and
+every recorded canonical ID. Each retained ID must return Docker 404 before
+the daemon can confirm absence. The final transaction rejects a new
+attachment, a change in ownership or a newer version of a retained row.
+It records the status change and its lifecycle event together. The daemon
+leaves pending operations to recovery and never replays a guest command
+to repair status.
 
 ### Interrupted operations and automatic recovery
 

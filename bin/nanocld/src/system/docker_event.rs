@@ -25,7 +25,7 @@ use nanocl_stubs::system::{
 use crate::{
   models::{
     CargoDb, CargoReadinessTrigger, ObjPsStatusDb, ProcessDb, SystemState,
-    VmDb, VmLifecycleObservationGuard,
+    VmDb, VmLifecycleObservationGuard, VmRuntimeIdentity,
   },
   repositories::generic::*,
   utils::{
@@ -222,7 +222,7 @@ async fn handle_vm_runtime_exit(
   VmDb::observe_runtime_status(
     target,
     ObjPsStatusKind::Fail,
-    Some(id.to_owned()),
+    VmRuntimeIdentity::Present(id.to_owned()),
     vec![event],
     guard,
     state,
@@ -269,7 +269,7 @@ async fn handle_vm_runtime_start(
   VmDb::observe_runtime_status(
     target,
     ObjPsStatusKind::Start,
-    Some(id.to_owned()),
+    VmRuntimeIdentity::Present(id.to_owned()),
     vec![event],
     guard,
     state,
