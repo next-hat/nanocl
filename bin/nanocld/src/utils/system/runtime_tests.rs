@@ -3010,6 +3010,77 @@ async fn vm_start_updates_the_run_restored_from_a_missing_process() {
 }
 
 #[ntex::test]
+async fn vm_restoration_retries_once_and_preserves_a_second_conflict() {
+  for twice in [false, true] {
+    let f = Fixture::new().await;
+    let (key, id) = f.vm().await;
+    let pool = &f.state.inner.pool;
+    f.set_status(&key, "start", "fail", "start").await;
+    let failed = f.status(&key).await;
+    ProcessDb::del_by_pk(&id, pool).await.unwrap();
+
+    let latest = "2026-01-01T00:00:05Z";
+    let advance = async |started: &str, competing_write: Option<u32>| {
+      if let Some(count) = competing_write {
+        f.update_restart_count(&id, count).await;
+      }
+      let mut docker = f.docker.lock().unwrap();
+      docker.containers.get_mut(&id).unwrap()["State"]["StartedAt"] =
+        json!(started);
+    };
+    // The name lookup restores run one. Change the Process while Docker
+    // is confirming run two. Only a fresh inspection can see run three.
+    f.during_inspections(
+      &format!("{key}.v"),
+      2,
+      async {
+        let result = refresh_process_observations(&f.state).await;
+        if twice {
+          let error = result.unwrap_err();
+          assert_eq!(error.inner.kind(), std::io::ErrorKind::WouldBlock);
+          assert!(
+            error
+              .to_string()
+              .contains("changed again during restoration")
+          );
+        } else {
+          result?;
+        }
+        Ok(())
+      },
+      [
+        advance("2026-01-01T00:00:03Z", Some(1)),
+        advance(latest, twice.then_some(2)),
+      ],
+    )
+    .await;
+    let path = format!("/containers/{key}.v/json");
+    assert_eq!(
+      f.docker
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|req| req.ends_with(&path))
+        .count(),
+      3
+    );
+    if twice {
+      let competing = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+      assert_eq!(competing.data["RestartCount"], 2);
+      assert_eq!(competing.data["State"]["StartedAt"], "2026-01-01T00:00:01Z");
+      assert_eq!(f.status(&key).await, failed);
+      refresh_process_observations(&f.state).await.unwrap();
+    }
+    let stored = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+    assert_eq!(stored.data["State"]["StartedAt"], latest);
+    assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+    assert_eq!(f.events().await.iter().filter(|a| *a == "start").count(), 1);
+    f.cleanup().await;
+  }
+}
+
+#[ntex::test]
 async fn vm_start_during_confirmation_defers_a_stop_or_abandoned_restart() {
   let f = Fixture::new().await;
   let (key, id) = f.vm().await;

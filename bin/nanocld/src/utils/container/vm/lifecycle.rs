@@ -257,6 +257,8 @@ pub(crate) async fn inspect_status_runtime(
   vm: &Vm,
   state: &SystemState,
 ) -> IoResult<Option<ContainerInspectResponse>> {
+  use crate::models::ProcessObservationUpdate;
+
   let Some((runtime, current)) = inspect_local(vm, state).await? else {
     return Ok(None);
   };
@@ -265,7 +267,7 @@ pub(crate) async fn inspect_status_runtime(
   }
   let id = super::owned_runtime_id(vm, &runtime)?;
   let pending = &state.inner.pending_observations.process_sync;
-  let row = match ProcessDb::read_by_pk(&id, &state.inner.pool).await {
+  let mut row = match ProcessDb::read_by_pk(&id, &state.inner.pool).await {
     Ok(row) => row,
     Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
       if crate::utils::system::insert_process_observation(
@@ -284,32 +286,45 @@ pub(crate) async fn inspect_status_runtime(
     }
     Err(error) => return Err(error),
   };
-  if row.node_name != state.inner.config.hostname
-    || row.kind != "vm"
-    || row.kind_key != vm.spec.vm_key
-    || row.name != format!("{}.v", vm.spec.vm_key)
-  {
-    return Err(conflict("Conflicting VM Process owner"));
+  let created_at = row.created_at;
+  for attempt in 0..2 {
+    if attempt == 1 {
+      // Reinspect after the competing write. Never replay a rejected
+      // sample or reinsert a row that was deleted during confirmation.
+      row = ProcessDb::read_by_pk(&id, &state.inner.pool).await?;
+    }
+    if row.node_name != state.inner.config.hostname
+      || row.kind != "vm"
+      || row.kind_key != vm.spec.vm_key
+      || row.name != format!("{}.v", vm.spec.vm_key)
+      || row.created_at != created_at
+    {
+      return Err(conflict("Conflicting VM Process owner"));
+    }
+    let Some((confirmed, current)) = inspect_local(vm, state).await? else {
+      return Err(conflict(
+        "VM runtime disappeared while refreshing its Process",
+      ));
+    };
+    if confirmed.id != runtime.id {
+      return Err(conflict("VM runtime changed while restoring its Process"));
+    }
+    match crate::utils::system::update_process_observation(
+      &row, &row.name, &confirmed, state,
+    )
+    .await?
+    {
+      ProcessObservationUpdate::Stored => {
+        pending.store(true, std::sync::atomic::Ordering::Relaxed);
+      }
+      // Even a sample matching the original snapshot needs the same
+      // run in the Process read after the Docker response.
+      ProcessObservationUpdate::MatchesSnapshot if current => {}
+      _ => continue,
+    }
+    return Ok(Some(confirmed));
   }
-  // A start may have arrived while there was no row to refresh. Check
-  // after insertion or after taking the snapshot used for a conditional update.
-  let Some(confirmed) = inspect_runtime(vm, state).await? else {
-    return Err(conflict(
-      "VM runtime disappeared while refreshing its Process",
-    ));
-  };
-  if confirmed.id != runtime.id {
-    return Err(conflict("VM runtime changed while restoring its Process"));
-  }
-  if crate::utils::system::update_process_observation(
-    &row, &row.name, &confirmed, state,
-  )
-  .await?
-    == crate::models::ProcessObservationUpdate::Stored
-  {
-    pending.store(true, std::sync::atomic::Ordering::Relaxed);
-  }
-  Ok(Some(confirmed))
+  Err(conflict("VM Process changed again during restoration"))
 }
 
 async fn inspect_local(

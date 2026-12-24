@@ -104,7 +104,10 @@ concurrent update, the event handler rereads the row and inspects Docker
 again once. A guarded check can restore a missing Process after verifying
 the local owner and generation. It takes the stored row as its new
 snapshot and checks Docker again so a restart during restoration can
-update the row without overwriting a concurrent observation.
+update the row without overwriting a concurrent observation. If a
+concurrent update wins, restoration retries once with a fresh row and
+Docker inspection. A second conflict preserves the competing write and
+leaves the aggregate status for a later check.
 
 For a present runtime, the status transaction requires a canonical row
 with the confirmed Docker `StartedAt` and `Running` values. A probe update
