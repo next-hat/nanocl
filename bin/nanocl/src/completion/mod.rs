@@ -27,18 +27,17 @@ pub fn complete_env() {
     .ok()
     .and_then(|index| index.parse().ok());
   let args = preceding_args(&args, cursor);
-  CompleteEnv::with_factory(|| command::command_for(&args)).complete();
+  CompleteEnv::with_factory(|| command::command_for(args)).complete();
 }
 
 /// Shells put the command line after `--`. Only words before the cursor may
 /// select the connection or the object for dependent completions.
-fn preceding_args(args: &[OsString], cursor: Option<usize>) -> Vec<OsString> {
-  let Some(start) = args.iter().position(|arg| arg == "--") else {
-    return Vec::new();
+fn preceding_args(args: &[OsString], cursor: Option<usize>) -> &[OsString] {
+  let Some((_, words)) = args.split_once(|arg| arg == "--") else {
+    return &[];
   };
-  let words = &args[start + 1..];
   let cursor = cursor.unwrap_or_else(|| words.len().saturating_sub(1));
-  words[..cursor.min(words.len())].to_vec()
+  &words[..cursor.min(words.len())]
 }
 
 fn partial_matches(args: &[OsString]) -> Option<ArgMatches> {
@@ -192,6 +191,9 @@ mod tests {
       words(&["nanocl", "cargo", "inspect"])
     );
     assert!(preceding_args(&words(&["nanocl"]), None).is_empty());
+    assert!(preceding_args(&words(&["nanocl", "--"]), None).is_empty());
+    let exec = words(&["nanocl", "--", "nanocl", "exec", "--", "cmd"]);
+    assert_eq!(preceding_args(&exec, Some(99)), &exec[2..]);
     assert_eq!(
       preceding_args(
         &words(&["nanocl", "--", "nanocl", "context", "use", ""]),

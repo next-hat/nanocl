@@ -24,6 +24,6 @@ pub async fn create_namespace(
   _request_state: (),
   payload: web::types::Json<NamespacePartial>,
 ) -> HttpResult<web::HttpResponse> {
-  let item = NamespaceDb::create_obj(&payload, &state).await?;
+  let item = NamespaceDb::create_obj(&payload, state).await?;
   Ok(web::HttpResponse::Created().json(&item))
 }

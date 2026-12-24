@@ -42,6 +42,6 @@ pub async fn create_secret(
     }
     _ => {}
   }
-  let secret = SecretDb::create_obj(&payload, &state).await?;
+  let secret = SecretDb::create_obj(&payload, state).await?;
   Ok(web::HttpResponse::Created().json(&secret))
 }

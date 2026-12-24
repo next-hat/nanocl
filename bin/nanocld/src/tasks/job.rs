@@ -80,6 +80,7 @@ async fn rejected(guard: &OperationGuard, state: &SystemState) {
 
 /// Persist acceptance before dispatch. The detached owner survives request
 /// cancellation; its file remains held for the entire execution.
+#[cfg(test)]
 pub(crate) async fn start(key: &str, state: &SystemState) -> HttpResult<()> {
   start_if_incarnation(key, None, state).await
 }

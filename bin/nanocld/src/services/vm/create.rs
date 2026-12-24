@@ -36,6 +36,6 @@ pub async fn create_vm(
     spec: payload.into_inner(),
     version: path.into_inner(),
   };
-  let vm = VmDb::create_obj(&obj, &state).await?;
+  let vm = VmDb::create_obj(&obj, state).await?;
   Ok(web::HttpResponse::Ok().json(&vm))
 }

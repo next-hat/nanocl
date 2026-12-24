@@ -27,6 +27,6 @@ pub async fn list_cargo(
   qs: web::types::Query<GenericListQueryNsp>,
 ) -> HttpResult<web::HttpResponse> {
   let query = utils::query_string::parse_qs_nsp_filter(&qs)?;
-  let cargoes = CargoDb::list(&query, &state).await?;
+  let cargoes = CargoDb::list(&query, state).await?;
   Ok(web::HttpResponse::Ok().json(&cargoes))
 }

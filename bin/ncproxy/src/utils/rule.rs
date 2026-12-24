@@ -757,26 +757,21 @@ pub async fn get_network_addr(
 
 // Generate the hsts config
 pub async fn gen_hsts_config(hsts: Option<Hsts>) -> Option<HstsConfig> {
-  let config = if let Some(opt) = hsts {
-    match opt {
-      Hsts::Recommended => HstsConfig {
-        max_age: 31536000,
-        always: true,
-        preload: false,
-        include_sub_domains: false,
-      },
-      Hsts::Strict => HstsConfig {
-        max_age: 63072000,
-        always: true,
-        preload: true,
-        include_sub_domains: true,
-      },
-      Hsts::Config(hsts_config) => hsts_config,
-    }
-  } else {
-    return None;
-  };
-  Some(config)
+  Some(match hsts? {
+    Hsts::Recommended => HstsConfig {
+      max_age: 31536000,
+      always: true,
+      preload: false,
+      include_sub_domains: false,
+    },
+    Hsts::Strict => HstsConfig {
+      max_age: 63072000,
+      always: true,
+      preload: true,
+      include_sub_domains: true,
+    },
+    Hsts::Config(hsts_config) => hsts_config,
+  })
 }
 
 fn tls_leaf_certificate(pem: &str) -> IoResult<openssl::x509::X509> {

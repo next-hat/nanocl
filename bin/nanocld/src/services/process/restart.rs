@@ -40,7 +40,7 @@ pub async fn restart_processes(
   } else if kind == ProcessKind::Cargo {
     Some(crate::tasks::cargo::restart_operation(&key, state).await?)
   } else {
-    utils::container::process::restart_instances(&key, &kind, &state).await?;
+    utils::container::process::restart_instances(&key, &kind, state).await?;
     None
   };
   let mut response = web::HttpResponse::Accepted();
