@@ -117,15 +117,17 @@ impl NanocldClient {
   }
 
   pub fn connect_to(opts: &ConnectOpts) -> IoResult<Self> {
-    let url = opts.url.clone();
-    let version = opts.version.clone();
-    match url {
+    let version = opts
+      .version
+      .clone()
+      .unwrap_or_else(|| format!("v{NANOCLD_DEFAULT_VERSION}"));
+    match opts.url.as_str() {
       url if url.starts_with("http://") || url.starts_with("https://") => {
         Ok(NanocldClient {
           url: url.to_owned(),
           ssl: opts.ssl.clone(),
           unix_socket: None,
-          version: version.unwrap_or(format!("v{NANOCLD_DEFAULT_VERSION}")),
+          version,
         })
       }
       url if url.starts_with("unix://") => {
@@ -134,10 +136,10 @@ impl NanocldClient {
           ssl: None,
           url: "http://localhost".to_owned(),
           unix_socket: Some(path.to_owned()),
-          version: version.unwrap_or(format!("v{NANOCLD_DEFAULT_VERSION}")),
+          version,
         })
       }
-      _ => Err(IoError::invalid_data("Invalid url", &url)),
+      url => Err(IoError::invalid_data("Invalid url", url)),
     }
   }
 
@@ -190,12 +192,8 @@ impl NanocldClient {
     &self,
     err: ntex::error::Error<ntex::client::error::ClientError>,
   ) -> HttpClientError {
-    let url = if let Some(url) = &self.unix_socket {
-      url
-    } else {
-      &self.url
-    };
-    HttpClientError::IoError(*err.map_err_context(|| url.to_owned()))
+    let url = self.unix_socket.as_deref().unwrap_or(&self.url);
+    HttpClientError::IoError(*err.map_err_context(|| url))
   }
 
   pub(crate) fn gen_url(&self, url: &str) -> String {
@@ -548,6 +546,51 @@ mod tests {
   use serde_json::{Value, json};
 
   use super::*;
+
+  #[test]
+  fn transport_errors_keep_the_endpoint_and_error_kind() {
+    use std::io::ErrorKind;
+
+    use ntex::client::error::{ClientError, ConnectError};
+
+    for (url, endpoint) in [
+      ("unix:///run/custom.sock", "/run/custom.sock"),
+      ("http://daemon.test", "http://daemon.test"),
+      ("https://daemon.test", "https://daemon.test"),
+    ] {
+      let client = NanocldClient::connect_to(&ConnectOpts {
+        url: url.into(),
+        version: Some("v0.18".into()),
+        ssl: None,
+      })
+      .unwrap();
+      assert_eq!(client.version, "v0.18");
+      for (err, kind) in [
+        (ClientError::Timeout, ErrorKind::TimedOut),
+        (
+          ClientError::Connect(ConnectError::Disconnected(None)),
+          ErrorKind::ConnectionAborted,
+        ),
+        (
+          ClientError::Connect(ConnectError::NoRecords),
+          ErrorKind::ConnectionRefused,
+        ),
+      ] {
+        let HttpClientError::IoError(error) = client.send_error(err.into())
+        else {
+          panic!("expected an I/O error");
+        };
+        assert_eq!(error.context(), Some(endpoint));
+        assert_eq!(error.into_inner().kind(), kind);
+      }
+    }
+
+    let result = NanocldClient::connect_to(&ConnectOpts {
+      url: "ftp://daemon.test".into(),
+      ..Default::default()
+    });
+    assert!(matches!(result, Err(err) if err.context() == Some("Invalid url")));
+  }
 
   #[ntex::test]
   async fn unix_request_builders_keep_socket_and_api_version_separate() {
