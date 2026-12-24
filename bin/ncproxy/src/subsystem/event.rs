@@ -330,7 +330,8 @@ async fn consume_events<S, E, H, HF, R, RF, LF>(
     // Poll the retained timer first so a busy event stream cannot postpone it.
     let marker = match select(&mut retry, stream.next()).await {
       // Read before rebuilding so a concurrent change remains observable.
-      // Bound the entire read while live events and recovery are waiting.
+      // Only the read has this deadline. Let the rebuild finish before
+      // handling queued events to avoid interrupting an nginx reload.
       Either::Left(_) => match timeout(HISTORY_TIMEOUT, latest()).await {
         Ok(Ok(event)) => {
           let key = event.map(|event| event.key);
@@ -342,11 +343,11 @@ async fn consume_events<S, E, H, HF, R, RF, LF>(
         }
         Ok(Err(err)) => {
           log::warn!("event::loop: inventory lookup failed: {err}");
-          None
+          last_seen
         }
         Err(()) => {
           log::warn!("event::loop: inventory lookup timed out");
-          None
+          last_seen
         }
       },
       Either::Right((Some(Ok(event)), _))
@@ -542,7 +543,7 @@ mod tests {
     let mut attempts = Vec::new();
     let step = std::cell::Cell::new(0);
     ntex::time::timeout(
-      Duration::from_secs(2),
+      Duration::from_secs(5),
       consume_events(
         stream,
         |_| futures::future::ready(Err(IoError::other("Stream", "unexpected"))),
@@ -554,10 +555,10 @@ mod tests {
             Ok(())
           })
         },
-        || {
+        || async {
           // Hold history steady if the timer wins before both live events.
           if step.get() == 2 && delivered.get() < 2 {
-            return futures::future::ready(Ok(None));
+            return Ok(None);
           }
           let next = step.get() + 1;
           step.set(next);
@@ -570,10 +571,14 @@ mod tests {
           if next >= 4 {
             event.key = "00000000-0000-0000-0000-000000000001".parse().unwrap();
           }
+          // A timeout triggers one fallback. The same marker then reappears.
           if next == 6 {
+            return futures::future::pending().await;
+          }
+          if next == 7 {
             events.close_channel();
           }
-          futures::future::ready(Ok((next >= 3).then_some(event)))
+          Ok((next >= 3).then_some(event))
         },
         Duration::from_millis(1),
         Duration::from_millis(4),
@@ -582,8 +587,8 @@ mod tests {
     )
     .await
     .unwrap();
-    // Bootstrap, live marker, missed marker and its retry.
-    assert_eq!(attempts, [1, 2, 4, 5]);
+    // Bootstrap, live marker, missed marker, its retry and one fallback.
+    assert_eq!(attempts, [1, 2, 4, 5, 6]);
   }
 
   #[ntex::test]

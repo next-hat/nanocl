@@ -400,8 +400,10 @@ After success, its existing timer checks the latest stored inventory event
 every five minutes. An unseen event triggers a refresh even if the live
 stream missed it. An unchanged or empty result skips the rebuild. If the
 history lookup fails or takes longer than one second, the controller
-refreshes directly. No additional inventory events or acknowledgements
-are written.
+refreshes directly and remembers the last event it processed. Seeing that
+event again skips a redundant rebuild. The deadline covers only the lookup.
+Queued events wait for any DNS update or nginx reload to finish. No
+additional inventory events or acknowledgements are written.
 
 Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck even if deleting the Process

@@ -177,7 +177,8 @@ async fn consume_events<S, E, R, RF, LF>(
     // stream cannot postpone recovery indefinitely.
     let marker = match select(&mut retry, stream.next()).await {
       // Read before rebuilding so a concurrent change remains observable.
-      // Bound the entire read while live events and recovery are waiting.
+      // Only the read has this deadline. Let the rebuild finish before
+      // handling queued events to avoid interrupting a DNS update.
       Either::Left(_) => match timeout(HISTORY_TIMEOUT, latest()).await {
         Ok(Ok(event)) => {
           let key = event.map(|event| event.key);
@@ -189,11 +190,11 @@ async fn consume_events<S, E, R, RF, LF>(
         }
         Ok(Err(err)) => {
           log::warn!("event::loop: inventory lookup failed: {err}");
-          None
+          last_seen
         }
         Err(()) => {
           log::warn!("event::loop: inventory lookup timed out");
-          None
+          last_seen
         }
       },
       Either::Right((Some(Ok(event)), _))
@@ -453,13 +454,13 @@ mod tests {
         || {
           let read = reads.get() + 1;
           reads.set(read);
-          // Keep the stream open for one more tick after the failed read.
+          // Replay the last known marker after the failed read.
           if read == 6 {
             end.close_channel();
           }
           let result = match read {
             1 | 2 => Ok(None),
-            3 | 4 => Ok(Some(state_sync_event())),
+            3 | 4 | 6 => Ok(Some(state_sync_event())),
             5 => Err(IoError::other("Inventory", "temporarily unavailable")),
             _ => Ok(None),
           };
