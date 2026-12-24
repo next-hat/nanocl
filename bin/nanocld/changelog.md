@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Notify controllers when Docker networks change or disappear so DNS rules
   can pick up new gateways and ncproxy can withdraw obsolete listeners
   even when no Process changed.
+- Include Secret writes in the next inventory notification so ncproxy can
+  recover missed certificate changes. Skip notifications when another
+  handler already removed the stale Job records.
 - After a daemon restart, mark an abandoned Cargo update as interrupted when
   the previous generation is intact and serving. Recovery leaves those containers
   running and preserves the requested specification for an explicit retry.

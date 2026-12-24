@@ -420,8 +420,19 @@ and ncdns pick up changes that are already present in the database. Adding,
 changing or deleting a Docker network snapshot also requests this notification.
 Even when no Process changes, ncdns can resolve a new gateway and ncproxy
 can withdraw listeners for a deleted network. Identical inspections and
-repeated deletions stay silent. If the notification fails, the pending flag
-stays set for the next scan.
+repeated deletions stay silent, including a stale Job cleanup that finds
+no remaining rows. If the notification fails, the pending flag stays set
+for the next scan.
+
+Secret creates, updates and deletions request the same notification before
+publishing their live events. The proxy resolves credentials by name, so
+this includes custom Secret kinds. Several writes before a scan share one
+notification. Both controllers can refresh once even when a Secret has no
+consumers. No additional polling of Secret data is needed. A proxy rebuild
+invalidates in-flight rule preparations and checks the rendered configuration
+and credential bytes before committing or reloading. If a failed Secret
+deletion left a withdrawal pending, the proxy first applies that withdrawal.
+It then resolves the rules once more in case it missed a recreation.
 
 Each controller still rebuilds on subscription and retries failed rebuilds.
 After success, its existing timer checks the latest stored inventory event
@@ -430,8 +441,8 @@ stream missed it. An unchanged or empty result skips the rebuild. If the
 history lookup fails or takes longer than one second, the controller
 refreshes directly and remembers the last event it processed. Seeing that
 event again skips a redundant rebuild. The deadline covers only the lookup.
-Queued events wait for any DNS update or nginx reload to finish. No
-additional inventory events or acknowledgements are written.
+Queued events wait for any DNS update or nginx reload to finish. The
+history check writes no inventory events or acknowledgements.
 
 Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck even if deleting the Process

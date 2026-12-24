@@ -1200,12 +1200,14 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
         "node_name",
         GenericClause::Eq(state.inner.config.hostname.clone()),
       );
-    match ProcessDb::del_by(&filter, &state.inner.pool).await {
-      Ok(_) => inventory.changed = true,
-      Err(error) => {
-        inventory.failure.get_or_insert(error);
-      }
-    }
+    let removed = run_query_owned(&state.inner.pool, (), move |conn| {
+      let count = ProcessDb::gen_del_query(&filter)
+        .execute(conn)
+        .map_err(ProcessDb::map_err)?;
+      Ok(count != 0)
+    })
+    .await;
+    inventory.record_removal("stale Jobs", removed);
   }
   let result = inventory.finish(state).await;
   log::info!("system::sync_processes: done");

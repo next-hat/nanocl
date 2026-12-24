@@ -1057,6 +1057,77 @@ async fn an_inspection_error_does_not_hide_a_verified_removal() {
   f.cleanup().await;
 }
 
+#[ntex::test]
+async fn secret_mutations_notify_inventory_without_live_secret_events() {
+  use nanocl_stubs::secret::{SecretPartial, SecretUpdate};
+
+  use crate::{
+    models::SecretDb,
+    objects::generic::{ObjDelByPk, ObjPatchByPk},
+  };
+
+  let f = Fixture::new().await;
+  let name = &f.state.inner.config.hostname;
+  let check = async |expected| {
+    for _ in 0..2 {
+      refresh_process_observations(&f.state).await.unwrap();
+      assert_eq!(f.inventory_updates().await, expected);
+    }
+  };
+  // Call the storage hooks directly, omitting the live Secret events.
+  let secret = SecretPartial {
+    name: name.clone(),
+    kind: "nanocl.io/tls".into(),
+    immutable: false,
+    data: json!({"Certificate": "initial", "CertificateKey": "key"}),
+    metadata: None,
+  };
+  SecretDb::fn_create_obj(&secret, &f.state).await.unwrap();
+  check(1).await;
+  for cert in ["rotated", "replacement"] {
+    let update = SecretUpdate {
+      data: json!({"Certificate": cert, "CertificateKey": "key"}),
+      metadata: None,
+    };
+    SecretDb::fn_patch_obj_by_pk(name, &update, &f.state)
+      .await
+      .unwrap();
+  }
+  check(2).await;
+  SecretDb::fn_del_obj_by_pk(name, &(), &f.state)
+    .await
+    .unwrap();
+  check(3).await;
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn stale_job_cleanup_notifies_only_for_rows_it_removes() {
+  let f = Fixture::new().await;
+  let id = format!("{}-job", f.state.inner.config.hostname);
+  for concurrent_delete in [true, false] {
+    f.add(&id, "job", &id, &id, json!({})).await;
+    f.docker.lock().unwrap().containers.clear();
+    if concurrent_delete {
+      // The row was present at the start of the scan, but a destroy
+      // handler removed it while Docker was returning the container list.
+      f.during_inspection("containers", 1, sync_processes(&f.state), async {
+        ProcessDb::del_by_pk(&id, &f.state.inner.pool)
+          .await
+          .unwrap();
+      })
+      .await;
+      assert!(f.events().await.is_empty());
+    } else {
+      sync_processes(&f.state).await.unwrap();
+      sync_processes(&f.state).await.unwrap();
+      assert_eq!(f.events().await, ["update"]);
+    }
+    assert!(local_processes(&f.state).await.unwrap().is_empty());
+  }
+  f.cleanup().await;
+}
+
 async fn check_network_removal(event: bool) {
   use crate::utils::container::network::{reconcile_networks, refresh_network};
   let f = Fixture::new().await;

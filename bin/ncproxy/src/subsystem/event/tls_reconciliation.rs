@@ -861,6 +861,67 @@ async fn declaration_churn_leaves_an_interrupted_refresh_pending() {
 }
 
 #[ntex::test]
+async fn inventory_recovers_a_missed_rotation_during_rule_preparation() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  let rule = declaration(Some("origin"));
+  fixture.secret(&fixture.issue_certificate());
+  nginx::add_rule("routing", &rule, state).await.unwrap();
+
+  // Hold a PUT after it reads the old credentials. Only the inventory
+  // rebuild learns about the rotation, never the live Secret handler.
+  let (captured, release) = fixture.pause_secret();
+  let next = fixture.issue_certificate();
+  let recover = async {
+    captured.await.unwrap();
+    fixture.secret(&next);
+    reconcile(state, &fixture.pending).await.unwrap();
+    assert_eq!(fixture.active_cert(), next["Certificate"].as_str().unwrap());
+    release.send(()).unwrap();
+  };
+  let (proposal, ()) = ntex::time::timeout(
+    Duration::from_secs(8),
+    futures::future::join(nginx::add_rule("routing", &rule, state), recover),
+  )
+  .await
+  .unwrap();
+  proposal.unwrap();
+  assert_eq!(fixture.active_cert(), next["Certificate"].as_str().unwrap());
+}
+
+#[ntex::test]
+async fn inventory_rechecks_a_missed_recreation_after_a_failed_destroy() {
+  let fixture = Fixture::new().await;
+  let state = &fixture.state;
+  fixture.secret(&fixture.issue_certificate());
+  nginx::add_rule("routing", &declaration(Some("origin")), state)
+    .await
+    .unwrap();
+  let valid = fixture.site();
+  let sibling = fixture.daemon.lock().unwrap().replies[OTHER].1.clone();
+  fixture.reply(
+    OTHER,
+    StatusCode::SERVICE_UNAVAILABLE,
+    json!({"msg":"retry"}),
+  );
+  fixture.reply(SECRET, StatusCode::NOT_FOUND, json!({"msg":"deleted"}));
+  assert!(
+    fixture
+      .handle(&event(NativeEventAction::Destroy, "origin"))
+      .await
+      .is_err()
+  );
+  assert_closed(&fixture.site(), "/private");
+
+  let next = fixture.issue_certificate();
+  fixture.secret(&next);
+  fixture.reply(OTHER, StatusCode::OK, sibling);
+  reconcile(state, &fixture.pending).await.unwrap();
+  assert_eq!(fixture.site(), valid);
+  assert_eq!(fixture.active_cert(), next["Certificate"].as_str().unwrap());
+}
+
+#[ntex::test]
 async fn stale_preparation_cannot_restore_previous_secret_or_removed_rule() {
   let fixture = Fixture::new().await;
   let state = &fixture.state;
