@@ -404,18 +404,14 @@ mod tests {
 
   #[ntex::test]
   async fn quiet_stream_checks_inventory_without_rebuilding_unchanged_rules() {
-    let (release, released) = futures::channel::oneshot::channel::<()>();
-    let mut release = Some(release);
+    let (end, stream) =
+      futures::channel::mpsc::unbounded::<Result<Event, IoError>>();
     let mut attempts = Vec::new();
     let reads = std::cell::Cell::new(0);
-    let stream = futures::stream::once(async {
-      released.await.unwrap();
-      Err::<Event, _>(IoError::other("Stream", "done"))
-    });
     ntex::time::timeout(
       Duration::from_secs(2),
       consume_events(
-        Box::pin(stream),
+        stream,
         || {
           attempts.push(reads.get());
           futures::future::ready(Ok(()))
@@ -423,13 +419,15 @@ mod tests {
         || {
           let read = reads.get() + 1;
           reads.set(read);
+          // Keep the stream open for one more tick after the failed read.
+          if read == 6 {
+            end.close_channel();
+          }
           let result = match read {
             1 | 2 => Ok(None),
             3 | 4 => Ok(Some(state_sync_event())),
-            _ => {
-              release.take().unwrap().send(()).unwrap();
-              Err(IoError::other("Inventory", "temporarily unavailable"))
-            }
+            5 => Err(IoError::other("Inventory", "temporarily unavailable")),
+            _ => Ok(None),
           };
           futures::future::ready(result)
         },

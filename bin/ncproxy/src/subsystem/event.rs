@@ -530,41 +530,45 @@ mod tests {
 
   #[ntex::test]
   async fn an_open_stream_recovers_a_missed_inventory_once() {
-    let (release, released) = futures::channel::oneshot::channel::<()>();
-    let mut release = Some(release);
+    let (events, stream) =
+      futures::channel::mpsc::unbounded::<Result<Event, IoError>>();
+    let delivered = std::cell::Cell::new(0);
+    let stream = stream.inspect(|_| delivered.set(delivered.get() + 1));
     let mut attempts = Vec::new();
-    let reads = std::cell::Cell::new(0);
-    // The first marker is delivered twice. The second is only in the store.
-    let stream =
-      futures::stream::iter([Ok(state_sync_event()), Ok(state_sync_event())])
-        .chain(futures::stream::once(async {
-          released.await.unwrap();
-          Err(IoError::other("Stream", "done"))
-        }));
+    let step = std::cell::Cell::new(0);
     ntex::time::timeout(
       Duration::from_secs(2),
       consume_events(
-        Box::pin(stream),
+        stream,
         |_| futures::future::ready(Err(IoError::other("Stream", "unexpected"))),
         || {
-          attempts.push(reads.get());
-          futures::future::ready(if reads.get() == 3 {
+          attempts.push(step.get());
+          futures::future::ready(if step.get() == 4 {
             Err(IoError::other("Recovery", "temporarily unavailable"))
           } else {
             Ok(())
           })
         },
         || {
-          let read = reads.get() + 1;
-          reads.set(read);
+          // Hold history steady if the timer wins before both live events.
+          if step.get() == 2 && delivered.get() < 2 {
+            return futures::future::ready(Ok(None));
+          }
+          let next = step.get() + 1;
+          step.set(next);
+          if next == 2 {
+            for _ in 0..2 {
+              events.unbounded_send(Ok(state_sync_event())).unwrap();
+            }
+          }
           let mut event = state_sync_event();
-          if read >= 3 {
+          if next >= 4 {
             event.key = "00000000-0000-0000-0000-000000000001".parse().unwrap();
           }
-          if read == 5 {
-            release.take().unwrap().send(()).unwrap();
+          if next == 6 {
+            events.close_channel();
           }
-          futures::future::ready(Ok((read != 1).then_some(event)))
+          futures::future::ready(Ok((next >= 3).then_some(event)))
         },
         Duration::from_millis(1),
         Duration::from_millis(4),
@@ -574,7 +578,7 @@ mod tests {
     .await
     .unwrap();
     // Bootstrap, live marker, missed marker and its retry.
-    assert_eq!(attempts, [1, 1, 3, 4]);
+    assert_eq!(attempts, [1, 2, 4, 5]);
   }
 
   #[ntex::test]
