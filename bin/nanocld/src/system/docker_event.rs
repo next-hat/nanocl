@@ -434,7 +434,7 @@ async fn reduce_cargo_runtime_readiness(
             events.ids.insert(id.to_owned());
           }
         } else {
-          events.destroyed = true;
+          events.requires_scan = true;
         }
         if queued {
           return Ok(None);
@@ -464,7 +464,7 @@ async fn reduce_cargo_runtime_readiness(
     }
   };
   let source = trigger_id.map_or(
-    CargoReadinessTrigger::Scan,
+    CargoReadinessTrigger::Destroy,
     CargoReadinessTrigger::Container,
   );
   cargo::reduce_runtime_readiness(kind_key, source, trigger, state, guard).await

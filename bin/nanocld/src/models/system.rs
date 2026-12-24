@@ -8,15 +8,14 @@ use ntex::rt;
 
 use nanocl_stubs::{config::DaemonConfig, system::Event};
 
-use super::{Pool, RawEventEmitter, TaskManager};
+use super::{
+  CargoReadinessVersion, PendingCargoLookup, Pool, RawEventEmitter, TaskManager,
+};
 
 /// Retry only the local trigger, never a cached readiness decision.
 pub(crate) struct PendingCargoEvent {
   pub(crate) id: String,
-  pub(crate) incarnation: uuid::Uuid,
-  pub(crate) spec: uuid::Uuid,
-  pub(crate) operation: Option<uuid::Uuid>,
-  pub(crate) updated_at: chrono::NaiveDateTime,
+  pub(crate) version: CargoReadinessVersion,
 }
 
 type PendingCargoEvents = HashMap<String, Arc<PendingCargoEvent>>;
@@ -26,6 +25,7 @@ type PendingBootstraps = BTreeMap<String, HashSet<String>>;
 pub(crate) struct PendingObservations {
   pub(crate) process_sync: AtomicBool,
   cargo_events: Mutex<PendingCargoEvents>,
+  cargo_lookups: Mutex<BTreeMap<String, PendingCargoLookup>>,
   bootstraps: Mutex<PendingBootstraps>,
 }
 
@@ -36,6 +36,12 @@ impl PendingObservations {
       .bootstraps
       .lock()
       .unwrap_or_else(|error| error.into_inner())
+  }
+
+  pub(crate) fn cargo_lookups(
+    &self,
+  ) -> MutexGuard<'_, BTreeMap<String, PendingCargoLookup>> {
+    self.cargo_lookups.lock().unwrap_or_else(|e| e.into_inner())
   }
 
   pub(crate) fn cargo_events(&self) -> MutexGuard<'_, PendingCargoEvents> {

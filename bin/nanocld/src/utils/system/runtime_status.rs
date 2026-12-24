@@ -182,6 +182,13 @@ impl RuntimeInventory {
       Ok((cargoes, vms))
     })
     .await?;
+    // A previous event may have failed before it could identify its slot.
+    // Retry even if the cached status agrees or a destroy left no Process.
+    let mut checks = pending
+      .cargo_lookups()
+      .keys()
+      .cloned()
+      .collect::<std::collections::BTreeSet<_>>();
     for slots in cargoes.chunk_by(|a, b| a.0 == b.0) {
       let (key, actual, health, _) = &slots[0];
       // Keep retries whose attachment is still eligible, even if inspection
@@ -215,7 +222,12 @@ impl RuntimeInventory {
         }
         None => false,
       };
-      if mismatch && let Err(error) = reconcile_cargo(key, state).await {
+      if mismatch {
+        checks.insert(key.clone());
+      }
+    }
+    for key in checks {
+      if let Err(error) = reconcile_cargo(&key, state).await {
         log::warn!("Cargo inventory {key}: {error}");
         self.failure.get_or_insert(error);
       }

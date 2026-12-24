@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.
 - Coalesce Docker events for a busy Cargo into one waiting readiness check.
+  Preserve all candidate IDs and removals across failed database lookups.
   Let a Cargo lifecycle request wait for an in-flight check.
   Local and delegated requests return HTTP 504 if the wait expires.
   Competing mutations still return HTTP 409.

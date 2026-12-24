@@ -74,11 +74,31 @@ pub(crate) struct CargoLifecycleLock {
 #[derive(Default)]
 pub(crate) struct DeferredCargoEvents {
   pub ids: std::collections::BTreeSet<String>,
-  pub destroyed: bool,
+  pub requires_scan: bool,
+}
+
+/// Fence an observation against the exact lifecycle decision that it read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CargoReadinessVersion {
+  pub incarnation: uuid::Uuid,
+  pub spec: uuid::Uuid,
+  pub operation: Option<uuid::Uuid>,
+  pub updated_at: chrono::NaiveDateTime,
+}
+
+/// An unreadable row must not discard a batch or let a new, unverified
+/// event inherit the identity of an older one. At most one batch waits
+/// at each lookup. Revalidate each known owner before merging IDs.
+#[derive(Default)]
+pub(crate) struct PendingCargoLookup {
+  pub operation: Option<DeferredCargoEvents>,
+  pub cargo: Option<(Option<uuid::Uuid>, DeferredCargoEvents)>,
+  pub slots: Option<(CargoReadinessVersion, DeferredCargoEvents)>,
 }
 
 pub(crate) enum CargoReadinessTrigger<'a> {
   Scan,
+  Destroy,
   Container(&'a str),
   Deferred(DeferredCargoEvents),
 }

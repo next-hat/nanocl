@@ -21,8 +21,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::{
   models::{
     CargoDb, CargoObservationGuard, CargoReadinessObservation,
-    CargoReadinessTrigger, CargoReplicaDb, CargoReplicaProcessDb, OperationDb,
-    PendingCargoEvent, ProcessDb, SystemState,
+    CargoReadinessTrigger, CargoReadinessVersion, CargoReplicaDb,
+    CargoReplicaProcessDb, DeferredCargoEvents, OperationDb, PendingCargoEvent,
+    PendingCargoLookup, ProcessDb, SystemState,
   },
   repositories::{cargo_operation::pending_phase, generic::*},
   utils::container::cargo_compiler::{LABEL_CARGO_KEY, LABEL_KIND},
@@ -195,6 +196,55 @@ fn serving_process(
   Some(process)
 }
 
+impl CargoReadinessTrigger<'_> {
+  /// Only events carry work across a failed lookup. An ordinary scan
+  /// already gets another chance on the existing inventory cadence.
+  fn into_events(self) -> Option<DeferredCargoEvents> {
+    let mut events = DeferredCargoEvents::default();
+    match self {
+      Self::Scan => return None,
+      Self::Destroy => events.requires_scan = true,
+      Self::Container(id) => {
+        events.ids.insert(id.to_owned());
+      }
+      Self::Deferred(batch) => return Some(batch),
+    }
+    Some(events)
+  }
+
+  fn merge(self, mut prior: DeferredCargoEvents) -> Self {
+    match self {
+      // An inventory mismatch needs its own check even if every ID is stale.
+      Self::Scan | Self::Destroy => prior.requires_scan = true,
+      Self::Container(id) => {
+        prior.ids.insert(id.to_owned());
+      }
+      Self::Deferred(events) => {
+        prior.ids.extend(events.ids);
+        prior.requires_scan |= events.requires_scan;
+      }
+    }
+    Self::Deferred(prior)
+  }
+}
+
+fn readiness_timeout(_: tokio::time::error::Elapsed) -> IoError {
+  IoError::interrupted("Cargo readiness", "Runtime observation timed out")
+}
+
+impl PendingCargoLookup {
+  fn retain(self, key: &str, state: &SystemState) {
+    if self.operation.is_some() || self.cargo.is_some() || self.slots.is_some()
+    {
+      state
+        .inner
+        .pending_observations
+        .cargo_lookups()
+        .insert(key.to_owned(), self);
+    }
+  }
+}
+
 fn retain_trigger(
   key: &str,
   trigger: Option<PendingCargoEvent>,
@@ -214,8 +264,8 @@ fn retain_trigger(
 /// can use that sibling's persisted health to establish readiness.
 async fn observe_readiness(
   cargo: &Cargo,
-  incarnation: uuid::Uuid,
-  operation: Option<uuid::Uuid>,
+  version: CargoReadinessVersion,
+  slots: Vec<(CargoReplicaDb, CargoReplicaProcessDb)>,
   source: CargoReadinessTrigger<'_>,
   retry: &mut Option<PendingCargoEvent>,
   deadline: Instant,
@@ -237,35 +287,8 @@ async fn observe_readiness(
     .pending_observations
     .cargo_events()
     .get(key)
-    .filter(|event| {
-      event.incarnation == incarnation
-        && event.spec == cargo.spec.key
-        && event.operation == operation
-        && event.updated_at == cargo.status.updated_at
-    })
+    .filter(|event| event.version == version)
     .cloned();
-  let candidate = match &source {
-    CargoReadinessTrigger::Scan => None,
-    CargoReadinessTrigger::Container(id) => Some(*id),
-    CargoReadinessTrigger::Deferred(events) => {
-      events.ids.first().map(String::as_str)
-    }
-  };
-  if let Some(id) = candidate
-    && (cargo.status.actual != ObjPsStatusKind::Start
-      || cargo.status.health != ObjPsHealthStatusKind::Healthy)
-  {
-    // The slot query itself can fail or time out. Until it succeeds, a
-    // queued event must not displace a previous trigger for this decision.
-    *retry = Some(PendingCargoEvent {
-      id: pending.as_ref().map_or(id, |event| &event.id).to_owned(),
-      incarnation,
-      spec: cargo.spec.key,
-      operation,
-      updated_at: cargo.status.updated_at,
-    });
-  }
-  let slots = CargoReplicaDb::runtime_slots(key, &state.inner.pool).await?;
   let local = state.inner.config.hostname.as_str();
   let local_attachments = slots
     .iter()
@@ -278,7 +301,7 @@ async fn observe_readiness(
   // Only current assignments can qualify an event after a lifecycle wait.
   // A queued destroy still needs a full scan even if every ID went stale.
   let trigger = match &source {
-    CargoReadinessTrigger::Scan => None,
+    CargoReadinessTrigger::Scan | CargoReadinessTrigger::Destroy => None,
     CargoReadinessTrigger::Container(id) => {
       if !is_mapped(id) {
         return defer("trigger is not a required local attachment");
@@ -289,20 +312,20 @@ async fn observe_readiness(
       let id = local_attachments
         .clone()
         .find(|id| events.ids.contains(*id));
-      if id.is_none() {
-        if !events.destroyed {
-          return defer("no queued event is a required local attachment");
-        }
-        *retry = None;
+      if id.is_none() && !events.requires_scan {
+        return defer("no queued event is a required local attachment");
       }
       id
     }
   };
   if let Some(id) = trigger
-    && let Some(event) = retry.as_mut()
-    && event.id != id
+    && (cargo.status.actual != ObjPsStatusKind::Start
+      || cargo.status.health != ObjPsHealthStatusKind::Healthy)
   {
-    id.clone_into(&mut event.id);
+    *retry = Some(PendingCargoEvent {
+      id: id.to_owned(),
+      version,
+    });
   }
   let Some(replicas) = serving_replicas(cargo, &slots) else {
     retain_trigger(key, retry.take(), state);
@@ -474,9 +497,12 @@ async fn observe_readiness(
     } else {
       None
     };
-    let Some(process) =
-      serving_process(process, runtime, incarnation, &mut creation_specs)
-    else {
+    let Some(process) = serving_process(
+      process,
+      runtime,
+      version.incarnation,
+      &mut creation_specs,
+    ) else {
       return defer("container identity is unconfirmed");
     };
     let Ok(identity) = process_identity(&process) else {
@@ -557,8 +583,23 @@ pub(crate) async fn reduce_runtime_readiness(
   state: &SystemState,
   guard: CargoObservationGuard,
 ) -> IoResult<Option<bool>> {
+  // A deferred batch can fail before even the operation is readable.
+  // Resume from the last successful lookup, never from cached readiness.
+  let pending = &state.inner.pending_observations;
+  let mut saved = pending.cargo_lookups().remove(kind_key).unwrap_or_default();
+  let source = match saved.operation.take() {
+    Some(events) => source.merge(events),
+    None => source,
+  };
   let operation =
-    OperationDb::current("Cargo", kind_key, &state.inner.pool).await?;
+    match OperationDb::current("Cargo", kind_key, &state.inner.pool).await {
+      Ok(value) => value,
+      Err(error) => {
+        saved.operation = source.into_events();
+        saved.retain(kind_key, state);
+        return Err(error);
+      }
+    };
   // A completed operation's coordinator need not own the serving slots.
   // The concrete assignment and operation pointer are checked separately.
   if operation
@@ -570,6 +611,11 @@ pub(crate) async fn reduce_runtime_readiness(
     );
     return Ok(None);
   }
+  let operation = operation.map(|operation| operation.key);
+  let source = match saved.cargo.take() {
+    Some((expected, events)) if expected == operation => source.merge(events),
+    _ => source,
+  };
   let (live, spec, status) =
     match CargoDb::read_by_pk(kind_key, &state.inner.pool).await {
       Ok(current) => current,
@@ -577,7 +623,11 @@ pub(crate) async fn reduce_runtime_readiness(
         log::debug!("Cargo {kind_key} disappeared before the readiness check");
         return Ok(None);
       }
-      Err(error) => return Err(error),
+      Err(error) => {
+        saved.cargo = source.into_events().map(|events| (operation, events));
+        saved.retain(kind_key, state);
+        return Err(error);
+      }
     };
   if status.wanted != "start" {
     log::debug!(
@@ -598,26 +648,44 @@ pub(crate) async fn reduce_runtime_readiness(
     return Ok(None);
   }
   let incarnation = live.incarnation_key;
-  let operation = operation.map(|operation| operation.key);
-  let cargo = CargoDb::transform((live, spec, status))?;
-  let mut retry = None;
+  let version = CargoReadinessVersion {
+    incarnation,
+    operation,
+    spec: live.spec_key,
+    updated_at: status.updated_at,
+  };
+  let source = match saved.slots.take() {
+    Some((expected, events)) if expected == version => source.merge(events),
+    _ => source,
+  };
   let deadline = Instant::now() + Duration::from_secs(5);
+  let lookup = async {
+    let cargo = CargoDb::transform((live, spec, status))?;
+    let slots =
+      CargoReplicaDb::runtime_slots(kind_key, &state.inner.pool).await?;
+    Ok((cargo, slots))
+  };
+  let (cargo, slots) = match timeout_at(deadline, lookup)
+    .await
+    .map_err(readiness_timeout)
+    .flatten()
+  {
+    Ok(current) => current,
+    Err(error) => {
+      saved.slots = source.into_events().map(|events| (version, events));
+      saved.retain(kind_key, state);
+      return Err(error);
+    }
+  };
+  let mut retry = None;
   let proof = timeout_at(
     deadline,
     observe_readiness(
-      &cargo,
-      incarnation,
-      operation,
-      source,
-      &mut retry,
-      deadline,
-      state,
+      &cargo, version, slots, source, &mut retry, deadline, state,
     ),
   )
   .await
-  .map_err(|_| {
-    IoError::interrupted("Cargo readiness", "Runtime observation timed out")
-  })
+  .map_err(readiness_timeout)
   .flatten();
   let mut retain_on_error =
     |_: &IoError| retain_trigger(kind_key, retry.take(), state);

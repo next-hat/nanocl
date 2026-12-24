@@ -1578,6 +1578,163 @@ async fn destroy_after_a_healthy_commit_rechecks_the_detached_slot() {
   f.cleanup().await;
 }
 
+async fn check_deferred_lookup_failures(f: &Fixture, key: &str, app: &str) {
+  use diesel::sql_types::{Nullable, Timestamptz, Uuid};
+
+  use crate::models::{CargoReadinessTrigger, DeferredCargoEvents};
+
+  let pool = &f.state.inner.pool;
+  let op = OperationDb::current("Cargo", key, pool)
+    .await
+    .unwrap()
+    .unwrap();
+  let (_, spec, _) = CargoDb::read_by_pk(key, pool).await.unwrap();
+  let slot = CargoReplicaDb::runtime_slots(key, pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .find(|(_, slot)| slot.process_key.as_deref() == Some(app))
+    .unwrap()
+    .1;
+  let pending = &f.state.inner.pending_observations;
+  let batch = || {
+    CargoReadinessTrigger::Deferred(DeferredCargoEvents {
+      ids: ["0-detached".to_owned(), app.to_owned()].into(),
+      requires_scan: false,
+    })
+  };
+  let check = |trigger| {
+    cargo::reduce_runtime_readiness(
+      key,
+      trigger,
+      "deferred Docker events",
+      &f.state,
+      cargo::lifecycle_lock(key).try_observe_owned().unwrap(),
+    )
+  };
+  // Infinity is valid in the store but not a chrono timestamp. Make each
+  // lookup fail on just this fixture, then restore the exact original row.
+  let update = |table: &'static str,
+                column: &'static str,
+                id: uuid::Uuid,
+                value: Option<chrono::NaiveDateTime>| {
+    run_query_owned(pool, (), move |conn| {
+      transaction(conn, |conn| {
+        let count = diesel::sql_query(format!(
+          "UPDATE {table} SET {column} = \
+              COALESCE($1, 'infinity'::timestamptz) WHERE key = $2"
+        ))
+        .bind::<Nullable<Timestamptz>, _>(value)
+        .bind::<Uuid, _>(id)
+        .execute(conn)?;
+        assert_eq!(count, 1);
+        Ok(())
+      })
+    })
+  };
+  for (table, column, id, timestamp) in [
+    ("operations", "accepted_at", op.key, op.accepted_at),
+    ("specs", "created_at", spec.key, spec.created_at),
+    (
+      "cargo_replica_processes",
+      "updated_at",
+      slot.key,
+      slot.updated_at,
+    ),
+  ] {
+    let set = |value| update(table, column, id, value);
+    f.set_status(key, "start", "fail", "start").await;
+    let failed = f.status(key).await;
+    set(None).await.unwrap();
+    let result = check(batch()).await;
+    set(Some(timestamp)).await.unwrap();
+    assert!(result.is_err(), "{table} lookup succeeded");
+    if table == "cargo_replica_processes" {
+      // A newer event can fail at an earlier lookup. Keep the older,
+      // more tightly fenced batch until its slots can be checked.
+      let set_spec = |value| update("specs", "created_at", spec.key, value);
+      set_spec(None).await.unwrap();
+      let other = check(CargoReadinessTrigger::Container("detached")).await;
+      set_spec(Some(spec.created_at)).await.unwrap();
+      assert!(other.is_err());
+    }
+    assert_eq!(f.status(key).await, failed);
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(
+      f.status(key).await.actual,
+      ObjPsStatusKind::Start,
+      "{table}"
+    );
+    refresh_process_observations(&f.state).await.unwrap();
+    assert!(pending.cargo_lookups().is_empty());
+    assert!(pending.cargo_events().is_empty());
+
+    if table == "operations" {
+      // The first read failed before an operation could be identified.
+      continue;
+    }
+    // A replacement operation may reuse exactly the same attachment.
+    f.set_status(key, "start", "fail", "start").await;
+    let failed = f.status(key).await;
+    set(None).await.unwrap();
+    let result = check(batch()).await;
+    set(Some(timestamp)).await.unwrap();
+    assert!(result.is_err());
+    f.operation("Cargo", key, op.incarnation_key, spec.key)
+      .await;
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(key).await, failed, "successor after {table}");
+    assert!(pending.cargo_lookups().is_empty());
+    f.cargo_event(key, app, "start").await;
+    assert_eq!(f.status(key).await.actual, ObjPsStatusKind::Start);
+  }
+}
+
+#[ntex::test]
+async fn destroy_survives_an_unreadable_cargo_spec() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  let pool = &f.state.inner.pool;
+  let (_, spec, _) = CargoDb::read_by_pk(&key, pool).await.unwrap();
+  let set = |data: Value| {
+    run_query_owned(pool, (), move |conn| {
+      transaction(conn, |conn| {
+        diesel::update(specs::table.find(spec.key))
+          .set(specs::data.eq(&data))
+          .execute(conn)?;
+        Ok(())
+      })
+    })
+  };
+  let before = f.status(&key).await;
+  f.docker.lock().unwrap().containers.remove(&id);
+  set(Value::Null).await.unwrap();
+  let result =
+    crate::system::finish_destroy(Ok(false), Some(&key), &f.state).await;
+  set(spec.data).await.unwrap();
+  assert!(result.is_err());
+  assert_eq!(f.status(&key).await, before);
+  // No Process evidence from this pass. Only the retained removal can
+  // request a guarded inspection and list to confirm the missing app.
+  RuntimeInventory::default().finish(&f.state).await.unwrap();
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+  assert_eq!(failed.wanted, ObjPsStatusKind::Start);
+  assert!(
+    f.state
+      .inner
+      .pending_observations
+      .cargo_lookups()
+      .is_empty()
+  );
+  let requests = f.docker.lock().unwrap().requests.len();
+  RuntimeInventory::default().finish(&f.state).await.unwrap();
+  assert_eq!(f.docker.lock().unwrap().requests.len(), requests);
+  assert_eq!(f.status(&key).await, failed);
+  f.cleanup().await;
+}
+
 #[ntex::test]
 async fn local_failure_checks_preserve_mapped_sibling_observations() {
   let mut f = Fixture::new().await;
@@ -1632,6 +1789,7 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
   refresh_process_observations(&f.state).await.unwrap();
   assert!(f.state.inner.pending_observations.cargo_events().is_empty());
+  check_deferred_lookup_failures(&f, &key, &app).await;
   let running = f.docker.lock().unwrap().containers[&app]["State"].clone();
   f.exit(&app);
   // A local failure is sufficient to disprove readiness. Local inventory
