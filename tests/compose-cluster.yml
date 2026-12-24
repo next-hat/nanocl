@@ -64,7 +64,7 @@ services:
       - |
         run --no-default-features \
           --features dev \
-          --bin nanocld \
+          -p nanocld \
           -- \
           --hosts unix:///run/nanocl/nanocl.sock \
           --gid 1001 \

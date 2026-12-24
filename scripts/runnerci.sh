@@ -2,6 +2,7 @@
 ## name: runnerci.sh
 
 docker run -i --rm \
+  -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
   -v $(pwd):/project \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /etc/hosts:/etc/hosts \

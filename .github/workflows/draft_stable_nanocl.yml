@@ -15,16 +15,15 @@ env:
 jobs:
   release_nanocl_bin_linux:
     runs-on: ubuntu-latest
-    container: rust:1.99.0-alpine3.23
+    container: rust:1-alpine3.25
 
     steps:
       - name: Install dependencies
         run: |
-          apk add --update alpine-sdk musl-dev g++ make libpq-dev openssl-dev git perl build-base dpkg pandoc github-cli bash
-          rustup target add x86_64-unknown-linux-musl
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v2
+          apk add --no-cache build-base musl-dev git perl dpkg github-cli bash
       - uses: actions/checkout@v7.0.1
+      - name: Install repository Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
       # Extract branch info
       - name: Set info
         run: |
@@ -91,7 +90,7 @@ jobs:
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          toolchain: 1.99.0-aarch64-apple-darwin
+          target: aarch64-apple-darwin
       - name: Set info
         run: |
           echo "CHANNEL=$(echo ${GITHUB_REF} | awk -F/ '{print $4}')" >> $GITHUB_ENV
@@ -104,17 +103,10 @@ jobs:
           echo $BINARY_NAME
           echo $CHANNEL
           echo $VERSION
-      - name: Install dependencies
-        run: |
-          brew install openssl
-          brew link --force openssl
-          brew install libpq
-          brew link --force libpq
       - name: Package
         run: |
           export RUSTFLAGS="-C target-feature=+crt-static -L /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib"
-          export PQ_LIB_DIR="$(brew --prefix libpq)/lib"
-          cargo build --release --target aarch64-apple-darwin --features vendored --features release --bin $BINARY_NAME
+          cargo build --locked --release -p nanocl --target aarch64-apple-darwin --features vendored
           mkdir -p release/mac
           mkdir -p release/mac/bin
           mkdir -p release/mac/share/man/man1
@@ -162,7 +154,7 @@ jobs:
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          toolchain: 1.99.0-x86_64-pc-windows-msvc
+          target: x86_64-pc-windows-msvc
       - name: Set info
         run: |
           $GITHUB_REF = "${{ github.ref }}"
@@ -180,18 +172,10 @@ jobs:
           Write-Output "BINARY_NAME=$env:BINARY_NAME"
           Write-Output "CHANNEL=$env:CHANNEL"
           Write-Output "VERSION=$env:VERSION"
-      - name: Install dependencies
-        run: |
-          vcpkg integrate install
-          vcpkg install openssl:x64-windows libpq:x64-windows
-          Copy-Item C:\vcpkg\installed\x64-windows\bin\libcrypto-3-x64.dll C:\vcpkg\installed\x64-windows\bin\libcrypto.dll
-          Copy-Item C:\vcpkg\installed\x64-windows\bin\libssl-3-x64.dll C:\vcpkg\installed\x64-windows\bin\libssl.dll
-          Get-ChildItem C:\vcpkg\installed\x64-windows\bin
-          Get-ChildItem C:\vcpkg\installed\x64-windows\lib
       - name: Package
         run: |
-          $env:RUSTFLAGS="-C target-feature=+crt-static -LC:\vcpkg\installed\x64-windows\lib"
-          cargo build --release --target x86_64-pc-windows-msvc --features vendored --features release --bin $env:BINARY_NAME
+          $env:RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --release -p nanocl --target x86_64-pc-windows-msvc --features vendored
           mkdir -p release/windows/bin
           ls target/x86_64-pc-windows-msvc/release
           cp "target/x86_64-pc-windows-msvc/release/$($env:BINARY_NAME).exe" "release/windows/bin/$($env:BINARY_NAME).exe"

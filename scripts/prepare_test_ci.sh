@@ -3,17 +3,19 @@
 set -eu
 
 docker run -i --rm \
+  -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
   -v $(pwd):/project \
   -v $HOME/.cargo/registry:/usr/local/cargo/registry \
   -e NANOCL_CHANNEL=${NANOCL_CHANNEL:-nightly} \
   ghcr.io/next-hat/nanocl-dev:dev \
-  build --bin nanocld --no-default-features --features "test"
+  build --locked -p nanocld --no-default-features --features "test"
 
 docker run -i --rm \
+  -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
   -v $(pwd):/project \
   -v $HOME/.cargo/registry:/usr/local/cargo/registry \
   ghcr.io/next-hat/nanocl-dev:dev \
-  build --bin ncproxy --no-default-features --features "dev"
+  build --locked -p ncproxy --no-default-features --features "dev"
 
 # Wait for CockroachDB SQL endpoint before starting nanocld.
 i=0
@@ -36,6 +38,7 @@ fi
 docker rm -f nanocld-ci ncproxy-ci >/dev/null 2>&1 || true
 
 docker run -d \
+  -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
   --name nanocld-ci \
   -v $(pwd):/project \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -51,10 +54,11 @@ docker run -d \
   --add-host store.nanocl.internal:127.0.0.1 \
   --add-host nanocl.internal:127.0.0.1 \
   ghcr.io/next-hat/nanocl-dev:dev \
-  run --bin nanocld --no-default-features --features "test" -- --store-addr postgresql://root:root@store.nanocl.internal:26258/defaultdb\
+  run --locked -p nanocld --no-default-features --features "test" -- --store-addr postgresql://root:root@store.nanocl.internal:26258/defaultdb\
     --hosts tcp://0.0.0.0:8585 --state-dir $HOME/.nanocl_dev/state
 
 docker run -d \
+  -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
   --name ncproxy-ci \
   -v $(pwd):/project \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -68,7 +72,7 @@ docker run -d \
   --network host \
   --add-host nanocl.internal:127.0.0.1 \
   ghcr.io/next-hat/nanocl-dev:dev \
-  run --bin ncproxy --no-default-features --features "dev" -- --state-dir $HOME/.nanocl_dev/state/proxy
+  run --locked -p ncproxy --no-default-features --features "dev" -- --state-dir $HOME/.nanocl_dev/state/proxy
 
 API_BASE_URL="http://127.0.0.1:8585/v0.0"
 

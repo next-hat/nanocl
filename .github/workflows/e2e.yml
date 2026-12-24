@@ -34,7 +34,7 @@ jobs:
       # NanoCL mounts the runner socket, so upgrade that daemon before Buildx.
       - name: Set up Docker Engine
         env:
-          DOCKER_ENGINE_VERSION: "29.9.2"
+          DOCKER_ENGINE_VERSION: "29.10.2"
         run: |
           # Configure the signed apt source explicitly on hosted runners.
           sudo install -m 0755 -d /etc/apt/keyrings
@@ -70,14 +70,28 @@ jobs:
           docker buildx version
           docker compose version
           ls -ld /run/nanocl /dev/kvm 2>/dev/null || true
-      # Set buildx cache
-      - name: Cache register
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-key: ${{ inputs.runner || 'ubuntu-24.04' }}-cli
+          cache-bin: false
+          build-warnings: ""
+      # The image builds share the same Cargo registry and musl target mounts.
+      # A layer cache alone does not export the contents of BuildKit mounts.
+      - name: Cache image dependencies
+        id: image-cache
         uses: actions/cache@v6
         with:
-          path: ~/buildx-cache
-          key: buildx-${{ inputs.runner || 'ubuntu-24.04' }}-e2e-${{ hashFiles('scripts/dev.Dockerfile', 'bin/**/Dockerfile') }}
-      # Install cargo make
-      - uses: davidB/rust-cargo-make@v1
+          path: .buildx-cache
+          key: musl-${{ inputs.runner || 'ubuntu-24.04' }}-${{ hashFiles('rust-toolchain.toml', 'bin/*/Dockerfile') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            musl-${{ inputs.runner || 'ubuntu-24.04' }}-${{ hashFiles('rust-toolchain.toml', 'bin/*/Dockerfile') }}-
+      - name: Restore shared BuildKit cache mounts
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          dockerfile: bin/nanocld/Dockerfile
+          cache-dir: .buildx-cache
+          skip-extraction: ${{ steps.image-cache.outputs.cache-hit == 'true' }}
       - name: Install bats
         run: |
           sudo apt-get update

@@ -18,7 +18,7 @@ args = ["-c", "docker rm -f $(docker ps -aq -f 'label=io.nanocl=enabled')"]
 # Run daemon
 [tasks.run-daemon]
 command = "cargo"
-args = ["run", "--bin", "nanocld", "${@}"]
+args = ["run", "-p", "nanocld", "${@}"]
 
 # Run cli
 [tasks.run-cli]
@@ -28,7 +28,7 @@ args = [
   "--no-default-features",
   "--features",
   "dev",
-  "--bin",
+  "-p",
   "nanocl",
   "${@}",
 ]
@@ -42,6 +42,8 @@ args = [
   "--no-default-features",
   "--features",
   "test",
+  "-p",
+  "nanocld",
   "${@}",
   "--bin",
   "nanocld",
@@ -77,6 +79,8 @@ args = [
   "--no-default-features",
   "--features",
   "test",
+  "-p",
+  "nanocl",
   "${@}",
   "--bin",
   "nanocl",
@@ -94,6 +98,8 @@ args = [
   "--no-default-features",
   "--features",
   "test",
+  "-p",
+  "ncdns",
   "${@}",
   "--bin",
   "ncdns",
@@ -111,6 +117,8 @@ args = [
   "--no-default-features",
   "--features",
   "test",
+  "-p",
+  "ncproxy",
   "${@}",
   "--bin",
   "ncproxy",
@@ -191,6 +199,7 @@ command = "sh"
 args = [
   "scripts/runnerci.sh",
   "llvm-cov",
+  "--locked",
   "--all",
   "--no-default-features",
   "--features",
