@@ -353,6 +353,13 @@ check if every queued ID has detached. Events that arrive during that check
 share one follow-up, so a burst cannot queue a task per event ahead of the
 next mutation.
 
+If the daemon cannot read the operation, Cargo or slot assignments, it
+keeps the whole batch for the next event or inventory pass. Each retry
+checks the operation and any known incarnation, specification and status
+timestamp before reusing the IDs. A lookup failure never selects one
+candidate at the expense of another. Only a current local attachment can
+serve as a recovery trigger.
+
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
 If Docker missed a sibling exit, that shortcut can leave readiness stale
@@ -361,9 +368,9 @@ uses the current scan even when no Process row changed.
 
 The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
-If a recovery event encounters a failed slot lookup, incomplete assignments,
-inconclusive removal evidence, unknown readiness or a persistence error, the
-daemon can keep one trigger ID per Cargo in memory. While the aggregate
+After a successful slot lookup, the daemon can keep one mapped trigger ID
+per Cargo in memory across incomplete assignments, inconclusive removal
+evidence, unknown readiness or a persistence error. While the aggregate
 remains unhealthy, the daemon keeps the trigger if a sibling is unready or
 the triggering container is waiting for its first successful health check.
 Either can recover without another event. A retry requires the same
@@ -387,6 +394,13 @@ Even when no Process changes, ncdns can resolve a new gateway and ncproxy
 can withdraw listeners for a deleted network. Identical inspections and
 repeated deletions stay silent. If the notification fails, the pending flag
 stays set for the next scan.
+
+Each controller still rebuilds on subscription and retries failed rebuilds.
+After success, its existing timer checks the latest stored inventory event
+every five minutes. An unseen event triggers a refresh even if the live
+stream missed it. An unchanged or empty result skips the rebuild. If the
+history lookup fails, the controller refreshes directly. No additional
+inventory events or acknowledgements are written.
 
 Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck even if deleting the Process

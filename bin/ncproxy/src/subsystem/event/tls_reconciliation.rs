@@ -698,8 +698,10 @@ async fn transient_refresh_recovers_while_nginx_rejects_another_listener() {
       events,
       refresh,
       recover,
+      || futures::future::ready(Ok(None)),
       Duration::from_millis(5),
       Duration::from_millis(10),
+      INVENTORY_INTERVAL,
     ),
   )
   .await

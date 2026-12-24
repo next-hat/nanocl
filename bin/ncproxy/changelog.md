@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Refresh routes and listeners after a missed inventory notification even
+  if the event stream stays open.
 - Render UDP proxy rules correctly, reject unsupported UDP with TLS, and
   attempt to restore changed credentials if a proxy configuration is rejected,
   reporting rollback failures.
