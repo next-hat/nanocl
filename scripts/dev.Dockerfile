@@ -2,7 +2,10 @@ FROM --platform=$BUILDPLATFORM rust:1-alpine3.25 AS ci
 
 WORKDIR /project
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install --profile minimal --no-self-update -c llvm-tools-preview
+# Install LLVM for the toolchain selected by the repository override. Otherwise
+# cargo-llvm-cov downloads it again in every disposable test container.
+RUN rustup toolchain install --no-self-update && \
+    rustup component add llvm-tools-preview
 
 ENV TZ=UTC
 

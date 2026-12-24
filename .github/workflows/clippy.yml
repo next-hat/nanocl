@@ -43,8 +43,10 @@ jobs:
 
       - name: Run Clippy
         run: |
+          export NANOCL_MAN_DIR="$RUNNER_TEMP/nanocl-man"
           cargo clippy --locked --workspace --features nanocl/man-pages
-          test -s bin/nanocl/target/man/nanocl.1
+          test -s "$NANOCL_MAN_DIR/nanocl.1"
+          test -s "$NANOCL_MAN_DIR/nanocl-secret-create-tls.1"
 
   fmt:
     name: Fmt
