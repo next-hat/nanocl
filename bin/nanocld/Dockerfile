@@ -8,7 +8,7 @@ RUN apk add --no-cache build-base musl-dev git perl libpq-dev openssl-dev
 COPY Cargo.toml Cargo.lock ./
 COPY --parents crates/*/Cargo.toml crates/*/src crates/nanocl_stubs/schemas ./
 COPY --parents bin/*/Cargo.toml bin/*/src bin/*/build.rs ./
-COPY --parents bin/nanocld/migrations ./
+COPY --parents bin/nanocld/migrations bin/nanocld/specs ./
 
 ARG channel=stable
 ENV NANOCL_CHANNEL=$channel

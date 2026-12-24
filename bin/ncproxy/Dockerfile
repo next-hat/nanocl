@@ -8,6 +8,7 @@ RUN apk add --no-cache build-base musl-dev git perl
 COPY Cargo.toml Cargo.lock ./
 COPY --parents crates/*/Cargo.toml crates/*/src crates/nanocl_stubs/schemas ./
 COPY --parents bin/*/Cargo.toml bin/*/src bin/*/build.rs ./
+COPY --parents bin/ncproxy/specs ./
 
 ARG channel=stable
 ENV NANOCL_CHANNEL=$channel
