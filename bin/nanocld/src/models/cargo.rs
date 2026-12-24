@@ -57,16 +57,69 @@ pub(crate) struct CargoNodeMissingSecretReport {
   pub name: String,
 }
 
-pub(crate) type CargoLifecycleLock = std::sync::Arc<tokio::sync::Mutex<()>>;
 pub(crate) type CargoLifecycleLocks = std::sync::Mutex<
-  std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+  std::collections::HashMap<String, std::sync::Weak<CargoLifecycleLock>>,
 >;
-pub(crate) type CargoOperationLease = (
-  std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
-  super::OperationGuard,
-);
+
+/// Reserve one mutation while waiting for an in-flight readiness check.
+#[derive(Default)]
+pub(crate) struct CargoLifecycleLock {
+  pub mutation: std::sync::Arc<tokio::sync::Mutex<()>>,
+  pub observation: std::sync::Arc<tokio::sync::Mutex<()>>,
+  pub deferred: std::sync::Mutex<Option<DeferredCargoEvents>>,
+}
+
+/// One waiter per busy Cargo. Only IDs, never readiness samples, survive
+/// the wait. A destroy also requires a scan if no event ID remains mapped.
+#[derive(Default)]
+pub(crate) struct DeferredCargoEvents {
+  pub ids: std::collections::BTreeSet<String>,
+  pub requires_scan: bool,
+}
+
+/// Fence an observation against the exact lifecycle decision that it read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CargoReadinessVersion {
+  pub incarnation: uuid::Uuid,
+  pub spec: uuid::Uuid,
+  pub operation: Option<uuid::Uuid>,
+  pub updated_at: chrono::NaiveDateTime,
+}
+
+/// An unreadable row must not discard a batch or let a new, unverified
+/// event inherit the identity of an older one. At most one batch waits
+/// at each lookup. Revalidate each known owner before merging IDs.
+#[derive(Default)]
+pub(crate) struct PendingCargoLookup {
+  pub operation: Option<DeferredCargoEvents>,
+  pub cargo: Option<(Option<uuid::Uuid>, DeferredCargoEvents)>,
+  pub slots: Option<(CargoReadinessVersion, DeferredCargoEvents)>,
+}
+
+pub(crate) enum CargoReadinessTrigger<'a> {
+  Scan,
+  /// Inventory found no mismatch. Only a still-current saved event may run.
+  Retry,
+  Destroy,
+  Container(&'a str),
+  Deferred(DeferredCargoEvents),
+}
+
+pub(crate) struct CargoObservationGuard {
+  pub _observation: tokio::sync::OwnedMutexGuard<()>,
+  // Keep the weak registry entry alive until the protected work completes.
+  pub _lock: std::sync::Arc<CargoLifecycleLock>,
+}
+
+pub(crate) struct CargoLifecycleGuard {
+  pub _mutation: tokio::sync::OwnedMutexGuard<()>,
+  pub _observation: CargoObservationGuard,
+}
+
+pub(crate) type CargoOperationLease =
+  (std::sync::Arc<CargoLifecycleGuard>, super::OperationGuard);
 pub(crate) type CargoRuntimeLease = (
-  std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
+  std::sync::Arc<CargoLifecycleGuard>,
   Option<super::OperationGuard>,
 );
 

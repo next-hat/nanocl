@@ -260,23 +260,17 @@ pub async fn init(
   utils::container::network::reconcile_networks(&system_state).await?;
   utils::system::register_namespace("global", &system_state).await?;
   utils::system::register_namespace("system", &system_state).await?;
-  let system_ptr = system_state.clone();
   let recovery_state = system_state.clone();
+  let (initial, inventory) = tokio::sync::oneshot::channel();
   rt::spawn(async move {
-    let fut = async move {
-      utils::system::sync_processes(&system_ptr).await?;
-      Ok::<_, IoError>(())
-    };
-    if let Err(err) = fut.await {
-      log::warn!("boot::init: {err}");
-    }
+    let result = utils::system::sync_processes(&recovery_state).await;
     // Recovery also retries when the initial runtime inventory was unavailable.
     utils::container::vm::recovery::spawn(&recovery_state);
     utils::container::cargo::recovery::spawn(&recovery_state);
     utils::container::job::spawn_reconciliation(&recovery_state);
-    Ok::<_, IoError>(())
+    let _ = initial.send(result);
   });
-  super::docker_event::analyze(&system_state);
+  super::docker_event::analyze(&system_state, inventory);
   super::metric::spawn(&system_state);
   Ok((system_state, start_crond))
 }

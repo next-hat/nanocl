@@ -1,6 +1,6 @@
 use std::{
   collections::{BTreeSet, HashMap},
-  sync::OnceLock,
+  sync::{OnceLock, atomic::Ordering},
 };
 
 use bollard_next::{
@@ -18,7 +18,6 @@ use nanocl_stubs::{
 
 use crate::{
   models::{NetworkDb, SystemState},
-  repositories::generic::{RepositoryDelBy, RepositoryDelByPk},
   utils,
 };
 
@@ -103,8 +102,30 @@ async fn persist_network(
     data: network,
     metadata: None,
   };
-  NetworkDb::upsert(&network, &state.inner.pool).await?;
+  if NetworkDb::upsert(&network, &state.inner.pool).await? {
+    mark_network_changed(state);
+  }
   Ok(name)
+}
+
+// ncproxy and ncdns resolve named gateways on the inventory notification.
+// A network can appear, change or disappear without any Process changes.
+fn mark_network_changed(state: &SystemState) {
+  state
+    .inner
+    .pending_observations
+    .process_sync
+    .store(true, Ordering::Relaxed);
+}
+
+async fn remove_network_records(
+  filter: GenericFilter,
+  state: &SystemState,
+) -> IoResult<()> {
+  if NetworkDb::remove_snapshots(filter, &state.inner.pool).await? {
+    mark_network_changed(state);
+  }
+  Ok(())
 }
 
 async fn remove_network_record(
@@ -114,9 +135,13 @@ async fn remove_network_record(
   if !is_custom_network(network_name) {
     return Ok(());
   }
-  let key =
-    utils::key::gen_network_key(&state.inner.config.hostname, network_name);
-  NetworkDb::del_by_pk(&key, &state.inner.pool).await
+  let filter = GenericFilter::new()
+    .r#where(
+      "node_name",
+      GenericClause::Eq(state.inner.config.hostname.clone()),
+    )
+    .r#where("name", GenericClause::Eq(network_name.to_owned()));
+  remove_network_records(filter, state).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -280,7 +305,7 @@ pub async fn reconcile_networks(state: &SystemState) -> IoResult<()> {
   }
 
   let filter = stale_network_filter(&state.inner.config.hostname, &live_keys);
-  NetworkDb::del_by(&filter, &state.inner.pool).await
+  remove_network_records(filter, state).await
 }
 
 /// Ensure that a user-defined network exists on the current Docker node and

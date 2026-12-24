@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 use futures::channel::mpsc;
 use futures_util::{
@@ -19,16 +19,24 @@ use bollard_next::{
 };
 use nanocl_stubs::system::{
   EventActor, EventActorKind, EventKind, EventPartial, NativeEventAction,
-  ObjPsHealthStatusKind, ObjPsStatusKind,
+  ObjPsStatusKind,
 };
 
 use crate::{
   models::{
-    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, ObjPsStatusDb, OperationDb,
-    ProcessDb, ProcessUpdateDb, SystemState, VmDb, VmLifecycleObservationGuard,
+    CargoDb, CargoReadinessTrigger, DeferredCargoEvents, ObjPsStatusDb,
+    ProcessDb, ProcessObservationUpdate, SystemState, VmDb,
+    VmLifecycleObservationGuard, VmRuntimeIdentity,
   },
   repositories::generic::*,
-  utils, vars,
+  utils::{
+    self,
+    container::{
+      cargo::{self, reconciliation_owns_cargo_health},
+      process::observed_running,
+    },
+  },
+  vars,
 };
 
 const LABEL_CARGO_ROLE: &str = "io.nanocl.cargo.role";
@@ -91,27 +99,6 @@ fn cargo_pause_affects_readiness(
     && labels_describe_active_cargo_runtime(current_name, Some(labels))
 }
 
-fn reconciliation_owns_cargo_health(actual: &str, prev_actual: &str) -> bool {
-  actual == ObjPsStatusKind::Updating.to_string()
-    || actual == ObjPsStatusKind::Starting.to_string()
-    || (actual == ObjPsStatusKind::Fail.to_string()
-      && prev_actual == ObjPsStatusKind::Updating.to_string())
-}
-
-fn successful_cargo_readiness_actions(
-  actual_changed: bool,
-  health_changed: bool,
-) -> Vec<NativeEventAction> {
-  let mut actions = Vec::new();
-  if actual_changed {
-    actions.push(NativeEventAction::Start);
-  }
-  if health_changed {
-    actions.push(NativeEventAction::Healthy);
-  }
-  actions
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VmRuntimeFailureEffect {
   NoRuntimeFailure,
@@ -127,9 +114,8 @@ fn vm_runtime_failure_effect(
   if action != "die"
     || process_name.starts_with("tmp-")
     || process_name.ends_with(".init.v")
-    || wanted == ObjPsStatusKind::Stop.to_string()
-    || wanted == ObjPsStatusKind::Destroy.to_string()
-    || actual == ObjPsStatusKind::Updating.to_string()
+    || wanted != "start"
+    || actual != "start"
   {
     return VmRuntimeFailureEffect::NoRuntimeFailure;
   }
@@ -151,7 +137,7 @@ fn vm_runtime_has_exited(
   });
   !event_id.is_empty()
     && runtime.id.as_deref() == Some(event_id)
-    && state.running == Some(false)
+    && observed_running(state) == Some(false)
     // Container identity survives a restart. Its start timestamp identifies
     // which run the queued die event may describe, even if a newer run exited.
     && matches!((event_time, started_at), (Some(event), Some(start)) if event >= start)
@@ -159,6 +145,17 @@ fn vm_runtime_has_exited(
 
 fn vm_runtime_failure_guard(key: &str) -> Option<VmLifecycleObservationGuard> {
   utils::container::vm::lifecycle_lock(key).try_observe_owned()
+}
+
+/// Invalidate an in-flight check before waiting on a Process or Docker.
+fn note_vm_runtime_event(key: &str, name: &str, action: &str) {
+  if matches!(action, "start" | "die" | "destroy")
+    && name.strip_suffix(".v") == Some(key)
+  {
+    utils::container::vm::lifecycle_lock(key)
+      .runtime_events
+      .fetch_add(1, Ordering::Relaxed);
+  }
 }
 
 fn vm_exit_diagnostic(
@@ -198,32 +195,12 @@ async fn handle_vm_runtime_exit(
   id: &str,
   event_time: Option<i64>,
   state: &SystemState,
-  _guard: VmLifecycleObservationGuard,
+  guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
-  let guard = std::sync::Arc::new(_guard);
-  let operation = OperationDb::current("Vm", key, &state.inner.pool).await?;
-  if operation
-    .as_ref()
-    .is_some_and(|operation| operation.outcome.is_none())
-  {
+  let Some(target) = guard.target(state).await? else {
     return Ok(());
-  }
-  // A contended event is checked only after the operation releases its lock.
-  // The VM may have restarted, changed desired state, or been deleted by then.
-  let live = match VmDb::read_by_pk(key, &state.inner.pool).await {
-    Ok((live, _, _)) => live,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
   };
-  let vm = match VmDb::transform_read_by_pk(key, &state.inner.pool).await {
-    Ok(vm) => vm,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
-  };
+  let vm = &target.vm;
   if vm_runtime_failure_effect(
     "die",
     name,
@@ -235,7 +212,7 @@ async fn handle_vm_runtime_exit(
   }
   // A delayed die event can describe a replaced runtime or an earlier run of
   // a restarted container. Confirm that the current runtime is still exited.
-  let Some(exit) = utils::container::vm::inspect_runtime(&vm, state)
+  let Some(exit) = utils::container::vm::inspect_status_runtime(vm, state)
     .await?
     .filter(|runtime| vm_runtime_has_exited(id, event_time, runtime))
     .and_then(|runtime| runtime.state)
@@ -245,93 +222,83 @@ async fn handle_vm_runtime_exit(
     );
     return Ok(());
   };
-  if !VmDb::observe_runtime_status(
-    &vm,
-    live.incarnation_key,
-    operation.map(|operation| operation.key),
-    ObjPsStatusKind::Fail,
-    guard,
-    &state.inner.pool,
-  )
-  .await?
-  {
-    return Ok(());
-  }
   let (note, metadata) = vm_exit_diagnostic(key, name, id, event_time, &exit);
-  state.emit_action(
-    &vm.into(),
+  let Some(started_at) = exit.started_at else {
+    return Ok(());
+  };
+  let event = state.action_event(
+    &vm.clone().into(),
     NativeEventAction::Die,
     EventKind::Error,
     "state_sync",
     Some(note),
     Some(metadata),
   );
+  VmDb::observe_runtime_status(
+    target,
+    ObjPsStatusKind::Fail,
+    VmRuntimeIdentity::Present {
+      id: id.to_owned(),
+      started_at,
+    },
+    vec![event],
+    guard,
+    state,
+  )
+  .await?;
   Ok(())
 }
 
 async fn handle_vm_runtime_start(
-  key: &str,
   id: &str,
   event_time: Option<i64>,
   state: &SystemState,
-  _guard: VmLifecycleObservationGuard,
+  guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
-  let guard = std::sync::Arc::new(_guard);
-  let operation = OperationDb::current("Vm", key, &state.inner.pool).await?;
-  if operation
-    .as_ref()
-    .is_some_and(|operation| operation.outcome.is_none())
+  let Some(target) = guard.target(state).await? else {
+    return Ok(());
+  };
+  let vm = &target.vm;
+  if vm.status.wanted != ObjPsStatusKind::Start
+    || vm.status.actual == ObjPsStatusKind::Start
   {
     return Ok(());
   }
-  let live = match VmDb::read_by_pk(key, &state.inner.pool).await {
-    Ok((live, _, _)) => live,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
-  };
-  let vm = match VmDb::transform_read_by_pk(key, &state.inner.pool).await {
-    Ok(vm) => vm,
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(());
-    }
-    Err(error) => return Err(error),
-  };
-  let Some(runtime) = utils::container::vm::inspect_runtime(&vm, state).await?
+  let Some(runtime) =
+    utils::container::vm::inspect_status_runtime(vm, state).await?
   else {
     return Ok(());
   };
-  let started_at = runtime
+  let Some(started_at) = runtime
     .state
     .as_ref()
     .and_then(|state| state.started_at.as_deref())
-    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+  else {
+    return Ok(());
+  };
+  let start_time = chrono::DateTime::parse_from_rfc3339(started_at)
+    .ok()
     .and_then(|value| value.timestamp_nanos_opt());
   if runtime.id.as_deref() != Some(id)
     || id.is_empty()
-    || runtime.state.as_ref().and_then(|state| state.running) != Some(true)
-    || !matches!((event_time, started_at), (Some(event), Some(start)) if event >= start)
+    || runtime.state.as_ref().and_then(observed_running) != Some(true)
+    || utils::container::vm::runtime_generation(&runtime) != Some(vm.spec.key)
+    || !matches!((event_time, start_time), (Some(event), Some(start)) if event >= start)
   {
     return Ok(());
   }
-  let generation = runtime
-    .config
-    .as_ref()
-    .and_then(|config| config.labels.as_ref())
-    .and_then(|labels| labels.get("io.nanocl.vm-spec"))
-    .and_then(|value| uuid::Uuid::parse_str(value).ok());
-  let Some(generation) = generation else {
-    return Ok(());
-  };
-  utils::container::vm::validate_generation(&vm, generation, state).await?;
+  let event =
+    state.normal_action_event(&vm.clone().into(), NativeEventAction::Start);
   VmDb::observe_runtime_status(
-    &vm,
-    live.incarnation_key,
-    operation.map(|operation| operation.key),
+    target,
     ObjPsStatusKind::Start,
+    VmRuntimeIdentity::Present {
+      id: id.to_owned(),
+      started_at: started_at.to_owned(),
+    },
+    vec![event],
     guard,
-    &state.inner.pool,
+    state,
   )
   .await?;
   Ok(())
@@ -424,36 +391,81 @@ async fn refresh_process_observation(
   name: &str,
   kind: &EventActorKind,
   state: &SystemState,
-) -> IoResult<String> {
-  let instance = state
-    .inner
-    .docker_api
-    .inspect_container(id, None::<InspectContainerOptions>)
-    .await
-    .map_err(|err| err.map_err_context(|| "Docker event"))?;
-  // Docker events retain the name that existed when they were emitted. A
-  // delayed Cargo candidate event can therefore arrive after promotion
-  // renamed the same container. Persist the inspected current Cargo name
-  // instead of reviving a stale candidate/tmp marker from the event payload.
-  let observed_name = if kind == &EventActorKind::Cargo {
-    current_process_name(instance.name.as_deref(), name)
-  } else {
-    name.to_owned()
+) -> IoResult<(String, ProcessObservationUpdate)> {
+  let lookup = || async {
+    match ProcessDb::read_by_pk(id, &state.inner.pool).await {
+      Ok(row) => Ok(Some(row)),
+      Err(error)
+        if *kind == EventActorKind::Vm
+          && error.inner.kind() == std::io::ErrorKind::NotFound =>
+      {
+        Ok(None)
+      }
+      Err(error) => Err(error),
+    }
   };
-  let data = serde_json::to_value(instance)
-    .map_err(|err| err.map_err_context(|| "Docker event"))?;
-  ProcessDb::update_pk(
-    id,
-    ProcessUpdateDb {
-      updated_at: Some(chrono::Utc::now().naive_utc()),
-      data: Some(data),
-      name: Some(observed_name.clone()),
-      ..Default::default()
-    },
-    &state.inner.pool,
-  )
-  .await?;
-  Ok(observed_name)
+  let refresh = || async {
+    let Some(process) = lookup().await? else {
+      // Only a guarded canonical inspection can restore a missing row.
+      return Ok((name.to_owned(), ProcessObservationUpdate::Missing));
+    };
+    let instance = state
+      .inner
+      .docker_api
+      .inspect_container(id, None::<InspectContainerOptions>)
+      .await
+      .map_err(|err| err.map_err_context(|| "Docker event"))?;
+    // A delayed candidate event can predate promotion of this same ID.
+    let observed_name = if kind == &EventActorKind::Cargo {
+      current_process_name(instance.name.as_deref(), name)
+    } else {
+      name.to_owned()
+    };
+    let mut update = utils::system::update_process_observation(
+      &process,
+      &observed_name,
+      &instance,
+      state,
+    )
+    .await?;
+    // An event can take the duplicate shortcut immediately. Inventory
+    // verifies its no-op snapshots in bulk before reconciliation instead.
+    if update == ProcessObservationUpdate::MatchesSnapshot
+      && matches!(kind, EventActorKind::Cargo | EventActorKind::Vm)
+      && lookup().await?.as_ref() != Some(&process)
+    {
+      update = ProcessObservationUpdate::Superseded;
+    }
+    Ok::<_, nanocl_error::io::IoError>((observed_name, update))
+  };
+  let (mut observed_name, mut update) = refresh().await?;
+  if matches!(kind, EventActorKind::Cargo | EventActorKind::Vm)
+    && update == ProcessObservationUpdate::Superseded
+  {
+    // Inventory won the comparison. Retry once from a fresh row and a
+    // fresh Docker inspection, never by replaying the rejected sample.
+    (observed_name, update) = refresh().await?;
+    if *kind == EventActorKind::Vm
+      && update == ProcessObservationUpdate::Superseded
+    {
+      return Err(nanocl_error::io::IoError::interrupted(
+        "Docker event",
+        "VM Process changed again during refresh",
+      ));
+    }
+  }
+  if update == ProcessObservationUpdate::Stored
+    && matches!(kind, EventActorKind::Cargo | EventActorKind::Vm)
+  {
+    // An event can store a new address without changing workload readiness.
+    // Coalesce those changes so proxy and DNS still refresh on the next scan.
+    state
+      .inner
+      .pending_observations
+      .process_sync
+      .store(true, Ordering::Relaxed);
+  }
+  Ok((observed_name, update))
 }
 
 fn current_process_name(
@@ -469,24 +481,45 @@ fn current_process_name(
 
 async fn reduce_cargo_runtime_readiness(
   kind_key: &str,
-  trigger_id: &str,
+  process: Option<(&str, ProcessObservationUpdate)>,
   trigger: &str,
   state: &SystemState,
 ) -> IoResult<Option<bool>> {
-  let lock = utils::container::cargo::lifecycle_lock(kind_key);
-  let guard = match lock.clone().try_lock_owned() {
+  let lock = cargo::lifecycle_lock(kind_key);
+  let guard = match lock.clone().try_observe_owned() {
     Ok(guard) => guard,
     Err(_) => {
-      // Recheck after the owning task without blocking the serial Docker
-      // stream or losing a crash during the final operation commit.
+      // Keep at most one FIFO waiter ahead of the next user mutation.
+      // An old ID cannot displace a still-mapped event or a destroy.
+      {
+        let mut pending = lock.deferred_events();
+        let queued = pending.is_some();
+        let events = pending.get_or_insert_default();
+        if let Some((id, _)) = process {
+          if !events.ids.contains(id) {
+            events.ids.insert(id.to_owned());
+          }
+        } else {
+          events.requires_scan = true;
+        }
+        if queued {
+          return Ok(None);
+        }
+      }
       let key = kind_key.to_owned();
-      let id = trigger_id.to_owned();
-      let trigger = trigger.to_owned();
       let state = state.clone();
       rt::spawn(async move {
-        let guard = std::sync::Arc::new(lock.lock_owned().await);
-        if let Err(error) = reduce_cargo_runtime_readiness_owned(
-          &key, &id, &trigger, &state, guard,
+        let guard = lock.clone().observe_owned().await;
+        // Events during the actual check need a fresh follow-up.
+        let Some(events) = lock.deferred_events().take() else {
+          return;
+        };
+        if let Err(error) = cargo::reduce_runtime_readiness(
+          &key,
+          CargoReadinessTrigger::Deferred(events),
+          "deferred Docker events",
+          &state,
+          guard,
         )
         .await
         {
@@ -496,163 +529,19 @@ async fn reduce_cargo_runtime_readiness(
       return Ok(None);
     }
   };
-  let guard = std::sync::Arc::new(guard);
-  reduce_cargo_runtime_readiness_owned(
-    kind_key, trigger_id, trigger, state, guard,
-  )
-  .await
-}
-
-async fn reduce_cargo_runtime_readiness_owned(
-  kind_key: &str,
-  trigger_id: &str,
-  trigger: &str,
-  state: &SystemState,
-  guard: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
-) -> IoResult<Option<bool>> {
-  let operation =
-    OperationDb::current("Cargo", kind_key, &state.inner.pool).await?;
-  if operation
-    .as_ref()
-    .is_some_and(|operation| operation.outcome.is_none())
-  {
-    return Ok(None);
-  }
-  let (live, _, status) =
-    match CargoDb::read_by_pk(kind_key, &state.inner.pool).await {
-      Ok(current) => current,
-      Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-        return Ok(None);
-      }
-      Err(error) => return Err(error),
-    };
-  if status.wanted != ObjPsStatusKind::Start.to_string() {
-    log::debug!(
-      "ignore Cargo readiness trigger while wanted={}: key={kind_key} trigger={trigger}",
-      status.wanted
-    );
-    return Ok(None);
-  }
-  if reconciliation_owns_cargo_health(&status.actual, &status.prev_actual) {
-    // Cargo reconciliation performs a synchronous, per-replica readiness
-    // gate and owns promotion or rollback. Docker events can be delivered out
-    // of order, so they must not mutate aggregate state or delete/restore a
-    // generation while reconciliation is in progress.
-    log::debug!(
-      "ignore Cargo readiness trigger during {}: key={kind_key} trigger={trigger}",
-      status.actual
-    );
-    return Ok(None);
-  }
-  let cargo =
-    CargoDb::transform_read_by_pk(kind_key, &state.inner.pool).await?;
-  let mut instances =
-    ProcessDb::read_by_kind_key(kind_key, None, &state.inner.pool).await?;
-  let replicas =
-    CargoReplicaDb::list_by_cargo(kind_key, &state.inner.pool).await?;
-  let mut mapped_ids = HashSet::new();
-  for replica in &replicas {
-    for mapping in
-      CargoReplicaProcessDb::list_by_replica(replica.key, &state.inner.pool)
-        .await?
-    {
-      if let Some(id) = mapping.process_key {
-        mapped_ids.insert(id);
-      }
+  let source = match process {
+    // Both writes lost their comparisons. Revalidate this attachment
+    // without the cached duplicate shortcut, just like a queued event.
+    Some((id, ProcessObservationUpdate::Superseded)) => {
+      CargoReadinessTrigger::Deferred(DeferredCargoEvents {
+        ids: [id.to_owned()].into(),
+        ..Default::default()
+      })
     }
-  }
-  instances.retain(|process| {
-    mapped_ids.contains(&process.key)
-      && cargo_observation_identity_matches(
-        live.incarnation_key,
-        process
-          .data
-          .config
-          .as_ref()
-          .and_then(|config| config.labels.as_ref()),
-      )
-  });
-  if !instances.iter().any(|process| process.key == trigger_id) {
-    return Ok(None);
-  }
-  let desired_replica_keys =
-    replicas.into_iter().map(|replica| replica.key).collect();
-  let ready = utils::container::cargo::all_desired_replicas_ready(
-    &cargo,
-    &desired_replica_keys,
-    &instances,
-  );
-  let (actual, health) = if ready {
-    (ObjPsStatusKind::Start, ObjPsHealthStatusKind::Healthy)
-  } else {
-    (ObjPsStatusKind::Fail, ObjPsHealthStatusKind::Unhealthy)
+    Some((id, _)) => CargoReadinessTrigger::Container(id),
+    None => CargoReadinessTrigger::Destroy,
   };
-  let actual_changed = status.actual != actual.to_string();
-  let health_changed = status.health != health.to_string();
-  if !CargoDb::observe_runtime_status(
-    &cargo,
-    live.incarnation_key,
-    operation.map(|operation| operation.key),
-    actual,
-    health,
-    guard.clone(),
-    &state.inner.pool,
-  )
-  .await?
-  {
-    return Ok(None);
-  }
-  if !ready {
-    state
-      .emit_normal_native_action_sync(&cargo, NativeEventAction::Unhealthy)
-      .await;
-    return Ok(Some(false));
-  }
-  for action in
-    successful_cargo_readiness_actions(actual_changed, health_changed)
-  {
-    state.emit_normal_native_action_sync(&cargo, action).await;
-  }
-  Ok(Some(true))
-}
-
-// Legacy/bootstrap containers may have no operation labels, but callers must
-// first establish their exact durable mapping. An unchanged slot may retain
-// its creation revision after a completed rollout. Partial or foreign
-// incarnation identities never qualify as observations of the current Cargo.
-fn cargo_observation_identity_matches(
-  incarnation: uuid::Uuid,
-  labels: Option<&HashMap<String, String>>,
-) -> bool {
-  let Some(labels) = labels else {
-    return false;
-  };
-  use utils::container::cargo::{
-    LABEL_INCARNATION, LABEL_OPERATION, LABEL_SPEC,
-  };
-  match (
-    labels.get(LABEL_INCARNATION),
-    labels.get(LABEL_SPEC),
-    labels.get(LABEL_OPERATION),
-  ) {
-    (None, None, None) => true,
-    (Some(current_incarnation), Some(current_spec), Some(operation)) => {
-      current_incarnation.parse::<uuid::Uuid>() == Ok(incarnation)
-        && current_spec.parse::<uuid::Uuid>().is_ok()
-        && operation.parse::<uuid::Uuid>().is_ok()
-    }
-    _ => false,
-  }
-}
-
-async fn handle_cargo_health_event(
-  kind_key: &str,
-  id: &str,
-  action: &str,
-  state: &SystemState,
-) -> IoResult<()> {
-  let _ = reduce_cargo_runtime_readiness(kind_key, id, action, state).await?;
-  Ok(())
+  cargo::reduce_runtime_readiness(kind_key, source, trigger, state, guard).await
 }
 
 fn process_observation<'a>(
@@ -716,8 +605,34 @@ fn process_observation<'a>(
   (action, note, None)
 }
 
+pub(crate) async fn finish_destroy(
+  deleted: IoResult<bool>,
+  active_cargo: Option<&str>,
+  state: &SystemState,
+) -> IoResult<()> {
+  if matches!(deleted, Ok(true)) {
+    state
+      .inner
+      .pending_observations
+      .process_sync
+      .store(true, Ordering::Relaxed);
+  }
+  // Even if cleanup failed, a fresh inspection and filtered list can
+  // prove that the attached ID is gone. Keep the cleanup error visible.
+  if let Some(key) = active_cargo
+    && let Err(error) =
+      reduce_cargo_runtime_readiness(key, None, "destroy", state).await
+  {
+    if deleted.is_ok() {
+      return Err(error);
+    }
+    log::warn!("event::docker Cargo {key} destroy readiness: {error}");
+  }
+  deleted.map(|_| ())
+}
+
 /// Take actions when a docker event is received
-async fn exec_docker(
+pub(crate) async fn exec_docker(
   event: &EventMessage,
   state: &SystemState,
 ) -> IoResult<()> {
@@ -756,7 +671,11 @@ async fn exec_docker(
   let id = actor.id.unwrap_or_default();
   let name = attributes.get("name").cloned().unwrap_or_default();
   let action = action.as_str();
+  if kind == EventActorKind::Vm {
+    note_vm_runtime_event(&kind_key, &name, action);
+  }
   let mut observation_refreshed = false;
+  let mut vm_start_refresh = Ok(());
   let exit_code = attributes
     .get("exitCode")
     .and_then(|code| code.parse().ok());
@@ -798,17 +717,27 @@ async fn exec_docker(
   }
   match action {
     "start" => {
-      let mut is_active_cargo_runtime_event = false;
+      let mut cargo_update = None;
       if kind == EventActorKind::Cargo {
-        let current_name =
+        let (current_name, update) =
           refresh_process_observation(&id, &name, &kind, state).await?;
         observation_refreshed = true;
-        is_active_cargo_runtime_event =
-          labels_describe_active_cargo_runtime(&name, Some(&attributes))
-            && labels_describe_active_cargo_runtime(
-              &current_name,
-              Some(&attributes),
-            );
+        if labels_describe_active_cargo_runtime(&name, Some(&attributes))
+          && labels_describe_active_cargo_runtime(
+            &current_name,
+            Some(&attributes),
+          )
+        {
+          cargo_update = Some((id.as_str(), update));
+        }
+      } else if kind == EventActorKind::Vm {
+        // Record the new run before looking at aggregate status, even if it
+        // still says Start. A missing row must not suppress the VM event.
+        vm_start_refresh =
+          refresh_process_observation(&id, &name, &kind, state)
+            .await
+            .map(|_| ());
+        observation_refreshed = true;
       }
       let actual_status =
         ObjPsStatusDb::read_by_pk(&kind_key, &state.inner.pool).await?;
@@ -817,7 +746,7 @@ async fn exec_docker(
         // Cargo reconciler. A sandbox, init container, or the first app start
         // event must never promote the whole Cargo.
         (EventActorKind::Cargo, actual)
-          if is_active_cargo_runtime_event
+          if cargo_update.is_some()
             && !reconciliation_owns_cargo_health(
               actual,
               &actual_status.prev_actual,
@@ -826,7 +755,7 @@ async fn exec_docker(
         {
           let _ = reduce_cargo_runtime_readiness(
             &kind_key,
-            &id,
+            cargo_update,
             "container start",
             state,
           )
@@ -838,18 +767,15 @@ async fn exec_docker(
             && !name.ends_with(".init.v") =>
         {
           if let Some(guard) = vm_runtime_failure_guard(&kind_key) {
-            handle_vm_runtime_start(&kind_key, &id, event_time, state, guard)
-              .await?;
+            handle_vm_runtime_start(&id, event_time, state, guard).await?;
           } else {
             let lock = utils::container::vm::lifecycle_lock(&kind_key);
-            let key = kind_key.clone();
             let id = id.clone();
             let state = state.clone();
             rt::spawn(async move {
               let guard = lock.observe_owned().await;
               if let Err(error) =
-                handle_vm_runtime_start(&key, &id, event_time, &state, guard)
-                  .await
+                handle_vm_runtime_start(&id, event_time, &state, guard).await
               {
                 log::warn!("event::docker deferred VM start: {error}");
               }
@@ -860,7 +786,7 @@ async fn exec_docker(
       }
     }
     action if action.starts_with("health_status:") => {
-      let current_name =
+      let (current_name, update) =
         refresh_process_observation(&id, &name, &kind, state).await?;
       observation_refreshed = true;
       if kind == EventActorKind::Cargo
@@ -869,16 +795,21 @@ async fn exec_docker(
           &current_name,
           Some(&attributes),
         )
-        && let Err(err) =
-          handle_cargo_health_event(&kind_key, &id, action, state).await
+        && let Err(err) = reduce_cargo_runtime_readiness(
+          &kind_key,
+          Some((&id, update)),
+          action,
+          state,
+        )
+        .await
       {
         log::warn!("event::docker health_status: {err}");
       }
     }
     "die" => {
-      let current_name =
+      let (current_name, update) =
         match refresh_process_observation(&id, &name, &kind, state).await {
-          Ok(name) => name,
+          Ok(observed) => observed,
           Err(error) => {
             // Replacement can remove the exited container and process row
             // before this queued event is consumed. Keep its event even when
@@ -918,7 +849,7 @@ async fn exec_docker(
                 .await?;
             if reduce_cargo_runtime_readiness(
               &kind_key,
-              &id,
+              Some((&id, update)),
               "container die",
               state,
             )
@@ -966,8 +897,17 @@ async fn exec_docker(
     }
     "destroy" => {
       state.spawn_emit_event(event);
-      let _ = ProcessDb::del_by_pk(&id, &state.inner.pool).await;
-      return Ok(());
+      let deleted = ProcessDb::delete_destroyed(
+        &id,
+        &kind_key,
+        &state.inner.config.hostname,
+        &state.inner.pool,
+      )
+      .await;
+      let active_cargo = (kind == EventActorKind::Cargo
+        && labels_describe_active_cargo_runtime(&name, Some(&attributes)))
+      .then_some(kind_key.as_str());
+      return finish_destroy(deleted, active_cargo, state).await;
     }
     "create" => {
       state.spawn_emit_event(event);
@@ -977,7 +917,7 @@ async fn exec_docker(
   }
   state.spawn_emit_event(event);
   if !observation_refreshed {
-    let current_name =
+    let (current_name, update) =
       refresh_process_observation(&id, &name, &kind, state).await?;
     if cargo_pause_affects_readiness(
       &kind,
@@ -986,11 +926,16 @@ async fn exec_docker(
       &current_name,
       &attributes,
     ) {
-      let _ =
-        reduce_cargo_runtime_readiness(&kind_key, &id, action, state).await?;
+      let _ = reduce_cargo_runtime_readiness(
+        &kind_key,
+        Some((&id, update)),
+        action,
+        state,
+      )
+      .await?;
     }
   }
-  Ok(())
+  vm_start_refresh
 }
 
 async fn refresh_observation_loop<F, R>(
@@ -1028,7 +973,10 @@ async fn refresh_observation_loop<F, R>(
 }
 
 /// Create a new thread with his own loop to analyze events from docker
-pub fn analyze(state: &SystemState) {
+pub fn analyze(
+  state: &SystemState,
+  inventory: tokio::sync::oneshot::Receiver<IoResult<()>>,
+) {
   const NETWORK_RECONCILE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
   const PROCESS_RECONCILE_INTERVAL: std::time::Duration =
@@ -1051,16 +999,31 @@ pub fn analyze(state: &SystemState) {
     // The single sender has one reserved slot; no extra buffer coalesces
     // reconnects into at most one pending inventory request.
     let (mut reconnect, reconnects) = mpsc::channel(0);
+    let mut initial = Some(inventory);
     let refresh = refresh_observation_loop(
-      || async {
-        // Network failures have their own periodic retry above. They must
-        // not suppress fresh process observations or their completion event.
-        if let Err(err) =
-          utils::container::network::reconcile_networks(&state).await
-        {
-          log::warn!("event::network: reconciliation failed: {err}");
+      || {
+        let initial = initial.take();
+        let state = &state;
+        async move {
+          // Startup already inventories Docker. Let the event stream run in
+          // parallel and queue reconnects without racing a second full scan.
+          if let Some(initial) = initial {
+            return initial.await.unwrap_or_else(|_| {
+              Err(nanocl_error::io::IoError::interrupted(
+                "Docker inventory",
+                "Startup scan cancelled",
+              ))
+            });
+          }
+          // Network failures have their own periodic retry above. They must
+          // not suppress fresh process observations or their completion event.
+          if let Err(err) =
+            utils::container::network::reconcile_networks(state).await
+          {
+            log::warn!("event::network: reconciliation failed: {err}");
+          }
+          utils::system::refresh_process_observations(state).await
         }
-        utils::system::refresh_process_observations(&state).await
       },
       reconnects,
       PROCESS_RECONCILE_INTERVAL,
@@ -1224,44 +1187,7 @@ mod tests {
     assert_eq!(attempts.get(), 5);
   }
 
-  #[test]
-  fn cargo_observation_rejects_foreign_and_partial_runtime_identity() {
-    use super::cargo_observation_identity_matches;
-    use crate::utils::container::cargo::{
-      LABEL_INCARNATION, LABEL_OPERATION, LABEL_SPEC,
-    };
-    let incarnation = uuid::Uuid::new_v4();
-    let spec = uuid::Uuid::new_v4();
-    let mut labels = std::collections::HashMap::from([
-      (LABEL_INCARNATION.into(), incarnation.to_string()),
-      (LABEL_SPEC.into(), spec.to_string()),
-      (LABEL_OPERATION.into(), uuid::Uuid::new_v4().to_string()),
-    ]);
-    assert!(cargo_observation_identity_matches(
-      incarnation,
-      Some(&labels)
-    ));
-    assert!(!cargo_observation_identity_matches(
-      uuid::Uuid::new_v4(),
-      Some(&labels)
-    ));
-    labels.insert(LABEL_SPEC.into(), uuid::Uuid::new_v4().to_string());
-    assert!(
-      cargo_observation_identity_matches(incarnation, Some(&labels)),
-      "exact mapped slots can retain an earlier creation revision"
-    );
-    labels.remove(LABEL_OPERATION);
-    assert!(!cargo_observation_identity_matches(
-      incarnation,
-      Some(&labels)
-    ));
-    labels.clear();
-    assert!(cargo_observation_identity_matches(
-      incarnation,
-      Some(&labels)
-    ));
-    assert!(!cargo_observation_identity_matches(incarnation, None));
-  }
+  use nanocl_stubs::system::ObjPsHealthStatusKind;
 
   use std::collections::HashMap;
 
@@ -1534,39 +1460,6 @@ mod tests {
   }
 
   #[test]
-  fn reconciliation_owns_in_progress_and_failed_update_events() {
-    assert!(reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Starting.to_string(),
-      &ObjPsStatusKind::Create.to_string()
-    ));
-    assert!(reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Updating.to_string(),
-      &ObjPsStatusKind::Start.to_string()
-    ));
-    assert!(reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Fail.to_string(),
-      &ObjPsStatusKind::Updating.to_string()
-    ));
-    assert!(!reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Start.to_string(),
-      &ObjPsStatusKind::Updating.to_string()
-    ));
-    assert!(!reconciliation_owns_cargo_health(
-      &ObjPsStatusKind::Fail.to_string(),
-      &ObjPsStatusKind::Start.to_string()
-    ));
-  }
-
-  #[test]
-  fn repeated_successful_status_does_not_emit_duplicate_actions() {
-    assert_eq!(
-      successful_cargo_readiness_actions(true, true),
-      vec![NativeEventAction::Start, NativeEventAction::Healthy]
-    );
-    assert!(successful_cargo_readiness_actions(false, false).is_empty());
-  }
-
-  #[test]
   fn pause_and_unpause_reconcile_only_active_required_cargo_runtime() {
     let app = HashMap::from([
       (LABEL_CARGO_ROLE.into(), "app".into()),
@@ -1741,6 +1634,16 @@ mod tests {
     ] {
       let lock = utils::container::vm::lifecycle_lock(key);
       let lifecycle = lock.clone().try_lock_owned().await.unwrap();
+      let name = format!("{key}.v");
+      for action in ["start", "die", "destroy"] {
+        let before = lock.watch_runtime();
+        note_vm_runtime_event(key, &format!("{key}.init.v"), action);
+        note_vm_runtime_event(key, &name, "health_status: healthy");
+        assert!(before.is_current(key));
+        note_vm_runtime_event(key, &name, action);
+        assert!(!before.is_current(key));
+        assert!(lock.watch_runtime().is_current(key));
+      }
       let mut runtime: ContainerInspectResponse =
         serde_json::from_value(serde_json::json!({
           "Id": "same-runtime-id",
@@ -1951,8 +1854,8 @@ mod tests {
    {
     use crate::{
       models::{
-        DistributedMutexDb, DistributedMutexPartial, OperationOwner,
-        SystemStateInner, VmObjCreateIn,
+        DistributedMutexDb, DistributedMutexPartial, OperationDb,
+        OperationOwner, SystemStateInner, VmObjCreateIn,
       },
       objects::generic::ObjCreate,
     };
@@ -1975,6 +1878,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };
@@ -2069,15 +1973,9 @@ mod tests {
         let guard = utils::container::vm::lifecycle_lock(key)
           .observe_owned()
           .await;
-        handle_vm_runtime_start(
-          key,
-          "delayed-container-id",
-          Some(1),
-          &state,
-          guard,
-        )
-        .await
-        .unwrap();
+        handle_vm_runtime_start("delayed-container-id", Some(1), &state, guard)
+          .await
+          .unwrap();
         let guard = utils::container::vm::lifecycle_lock(key)
           .observe_owned()
           .await;

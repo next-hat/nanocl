@@ -15,10 +15,11 @@ use nanocl_stubs::{
 
 use crate::{
   models::{
-    AcceptedCargoOperation, CargoAdmission, CargoDb, CargoOperationLease,
-    CargoReplicaAssignment, CargoReplicaDb, CargoRuntimeContext,
-    CargoRuntimeError, EventDb, NodeDb, ObjPsStatusDb, ObjPsStatusUpdate,
-    OperationDb, OperationOwner, ProcessDb, RuntimeError, SystemState,
+    AcceptedCargoOperation, CargoAdmission, CargoDb, CargoLifecycleGuard,
+    CargoOperationLease, CargoReplicaAssignment, CargoReplicaDb,
+    CargoRuntimeContext, CargoRuntimeError, EventDb, NodeDb, ObjPsStatusDb,
+    ObjPsStatusUpdate, OperationDb, OperationOwner, ProcessDb, RuntimeError,
+    SystemState,
   },
   repositories::generic::*,
   utils::{self, container::generic::SelectionPlan},
@@ -108,10 +109,12 @@ where
 }
 
 pub(crate) fn http_error(error: IoError) -> HttpError {
-  if error.inner.kind() == std::io::ErrorKind::WouldBlock {
-    HttpError::conflict(error.to_string())
-  } else {
-    error.into()
+  match error.inner.kind() {
+    std::io::ErrorKind::WouldBlock => HttpError::conflict(error),
+    std::io::ErrorKind::TimedOut => {
+      HttpError::new(ntex::http::StatusCode::GATEWAY_TIMEOUT, error)
+    }
+    _ => error.into(),
   }
 }
 
@@ -187,12 +190,7 @@ where
   F: Future<Output = HttpResult<AcceptedCargoOperation>> + 'static,
 {
   let lock = utils::container::cargo::lifecycle_lock(key);
-  let guard = match admission {
-    CargoAdmission::SecretRefresh { .. } => lock.lock_owned().await,
-    _ => lock
-      .try_lock_owned()
-      .map_err(|_| HttpError::conflict("A Cargo lifecycle action is active"))?,
-  };
+  let guard = lock.admit_owned(&admission).await.map_err(http_error)?;
   let key = key.to_owned();
   let state = state.clone();
   let (reply, response) = tokio::sync::oneshot::channel();
@@ -1187,9 +1185,16 @@ async fn execute(
           "Cargo operation {} notification failed: {error}",
           accepted.operation.key
         );
-        return Err(error);
+        reported = Err(error);
+        break;
       }
     }
+  }
+  if settled {
+    utils::container::cargo::retry_pending_readiness(
+      &accepted.operation.resource_key,
+      &event_state,
+    );
   }
   reported
 }
@@ -1200,35 +1205,12 @@ fn is_targeted_action(action: &str) -> bool {
 
 /// The receiver owns delegated work independently from the HTTP request.
 /// Only the coordinator settles the shared operation after node acknowledgments.
-pub(crate) async fn run_node_start(
-  operation: OperationDb,
-  replicas: Vec<CargoReplicaTask>,
-  state: &SystemState,
-) -> IoResult<()> {
-  run_node(operation, Some(replicas), state).await
-}
-pub(crate) async fn run_node_delete(
-  operation: OperationDb,
-  state: &SystemState,
-) -> IoResult<()> {
-  run_node(operation, None, state).await
-}
-async fn run_node(
+pub(crate) async fn run_node(
   operation: OperationDb,
   replicas: Option<Vec<CargoReplicaTask>>,
+  guard: CargoLifecycleGuard,
   state: &SystemState,
 ) -> IoResult<()> {
-  let guard = utils::container::cargo::lifecycle_lock(&operation.resource_key)
-    .try_lock_owned()
-    .map_err(|_| {
-      IoError::with_context(
-        "Cargo delegated operation",
-        std::io::Error::new(
-          std::io::ErrorKind::WouldBlock,
-          "A local Cargo worker is active",
-        ),
-      )
-    })?;
   let lease = (std::sync::Arc::new(guard), None);
   let state = CargoRuntimeContext {
     operation,
@@ -1922,6 +1904,27 @@ mod tests {
     ));
     remote.context = Some("Cargo update rolled back".into());
     assert!(RuntimeError::is_uncertain(&remote));
+  }
+
+  #[test]
+  fn cargo_admission_timeouts_return_http_gateway_timeout() {
+    let timeout = IoError::with_context(
+      "Cargo lifecycle observation",
+      std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "observation timed out",
+      ),
+    );
+    let start = crate::services::node_start_error(
+      timeout.clone(),
+      uuid::Uuid::nil(),
+      uuid::Uuid::nil(),
+      uuid::Uuid::nil(),
+    );
+    let delete = http_error(timeout);
+    assert_eq!(start.status, ntex::http::StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(delete.status, start.status);
+    assert_eq!(delete.msg, start.msg);
   }
 
   #[test]

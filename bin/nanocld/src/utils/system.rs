@@ -1,4 +1,7 @@
 mod cargo_bootstrap;
+mod runtime_status;
+#[cfg(test)]
+mod runtime_tests;
 
 use std::{
   collections::{BTreeMap, HashMap, HashSet},
@@ -27,9 +30,11 @@ use nanocl_stubs::{
 
 use crate::{
   models::{
-    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, CargoReplicaProcessRole,
-    NamespaceDb, NewCargoReplicaDb, NewCargoReplicaProcessDb, ObjPsStatusDb,
-    OperationDb, ProcessDb, ProcessUpdateDb, SpecDb, SystemState,
+    CargoDb, CargoLifecycleGuard, CargoReplicaDb, CargoReplicaProcessDb,
+    CargoReplicaProcessRole, NamespaceDb, NewCargoReplicaDb,
+    NewCargoReplicaProcessDb, ObjPsStatusDb, OperationDb, ProcessDb,
+    ProcessObservationUpdate, ProcessUpdateDb, RuntimeInventory, SpecDb,
+    SystemState,
   },
   repositories::{
     cargo_operation::lock_bootstrap_cargo,
@@ -192,6 +197,11 @@ fn reattach_cargo_process(
       ),
     ).into());
   }
+  if mapping.process_key.as_deref() == Some(process_key)
+    && mapping.essential == essential
+  {
+    return Ok(());
+  }
   diesel::update(cargo_replica_processes::table.find(mapping.key))
     .set((
       cargo_replica_processes::process_key.eq(Some(process_key)),
@@ -211,6 +221,9 @@ fn sync_cargo_status(
     .find(cargo_key)
     .for_update()
     .first::<ObjPsStatusDb>(conn)?;
+  if status.wanted == "start" && status.actual == actual.to_string() {
+    return Ok(());
+  }
   diesel::update(object_process_statuses::table.find(cargo_key))
     .set((
       object_process_statuses::wanted.eq(ObjPsStatusKind::Start.to_string()),
@@ -328,6 +341,9 @@ fn persist_reconstructed_mappings(
         ),
       ).into());
     }
+    if mapping.process_key.is_some() {
+      continue;
+    }
     diesel::update(cargo_replica_processes::table.find(mapping.key))
       .set((
         cargo_replica_processes::process_key.eq(Some(&process.process_key)),
@@ -356,7 +372,7 @@ async fn persist_bootstrap_observations(
   incarnation: uuid::Uuid,
   observed: &[CargoBootstrapProcess],
   reconstructed: Option<&ReconstructedCargo>,
-  guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+  guard: Arc<CargoLifecycleGuard>,
   state: &SystemState,
 ) -> IoResult<()> {
   if observed
@@ -404,7 +420,12 @@ async fn persist_bootstrap_observations(
       }
       if let Some(reconstructed) = &reconstructed {
         persist_reconstructed_mappings(conn, key, reconstructed, &node_name)?;
-        sync_cargo_status(conn, key, reconstructed.actual.clone())?;
+        // A running installer container can be unhealthy. Once adopted,
+        // leave its steady-state status to the same guarded readiness check
+        // as other Cargoes, even on subsequent daemon boots.
+        if expected.status.wanted == ObjPsStatusKind::Create {
+          sync_cargo_status(conn, key, reconstructed.actual.clone())?;
+        }
       } else {
         for process in &observed {
           reattach_cargo_process(
@@ -433,7 +454,7 @@ async fn persist_bootstrap_observations(
 async fn persist_reconstructed_cargo(
   cargo_key: &str,
   reconstructed: &ReconstructedCargo,
-  guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+  guard: Arc<CargoLifecycleGuard>,
   state: &SystemState,
 ) -> IoResult<()> {
   reconstructed.spec.validate().map_err(|error| {
@@ -579,21 +600,23 @@ pub async fn register_namespace(
   Ok(())
 }
 
-fn stale_process_ids(initial: Vec<String>, observed: &[String]) -> Vec<String> {
-  let observed = observed.iter().map(String::as_str).collect::<HashSet<_>>();
-  initial
-    .into_iter()
-    .filter(|id| !observed.contains(id.as_str()))
-    .collect()
+fn stale_process_ids<'a>(
+  initial: Vec<String>,
+  observed: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+  let mut unlisted = initial.into_iter().collect::<HashSet<_>>();
+  for id in observed {
+    if unlisted.is_empty() {
+      break;
+    }
+    unlisted.remove(id);
+  }
+  unlisted.into_iter().collect()
 }
 
-/// Refresh existing observations and publish completed scans, including partial
-/// results. This does not adopt, start, stop, or remove workloads.
-pub(crate) async fn refresh_process_observations(
-  state: &SystemState,
-) -> IoResult<()> {
+async fn local_processes(state: &SystemState) -> IoResult<Vec<ProcessDb>> {
   let node = state.inner.config.hostname.clone();
-  let local = run_query_owned(&state.inner.pool, (), move |conn| {
+  run_query_owned(&state.inner.pool, (), move |conn| {
     Ok(
       processes::table
         .filter(processes::node_name.eq(&node))
@@ -601,93 +624,330 @@ pub(crate) async fn refresh_process_observations(
         .map_err(ProcessDb::map_err)?,
     )
   })
-  .await?;
-  let mut failure = None;
-  for process in local {
-    let instance = match state
-      .inner
-      .docker_api
-      .inspect_container(&process.key, None::<InspectContainerOptions>)
-      .await
-    {
-      Ok(instance) => instance,
-      Err(bollard_next::errors::Error::DockerResponseServerError {
-        status_code: 404,
-        ..
-      }) => {
-        // Match destroy-event observation cleanup, fenced against concurrent
-        // writes. This never removes a replacement with a different Docker ID
-        // or changes the owning Cargo/VM/Job's desired lifecycle state.
-        if let Err(error) = process
-          .delete_observation_if_current(&state.inner.pool)
-          .await
-        {
-          log::warn!("Process observation {}: {error}", process.key);
-          failure.get_or_insert(error);
-        }
-        continue;
-      }
-      Err(error) => {
-        let error = *error.map_err_context(|| "Refresh process observations");
-        log::warn!("Process observation {}: {error}", process.key);
-        failure.get_or_insert(error);
-        continue;
-      }
+  .await
+}
+
+/// Docker rotates probe timestamps even when every result is identical.
+/// Preserve the last material observation in that case, including its time.
+/// Compare in place to avoid cloning either full inspect response.
+fn same_process_data(
+  previous: &serde_json::Value,
+  current: &serde_json::Value,
+) -> bool {
+  use serde_json::Value;
+
+  fn same_except(a: &Value, b: &Value, except: &[&str]) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+      return false;
     };
+    a.len() == b.len()
+      && a.iter().all(|(key, value)| {
+        b.get(key)
+          .is_some_and(|other| except.contains(&key.as_str()) || other == value)
+      })
+  }
+
+  let (before, after) =
+    (&previous["State"]["Health"], &current["State"]["Health"]);
+  let (Some(old), Some(new)) =
+    (before["Log"].as_array(), after["Log"].as_array())
+  else {
+    return previous == current;
+  };
+  // Until Docker's log fills, the same result can also be appended.
+  // Compare each added probe with the last known result so an intervening
+  // failure is still visible even if the latest probe has recovered.
+  old.len() <= new.len()
+    && new.iter().enumerate().all(|(index, probe)| {
+      old
+        .get(index)
+        .or_else(|| old.last())
+        .is_some_and(|prior| same_except(prior, probe, &["Start", "End"]))
+    })
+    && same_except(before, after, &["Log"])
+    && same_except(&previous["State"], &current["State"], &["Health"])
+    && same_except(previous, current, &["State"])
+}
+
+/// Event and inventory observations must agree on which changes matter.
+/// Compare the snapshot taken before inspection again at the write.
+pub(crate) async fn update_process_observation(
+  process: &ProcessDb,
+  name: &str,
+  instance: &ContainerInspectResponse,
+  state: &SystemState,
+) -> IoResult<ProcessObservationUpdate> {
+  if instance.id.as_deref() != Some(&process.key)
+    || process.node_name != state.inner.config.hostname
+  {
+    return Err(IoError::invalid_data(
+      "Process observation",
+      "Docker inspection contradicts process ownership",
+    ));
+  }
+  let data = serde_json::to_value(instance)
+    .map_err(|error| error.map_err_context(|| "Process observation"))?;
+  if name == process.name && same_process_data(&process.data, &data) {
+    return Ok(ProcessObservationUpdate::MatchesSnapshot);
+  }
+  // Labels on an immutable Docker ID cannot change. Overwriting them
+  // here would let a later check validate a conflict against itself.
+  if process.data["Config"]["Labels"].is_object()
+    && process.data["Config"]["Labels"] != data["Config"]["Labels"]
+  {
+    return Err(IoError::invalid_data(
+      "Process observation",
+      "Docker inspection changed immutable process labels",
+    ));
+  }
+  let stored = process
+    .update_observation_if_current(name.to_owned(), data, &state.inner.pool)
+    .await?;
+  Ok(if stored {
+    ProcessObservationUpdate::Stored
+  } else {
+    ProcessObservationUpdate::Superseded
+  })
+}
+
+/// Never overwrite a competing observation, even if the ID was missing
+/// when this inventory pass began.
+pub(crate) async fn insert_process_observation(
+  key: &str,
+  kind: &str,
+  instance: &ContainerInspectResponse,
+  state: &SystemState,
+) -> IoResult<bool> {
+  let observed =
+    ProcessDb::from(&new_process_observation(key, kind, instance, state)?);
+  run_query_owned(&state.inner.pool, (), move |conn| {
+    Ok(
+      diesel::insert_into(processes::table)
+        .values(&observed)
+        .on_conflict(processes::key)
+        .do_nothing()
+        .execute(conn)
+        .map_err(ProcessDb::map_err)?
+        == 1,
+    )
+  })
+  .await
+}
+
+/// Inspect the immutable ID after taking the Process snapshot. Neither an
+/// incomplete list nor a transient inspect failure establishes removal.
+async fn inspect_process(
+  id: &str,
+  kind: &str,
+  key: &str,
+  snapshot: Option<&ProcessDb>,
+  state: &SystemState,
+) -> IoResult<Option<(ContainerInspectResponse, bool)>> {
+  if snapshot.is_some_and(|row| row.kind != kind || row.kind_key != key) {
+    return Err(IoError::invalid_data(
+      "Process inventory",
+      "Process ownership changed",
+    ));
+  }
+  let instance = match state
+    .inner
+    .docker_api
+    .inspect_container(id, None::<InspectContainerOptions>)
+    .await
+  {
+    Ok(instance) => instance,
+    Err(bollard_next::errors::Error::DockerResponseServerError {
+      status_code: 404,
+      ..
+    }) => return Ok(None),
+    Err(error) => return Err(*error.map_err_context(|| "Process inventory")),
+  };
+  let labels = instance
+    .config
+    .as_ref()
+    .and_then(|config| config.labels.as_ref());
+  let label = |label| {
+    labels
+      .and_then(|labels| labels.get(label))
+      .map(String::as_str)
+  };
+  let owner = match kind {
+    "cargo" => LABEL_CARGO_KEY,
+    "vm" => "io.nanocl.v",
+    "job" => "io.nanocl.j",
+    _ => {
+      return Err(IoError::invalid_data(
+        "Process inventory",
+        "Unknown process kind",
+      ));
+    }
+  };
+  if instance.id.as_deref() != Some(id)
+    || label(LABEL_KIND) != Some(kind)
+    || label(owner) != Some(key)
+  {
+    return Err(IoError::invalid_data(
+      "Process inventory",
+      "Docker inspection contradicts process ownership",
+    ));
+  }
+  let changed = if let Some(process) = snapshot {
     let name = instance
       .name
       .as_deref()
       .map(|name| name.trim_start_matches('/'))
       .filter(|name| !name.is_empty())
-      .unwrap_or(&process.name)
-      .to_owned();
-    let data = match serde_json::to_value(instance) {
-      Ok(data) => data,
-      Err(error) => {
-        let error = *error.map_err_context(|| "Process observation");
-        log::warn!("Process observation {}: {error}", process.key);
-        failure.get_or_insert(error);
-        continue;
+      .unwrap_or(&process.name);
+    update_process_observation(process, name, &instance, state).await?
+      == ProcessObservationUpdate::Stored
+  } else {
+    insert_process_observation(key, kind, &instance, state).await?
+  };
+  Ok(Some((instance, changed)))
+}
+
+/// Refresh existing observations, including unchanged rows. A previous
+/// attempt may have updated the Process but missed its aggregate commit.
+pub(crate) async fn refresh_process_observations(
+  state: &SystemState,
+) -> IoResult<()> {
+  let mut inventory = RuntimeInventory::default();
+  let pending = &state.inner.pending_observations;
+  let mut deferred = pending.bootstraps().clone();
+  let mut fresh = BTreeMap::<String, Vec<CargoBootstrapProcess>>::new();
+  for process in local_processes(state).await? {
+    let bootstrap = (process.kind == "cargo"
+      && deferred.contains_key(&process.kind_key))
+    .then(|| process.kind_key.clone());
+    let (instance, removed) = inventory.refresh(process, state).await;
+    let Some(key) = bootstrap else { continue };
+    let Some(instance) = instance else {
+      // Keep uncertain observations for the next scan. A confirmed removal
+      // invalidates this generation, even if its name has been reused.
+      deferred.remove(&key);
+      if removed {
+        pending.bootstraps().remove(&key);
       }
-    };
-    if name == process.name && data == process.data {
       continue;
-    }
-    match process
-      .update_observation_if_current(name, data, &state.inner.pool)
-      .await
-    {
-      Ok(true) => {}
-      Ok(false) => {
-        // Preserve the concurrent change and revisit this row on the next scan.
-        // A busy process must not prevent the rest of the inventory from syncing.
-        log::debug!(
-          "Refresh process observations: process {} changed during inspection",
-          process.key
-        );
-      }
+    };
+    match CargoBootstrapProcess::from_inspect(&instance) {
+      Ok(observed) => fresh.entry(key).or_default().push(observed),
       Err(error) => {
-        log::warn!("Process observation {}: {error}", process.key);
-        failure.get_or_insert(error);
+        deferred.remove(&key);
+        inventory.failure.get_or_insert(error);
       }
     }
   }
-  // Successful rows must reach observers even when another row needs a retry.
-  // An initial inventory-query failure returns before publishing this signal.
-  emit_process_sync(state);
-  match failure {
-    Some(error) => Err(error),
-    None => Ok(()),
+  for (key, ids) in deferred {
+    let observed = fresh.remove(&key).unwrap_or_default();
+    match retry_bootstrap_cargo(
+      &key,
+      &ids,
+      &observed,
+      &mut inventory.changed,
+      state,
+    )
+    .await
+    {
+      Ok(()) => {
+        pending.bootstraps().remove(&key);
+      }
+      Err(error) => {
+        inventory.failure.get_or_insert(error);
+      }
+    }
+  }
+  inventory.finish(state).await
+}
+
+/// A different local generation retires the retry. Incomplete evidence or a
+/// busy owner leaves it pending for the inventory worker's normal backoff.
+async fn retry_bootstrap_cargo(
+  key: &str,
+  ids: &HashSet<String>,
+  observed: &[CargoBootstrapProcess],
+  changed: &mut bool,
+  state: &SystemState,
+) -> IoResult<()> {
+  if observed.iter().any(|process| {
+    !ids.contains(&process.process_key)
+      || !bootstrap_labels_are_unowned(&process.labels)
+  }) {
+    return Ok(());
+  }
+  if observed.len() != ids.len() {
+    // A missing Process row is not a Docker removal. Inspect just the
+    // missing startup IDs and let the next complete scan decide adoption.
+    let seen = observed
+      .iter()
+      .map(|p| &p.process_key)
+      .collect::<HashSet<_>>();
+    for id in ids.iter().filter(|id| !seen.contains(id)) {
+      let Some((_, inserted)) =
+        inspect_process(id, "cargo", key, None, state).await?
+      else {
+        return Ok(());
+      };
+      *changed |= inserted;
+    }
+    return Err(IoError::interrupted(
+      "CargoBootstrap",
+      &format!("Incomplete Process snapshot for {key} during bootstrap retry"),
+    ));
+  }
+  // The regular refresh already inspected each immutable ID. Rule out
+  // new siblings before allowing adoption of the original set.
+  let listed = tokio::time::timeout(
+    std::time::Duration::from_secs(5),
+    cargo::listed_cargo_ids(key, state),
+  )
+  .await
+  .map_err(|_| {
+    IoError::interrupted(
+      "CargoBootstrap",
+      &format!("Docker list timed out for {key}"),
+    )
+  })??;
+  match listed {
+    Some(listed) if &listed == ids => {
+      sync_bootstrap_cargo(key, observed, state).await
+    }
+    Some(listed) if !listed.is_subset(ids) => Ok(()),
+    _ => Err(IoError::interrupted(
+      "CargoBootstrap",
+      &format!("Incomplete Docker list for {key} during bootstrap retry"),
+    )),
   }
 }
 
-/// Let observers re-read observations after a completed scan, including partial
-/// results. Each subscriber decides how to update its runtime.
-pub(crate) fn emit_process_sync(state: &SystemState) {
-  state.spawn_emit_event(EventPartial::process_inventory_sync(
-    state.inner.config.hostname.clone(),
-    vars::CONTROLLER_NAME.to_owned(),
-  ));
+/// Claim failed notifications and changes recorded by Docker events. Deferred
+/// Job refreshes can finish concurrently. A successful send must not clear a
+/// failure recorded by another sender while it was awaiting the store.
+async fn emit_process_sync(state: &SystemState, changed: bool) -> IoResult<()> {
+  use std::sync::atomic::Ordering;
+
+  let pending = &state.inner.pending_observations.process_sync;
+  if !pending.swap(false, Ordering::Relaxed) && !changed {
+    return Ok(());
+  }
+  // Avoid persisting a notification we already know cannot be delivered.
+  let result = if state.inner.event_emitter.is_closed() {
+    Err(IoError::interrupted(
+      "Process inventory",
+      "Event emitter closed",
+    ))
+  } else {
+    state
+      .emit_event(EventPartial::process_inventory_sync(
+        state.inner.config.hostname.clone(),
+        vars::CONTROLLER_NAME.to_owned(),
+      ))
+      .await
+  };
+  if result.is_err() {
+    pending.store(true, Ordering::Relaxed);
+  }
+  result
 }
 
 /// The caller holds the Job lifecycle lock from inspection through the Process write.
@@ -695,7 +955,7 @@ async fn sync_listed_job_process(
   key: &str,
   id: &str,
   state: &SystemState,
-) -> IoResult<()> {
+) -> IoResult<bool> {
   let pool = &state.inner.pool;
   let snapshot = match ProcessDb::read_by_pk(id, pool).await {
     Ok(process)
@@ -714,60 +974,13 @@ async fn sync_listed_job_process(
     Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => None,
     Err(error) => return Err(error),
   };
-  let runtime = match state.inner.docker_api.inspect_container(id, None).await {
-    Ok(runtime) => runtime,
-    Err(bollard_next::errors::Error::DockerResponseServerError {
-      status_code: 404,
-      ..
-    }) => {
-      if let Some(snapshot) = snapshot {
-        snapshot.delete_observation_if_current(pool).await?;
-      }
-      return Ok(());
-    }
-    Err(err) => return Err(*err.map_err_context(|| "Sync Job process")),
-  };
-  let labels = runtime
-    .config
-    .as_ref()
-    .and_then(|config| config.labels.as_ref());
-  let label = |key| {
-    labels
-      .and_then(|labels| labels.get(key))
-      .map(String::as_str)
-  };
-  if runtime.id.as_deref() != Some(id)
-    || label(LABEL_KIND) != Some("job")
-    || label("io.nanocl.j") != Some(key)
-  {
-    return Err(IoError::invalid_data(
-      "Sync Job process",
-      "Docker inspection contradicts the listed Job container",
-    ));
+  match inspect_process(id, "job", key, snapshot.as_ref(), state).await? {
+    Some((_, changed)) => Ok(changed),
+    None => match snapshot {
+      Some(process) => process.delete_observation_if_current(pool).await,
+      None => Ok(false),
+    },
   }
-  if let Some(snapshot) = snapshot {
-    let data = serde_json::to_value(&runtime)
-      .map_err(|err| err.map_err_context(|| "Process"))?;
-    let name = runtime.name.as_deref().unwrap_or_default().replace('/', "");
-    if name != snapshot.name || data != snapshot.data {
-      snapshot
-        .update_observation_if_current(name, data, pool)
-        .await?;
-    }
-    return Ok(());
-  }
-  let observed =
-    ProcessDb::from(&new_process_observation(key, "job", &runtime, state)?);
-  run_query_owned(pool, (), move |conn| {
-    diesel::insert_into(processes::table)
-      .values(&observed)
-      .on_conflict(processes::key)
-      .do_nothing()
-      .execute(conn)
-      .map_err(ProcessDb::map_err)?;
-    Ok(())
-  })
-  .await
 }
 
 /// The caller holds the Job lock. Only failed immutable IDs need another inspection.
@@ -775,12 +988,16 @@ async fn sync_job_process_batch(
   key: &str,
   ids: Vec<String>,
   state: &SystemState,
+  changed: &mut bool,
 ) -> Vec<String> {
   let mut pending = Vec::new();
   for id in ids {
-    if let Err(error) = sync_listed_job_process(key, &id, state).await {
-      log::warn!("Bootstrap Job {key} process {id}: {error}");
-      pending.push(id);
+    match sync_listed_job_process(key, &id, state).await {
+      Ok(updated) => *changed |= updated,
+      Err(error) => {
+        log::warn!("Bootstrap Job {key} process {id}: {error}");
+        pending.push(id);
+      }
     }
   }
   pending
@@ -791,13 +1008,13 @@ async fn sync_deferred_job_processes(
   mut ids: Vec<String>,
   state: SystemState,
 ) {
-  let total = ids.len();
+  let mut changed = false;
   for delay_ms in [0, 250, 1_000] {
     if delay_ms != 0 {
       tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
     let _guard = job::lifecycle_lock(&key).lock_owned().await;
-    ids = sync_job_process_batch(&key, ids, &state).await;
+    ids = sync_job_process_batch(&key, ids, &state, &mut changed).await;
     if ids.is_empty() {
       break;
     }
@@ -807,61 +1024,9 @@ async fn sync_deferred_job_processes(
       "Bootstrap Job {key}: exhausted Process refresh retries for {ids:?}"
     );
   }
-  if ids.len() < total {
-    emit_process_sync(&state);
+  if let Err(error) = emit_process_sync(&state, changed).await {
+    log::warn!("Deferred Job inventory notification: {error}");
   }
-}
-
-/// An incomplete Job listing can hide an ID that used to belong to a Cargo or
-/// VM. Forget its cached observation only after a fresh 404 for that exact ID.
-async fn cleanup_unlisted_non_job_processes(
-  ids: Vec<String>,
-  state: &SystemState,
-) -> IoResult<()> {
-  if ids.is_empty() {
-    return Ok(());
-  }
-  let node = state.inner.config.hostname.clone();
-  let pool = &state.inner.pool;
-  let snapshots = run_query_owned(pool, (), move |conn| {
-    Ok(
-      processes::table
-        .filter(processes::key.eq_any(ids))
-        .filter(processes::node_name.eq(node))
-        .filter(processes::kind.eq_any(["cargo", "vm"]))
-        .load::<ProcessDb>(conn)
-        .map_err(ProcessDb::map_err)?,
-    )
-  })
-  .await?;
-  let mut first_error = None;
-  let mut removed = false;
-  for snapshot in snapshots {
-    let result = match state
-      .inner
-      .docker_api
-      .inspect_container(&snapshot.key, None)
-      .await
-    {
-      Ok(_) => continue,
-      Err(bollard_next::errors::Error::DockerResponseServerError {
-        status_code: 404,
-        ..
-      }) => snapshot.delete_observation_if_current(pool).await,
-      Err(error) => Err(*error.map_err_context(|| "Confirm stale Process")),
-    };
-    match result {
-      Ok(changed) => removed |= changed,
-      Err(error) => {
-        log::warn!("Bootstrap stale Process {}: {error}", snapshot.key);
-        first_error.get_or_insert(error);
-      }
-    }
-  }
-  if removed {
-    emit_process_sync(state);
-  }
-  first_error.map_or(Ok(()), Err)
 }
 
 /// Rebuild observed process rows and adopt installer/bootstrap Cargoes whose
@@ -870,18 +1035,17 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
   log::info!("system::sync_processes: starting");
   // Bound cleanup to rows that existed before Docker inventory. An admitted
   // operation may insert new rows while the scan is in progress.
-  let node_name = state.inner.config.hostname.clone();
-  let initial_ids = run_query_owned(&state.inner.pool, (), move |conn| {
-    transaction(conn, |conn| {
-      Ok(
-        processes::table
-          .filter(processes::node_name.eq(&node_name))
-          .select(processes::key)
-          .load::<String>(conn)?,
-      )
-    })
-  })
-  .await?;
+  let mut initial_jobs = Vec::new();
+  let mut initial = HashMap::new();
+  for process in local_processes(state).await? {
+    if process.kind == "job" {
+      initial_jobs.push(process.key);
+    } else {
+      initial.insert(process.key.clone(), process);
+    }
+  }
+  let mut inventory = RuntimeInventory::default();
+  let mut skip_bootstrap = HashSet::new();
   let options = Some(ListContainersOptions {
     all: true,
     ..Default::default()
@@ -892,7 +1056,14 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
     .list_containers(options)
     .await
     .map_err(|err| err.map_err_context(|| "SyncInstance"))?;
-  let mut ids = Vec::new();
+  // A listed ID is present even when its labels are incomplete or a Job
+  // refresh must be deferred. Cargo and VM cleanup uses immutable-ID GETs.
+  let stale_jobs = stale_process_ids(
+    initial_jobs,
+    containers
+      .iter()
+      .filter_map(|container| container.id.as_ref()),
+  );
   let mut observed_cargoes =
     BTreeMap::<String, Vec<CargoBootstrapProcess>>::new();
   let mut jobs = BTreeMap::<String, Vec<String>>::new();
@@ -915,14 +1086,12 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
         .and_then(|labels| labels.get("io.nanocl.j"))
         .filter(|key| !key.trim().is_empty())
       {
-        jobs.entry(key.clone()).or_default().push(id.clone());
+        jobs.entry(key.clone()).or_default().push(id);
       } else {
         incomplete_job.get_or_insert_with(|| {
           format!("Docker listed Job container {id} without a Job name label")
         });
       }
-      // A listed ID is present even when its Job refresh must be deferred.
-      ids.push(id);
     } else {
       others.push(container_summary);
     }
@@ -931,7 +1100,7 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
   for (key, listed) in jobs {
     let pending = if let Ok(_guard) = job::lifecycle_lock(&key).try_lock_owned()
     {
-      sync_job_process_batch(&key, listed, state).await
+      sync_job_process_batch(&key, listed, state, &mut inventory.changed).await
     } else {
       listed
     };
@@ -952,146 +1121,220 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
     let Some(key) = key else {
       continue;
     };
-    let id = container_summary.id.unwrap_or_default();
-    let container = state
-      .inner
-      .docker_api
-      .inspect_container(&id, None::<InspectContainerOptions>)
-      .await
-      .map_err(|err| err.map_err_context(|| "SyncInstance"))?;
-    sync_process(key, kind, &container, state).await?;
-    if kind == "cargo" {
-      let observed = CargoBootstrapProcess::from_inspect(&container)?;
-      observed_cargoes
-        .entry(key.clone())
-        .or_default()
-        .push(observed);
-    }
-    ids.push(id);
-  }
-  for (cargo_key, observed) in observed_cargoes {
-    let guard = Arc::new(cargo::lifecycle_lock(&cargo_key).lock_owned().await);
-    if observed
-      .iter()
-      .any(|process| !bootstrap_labels_are_unowned(&process.labels))
-    {
-      log::debug!(
-        "system::sync_processes: Cargo {cargo_key} has operation-owned runtime; keeping observations only"
-      );
+    let Some(id) = container_summary.id.filter(|id| !id.trim().is_empty())
+    else {
+      if kind == "cargo" {
+        skip_bootstrap.insert(key.clone());
+      }
+      inventory.failure.get_or_insert_with(|| {
+        IoError::invalid_data(
+          "Process inventory",
+          "Missing Docker container ID",
+        )
+      });
       continue;
+    };
+    let snapshot = initial.remove(&id);
+    let (Some(container), changed) = inventory
+      .inspect(&id, kind, key, snapshot.as_ref(), state)
+      .await
+    else {
+      if kind == "cargo" {
+        skip_bootstrap.insert(key.clone());
+      }
+      continue;
+    };
+    if !changed && let Some(row) = snapshot {
+      inventory.unwritten.insert(id, row);
     }
-    match CargoDb::read_by_pk(&cargo_key, &state.inner.pool).await {
-      Ok((live, spec, status)) => {
-        let incarnation = live.incarnation_key;
-        let cargo = CargoDb::transform((live, spec, status))?;
-        if OperationDb::current("Cargo", &cargo_key, &state.inner.pool)
-          .await?
-          .is_some()
-          || matches!(
-            cargo.status.actual,
-            ObjPsStatusKind::Starting
-              | ObjPsStatusKind::Updating
-              | ObjPsStatusKind::Destroying
-              | ObjPsStatusKind::Stopping
-          )
-        {
-          log::debug!(
-            "system::sync_processes: Cargo {cargo_key} has lifecycle ownership; keeping observations only"
-          );
-          continue;
+    if kind == "cargo" && !skip_bootstrap.contains(key) {
+      if !bootstrap_labels_are_unowned(&labels)
+        || !container
+          .config
+          .as_ref()
+          .and_then(|config| config.labels.as_ref())
+          .is_some_and(bootstrap_labels_are_unowned)
+      {
+        skip_bootstrap.insert(key.clone());
+        continue;
+      }
+      match CargoBootstrapProcess::from_inspect(&container) {
+        Ok(observed) => observed_cargoes
+          .entry(key.clone())
+          .or_default()
+          .push(observed),
+        Err(error) => {
+          skip_bootstrap.insert(key.clone());
+          inventory.failure.get_or_insert(error);
         }
-        let installer_generation = observed
+      }
+    }
+  }
+  // An incomplete list can hide a live container. Only an immutable-ID
+  // inspection may remove a Cargo/VM row and detach its serving mapping.
+  for process in initial.into_values() {
+    // A vanished ID no longer blocks reattachment of an installer slot.
+    // Live, ambiguous or concurrently updated rows still veto adoption.
+    let cargo = (process.kind == "cargo").then(|| process.kind_key.clone());
+    let (_, removed) = inventory.refresh(process, state).await;
+    if !removed && let Some(key) = cargo {
+      skip_bootstrap.insert(key);
+    }
+  }
+  for (key, observed) in observed_cargoes {
+    if !skip_bootstrap.contains(&key)
+      && let Err(error) = sync_bootstrap_cargo(&key, &observed, state).await
+    {
+      log::warn!("Bootstrap Cargo {key}: {error}");
+      inventory.failure.get_or_insert(error);
+    }
+  }
+  if let Some(reason) = incomplete_job {
+    inventory.failure =
+      Some(IoError::invalid_data("Sync Job process", &reason));
+  } else if !stale_jobs.is_empty() {
+    let filter = GenericFilter::new()
+      .r#where("key", GenericClause::In(stale_jobs))
+      .r#where("kind", GenericClause::Eq("job".to_owned()))
+      .r#where(
+        "node_name",
+        GenericClause::Eq(state.inner.config.hostname.clone()),
+      );
+    let removed = run_query_owned(&state.inner.pool, (), move |conn| {
+      let count = ProcessDb::gen_del_query(&filter)
+        .execute(conn)
+        .map_err(ProcessDb::map_err)?;
+      Ok(count != 0)
+    })
+    .await;
+    inventory.record_removal("stale Jobs", removed);
+  }
+  let result = inventory.finish(state).await;
+  log::info!("system::sync_processes: done");
+  result
+}
+
+async fn sync_bootstrap_cargo(
+  cargo_key: &str,
+  observed: &[CargoBootstrapProcess],
+  state: &SystemState,
+) -> IoResult<()> {
+  // Never queue behind a user action or reserve mutation admission while
+  // waiting for an observer. The inventory worker retries with fresh data.
+  let Ok(guard) = cargo::lifecycle_lock(cargo_key).try_lock_owned() else {
+    state
+      .inner
+      .pending_observations
+      .bootstraps()
+      .entry(cargo_key.to_owned())
+      .or_insert_with(|| {
+        observed
           .iter()
-          .any(|process| process.process_name == format!("{cargo_key}.c"));
-        let has_reconstruction_identity_labels = observed
+          .map(|process| process.process_key.clone())
+          .collect()
+      });
+    return Err(IoError::with_context(
+      "CargoBootstrap",
+      std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("Cargo {cargo_key} is busy, deferring adoption"),
+      ),
+    ));
+  };
+  let guard = Arc::new(guard);
+  match CargoDb::read_by_pk(cargo_key, &state.inner.pool).await {
+    Ok((live, spec, status)) => {
+      let incarnation = live.incarnation_key;
+      let cargo = CargoDb::transform((live, spec, status))?;
+      // Unlike lock contention, these are not reasons to retry adoption.
+      // Completion retains the operation pointer for this incarnation.
+      if matches!(
+        cargo.status.wanted,
+        ObjPsStatusKind::Stop | ObjPsStatusKind::Destroy
+      ) || OperationDb::current("Cargo", cargo_key, &state.inner.pool)
+        .await?
+        .is_some()
+        || matches!(
+          cargo.status.actual,
+          ObjPsStatusKind::Starting
+            | ObjPsStatusKind::Updating
+            | ObjPsStatusKind::Destroying
+            | ObjPsStatusKind::Stopping
+        )
+      {
+        log::debug!(
+          "system::sync_processes: Cargo {cargo_key} has lifecycle ownership; keeping observations only"
+        );
+        return Ok(());
+      }
+      let installer_generation = observed
+        .iter()
+        .any(|process| process.process_name == format!("{cargo_key}.c"));
+      let has_reconstruction_identity_labels = observed
+        .iter()
+        .filter(|process| !is_rollout_process_name(&process.process_name))
+        .any(|process| {
+          [
+            LABEL_REPLICA,
+            LABEL_REPLICA_ORDINAL,
+            LABEL_ROLE,
+            LABEL_CONTAINER,
+            LABEL_ESSENTIAL,
+            CARGO_CONTAINER_POSITION_LABEL,
+          ]
           .iter()
-          .filter(|process| !is_rollout_process_name(&process.process_name))
-          .any(|process| {
-            [
-              LABEL_REPLICA,
-              LABEL_REPLICA_ORDINAL,
-              LABEL_ROLE,
-              LABEL_CONTAINER,
-              LABEL_ESSENTIAL,
-              CARGO_CONTAINER_POSITION_LABEL,
-            ]
-            .iter()
-            .any(|label| process.labels.contains_key(*label))
-          });
-        let reconstructed = if installer_generation
-          && has_reconstruction_identity_labels
-        {
-          let reconstructed = reconstruct_cargo(&cargo_key, &observed)?
+          .any(|label| process.labels.contains_key(*label))
+        });
+      let reconstructed = if installer_generation
+        && has_reconstruction_identity_labels
+      {
+        let reconstructed = reconstruct_cargo(cargo_key, observed)?
             .ok_or_else(|| {
               IoError::invalid_data(
                 "CargoBootstrap",
                 &format!("Cargo {cargo_key:?} has an installer process but no stable generation"),
               )
             })?;
-          if !reconstructed.direct_installer_generation {
-            return Err(IoError::invalid_data(
-              "CargoBootstrap",
-              &format!(
-                "Cargo {cargo_key:?} has contradictory installer and reconciled runtime identities"
-              ),
-            ));
-          }
-          Some(reconstructed)
-        } else {
-          None
-        };
-        persist_bootstrap_observations(
-          &cargo,
-          incarnation,
-          &observed,
-          reconstructed.as_ref(),
-          guard,
-          state,
-        )
-        .await?;
-      }
-      Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
-        let Some(reconstructed) = reconstruct_cargo(&cargo_key, &observed)?
-        else {
-          continue;
-        };
-        let source = if reconstructed.direct_installer_generation {
-          "installer"
-        } else {
-          "stable runtime"
-        };
-        log::info!(
-          "system::sync_processes: reconstructing bootstrap Cargo {cargo_key} from {source} observations across {} stable processes",
-          reconstructed.processes.len()
-        );
-        persist_reconstructed_cargo(&cargo_key, &reconstructed, guard, state)
-          .await?;
-      }
-      Err(error) => return Err(error),
+        if !reconstructed.direct_installer_generation {
+          return Err(IoError::invalid_data(
+            "CargoBootstrap",
+            &format!(
+              "Cargo {cargo_key:?} has contradictory installer and reconciled runtime identities"
+            ),
+          ));
+        }
+        Some(reconstructed)
+      } else {
+        None
+      };
+      persist_bootstrap_observations(
+        &cargo,
+        incarnation,
+        observed,
+        reconstructed.as_ref(),
+        guard,
+        state,
+      )
+      .await?;
     }
-  }
-  let stale_ids = stale_process_ids(initial_ids, &ids);
-  if let Some(mut reason) = incomplete_job {
-    if let Err(error) =
-      cleanup_unlisted_non_job_processes(stale_ids, state).await
-    {
-      reason.push_str(&format!(
-        ". Checking stale Cargo and VM processes failed: {error}"
-      ));
-    }
-    return Err(IoError::invalid_data("Sync Job process", &reason));
-  }
-  if !stale_ids.is_empty() {
-    let filter = GenericFilter::new()
-      .r#where("key", GenericClause::In(stale_ids))
-      .r#where(
-        "node_name",
-        GenericClause::Eq(state.inner.config.hostname.clone()),
+    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
+      let Some(reconstructed) = reconstruct_cargo(cargo_key, observed)? else {
+        return Ok(());
+      };
+      let source = if reconstructed.direct_installer_generation {
+        "installer"
+      } else {
+        "stable runtime"
+      };
+      log::info!(
+        "system::sync_processes: reconstructing bootstrap Cargo {cargo_key} from {source} observations across {} stable processes",
+        reconstructed.processes.len()
       );
-    ProcessDb::del_by(&filter, &state.inner.pool).await?;
+      persist_reconstructed_cargo(cargo_key, &reconstructed, guard, state)
+        .await?;
+    }
+    Err(error) => return Err(error),
   }
-  log::info!("system::sync_processes: done");
-  emit_process_sync(state);
   Ok(())
 }
 

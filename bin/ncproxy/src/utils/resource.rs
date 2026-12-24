@@ -153,15 +153,34 @@ pub(crate) async fn rebuild_all_rules(
 ) -> IoResult<()> {
   initialize_rules(state).await?;
   let (generation, rules) = {
-    let accepted = state.accepted_rules.lock().await;
+    // A missed dependency event can leave a concurrent PUT preparing
+    // credentials or routes from before this inventory notification.
+    let _guard = state.config_lock.lock().await;
+    let mut accepted = state.accepted_rules.lock().await;
+    accepted.dependency_changed();
     (accepted.generation, accepted.snapshot())
   };
   super::nginx::rebuild_rules(&rules, generation, state, retry).await?;
-  let mut accepted = state.accepted_rules.lock().await;
-  if accepted.generation == generation {
+  // A failed destroy keeps the affected routes closed until the first
+  // successful rebuild. A missed creation may already be covered by this
+  // same inventory notification. Resolve again without the deletion hint.
+  let generation = {
+    let _guard = state.config_lock.lock().await;
+    let mut accepted = state.accepted_rules.lock().await;
+    if accepted.pending_secret_deletions.is_empty() {
+      return Ok(());
+    }
+    if accepted.generation != generation {
+      return Err(IoError::interrupted(
+        "Proxy recovery",
+        "rules changed while applying Secret deletions",
+      ));
+    }
     accepted.pending_secret_deletions.clear();
-  }
-  Ok(())
+    accepted.dependency_changed();
+    accepted.generation
+  };
+  super::nginx::rebuild_rules(&rules, generation, state, retry).await
 }
 
 #[cfg(test)]

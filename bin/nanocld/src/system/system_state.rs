@@ -43,6 +43,7 @@ impl SystemState {
         config: conf.to_owned(),
         event_emitter: sx,
         event_emitter_raw: RawEventEmitter::new(),
+        pending_observations: Default::default(),
         task_manager: TaskManager::new(),
         arbiter: rt::Arbiter::new(),
       }),
@@ -104,7 +105,7 @@ impl SystemState {
     self.inner.event_emitter_raw.subscribe(condition).await
   }
 
-  pub async fn emit_action_sync(
+  pub(crate) fn action_event(
     &self,
     actor: &EventActor,
     action: NativeEventAction,
@@ -112,8 +113,8 @@ impl SystemState {
     reason: &str,
     note: Option<String>,
     metadata: Option<serde_json::Value>,
-  ) {
-    let event = EventPartial {
+  ) -> EventPartial {
+    EventPartial {
       reporting_controller: vars::CONTROLLER_NAME.to_owned(),
       reporting_node: self.inner.config.hostname.clone(),
       kind,
@@ -123,7 +124,35 @@ impl SystemState {
       note,
       metadata,
       actor: Some(actor.clone()),
-    };
+    }
+  }
+
+  pub(crate) fn normal_action_event(
+    &self,
+    actor: &EventActor,
+    action: NativeEventAction,
+  ) -> EventPartial {
+    let note = action.lifecycle_note(actor);
+    self.action_event(
+      actor,
+      action,
+      EventKind::Normal,
+      "state_sync",
+      Some(note),
+      None,
+    )
+  }
+
+  pub async fn emit_action_sync(
+    &self,
+    actor: &EventActor,
+    action: NativeEventAction,
+    kind: EventKind,
+    reason: &str,
+    note: Option<String>,
+    metadata: Option<serde_json::Value>,
+  ) {
+    let event = self.action_event(actor, action, kind, reason, note, metadata);
     if let Err(err) = self.emit_event(event).await {
       log::warn!("system::emit_event: {err}");
     }
@@ -138,17 +167,7 @@ impl SystemState {
     note: Option<String>,
     metadata: Option<serde_json::Value>,
   ) {
-    let event = EventPartial {
-      reporting_controller: vars::CONTROLLER_NAME.to_owned(),
-      reporting_node: self.inner.config.hostname.clone(),
-      kind,
-      action: action.to_string(),
-      related: None,
-      reason: reason.to_owned(),
-      note,
-      metadata,
-      actor: Some(actor.clone()),
-    };
+    let event = self.action_event(actor, action, kind, reason, note, metadata);
     self.spawn_emit_event(event);
   }
 
@@ -199,16 +218,8 @@ impl SystemState {
   ) where
     A: Into<EventActor> + Clone,
   {
-    let actor = actor.clone().into();
-    let note = action.lifecycle_note(&actor);
-    self.emit_action(
-      &actor,
-      action,
-      EventKind::Normal,
-      "state_sync",
-      Some(note),
-      None,
-    );
+    let event = self.normal_action_event(&actor.clone().into(), action);
+    self.spawn_emit_event(event);
   }
 
   /// Emit a normal event action
@@ -219,18 +230,10 @@ impl SystemState {
   ) where
     A: Into<EventActor> + Clone,
   {
-    let actor = actor.clone().into();
-    let note = action.lifecycle_note(&actor);
-    self
-      .emit_action_sync(
-        &actor,
-        action,
-        EventKind::Normal,
-        "state_sync",
-        Some(note),
-        None,
-      )
-      .await;
+    let event = self.normal_action_event(&actor.clone().into(), action);
+    if let Err(err) = self.emit_event(event).await {
+      log::warn!("system::emit_event: {err}");
+    }
   }
 
   /// Wait for the event loop to finish

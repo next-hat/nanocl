@@ -32,10 +32,12 @@ use crate::{
 mod lifecycle;
 pub(crate) mod recovery;
 mod resize;
+#[cfg(test)]
+pub(crate) use lifecycle::inspect_runtime;
 pub(crate) use lifecycle::{
-  enqueue_lifecycle, inspect_runtime, lifecycle_lock, restart_with_options,
-  run_restart_owned, runtime_status, socket_directory, state_is_unchanged,
-  stop_with_options, stop_with_outcome,
+  enqueue_lifecycle, inspect_status_runtime, lifecycle_lock,
+  restart_with_options, run_restart_owned, runtime_status, socket_directory,
+  state_is_unchanged, stop_with_options, stop_with_outcome,
 };
 pub(crate) use resize::{resize, runtime_resources};
 
@@ -853,23 +855,28 @@ pub(crate) async fn validate_generation(
   Ok(spec)
 }
 
-async fn validate_runtime_generation(
-  vm: &Vm,
+pub(crate) fn runtime_generation(
   runtime: &bollard_next::models::ContainerInspectResponse,
-  state: &SystemState,
-) -> IoResult<()> {
-  let generation = runtime
+) -> Option<uuid::Uuid> {
+  runtime
     .config
     .as_ref()
     .and_then(|config| config.labels.as_ref())
     .and_then(|labels| labels.get("io.nanocl.vm-spec"))
     .and_then(|value| uuid::Uuid::parse_str(value).ok())
-    .ok_or_else(|| {
-      IoError::invalid_data(
-        "VM runtime",
-        "Runtime specification generation is missing or invalid",
-      )
-    })?;
+}
+
+async fn validate_runtime_generation(
+  vm: &Vm,
+  runtime: &bollard_next::models::ContainerInspectResponse,
+  state: &SystemState,
+) -> IoResult<()> {
+  let generation = runtime_generation(runtime).ok_or_else(|| {
+    IoError::invalid_data(
+      "VM runtime",
+      "Runtime specification generation is missing or invalid",
+    )
+  })?;
   validate_generation(vm, generation, state).await?;
   Ok(())
 }
@@ -1665,6 +1672,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };

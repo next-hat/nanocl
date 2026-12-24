@@ -5,10 +5,10 @@ use std::{
 
 use futures::{
   Stream, StreamExt,
-  future::{Either, LocalBoxFuture, pending, select},
+  future::{Either, LocalBoxFuture, select},
   stream::FuturesUnordered,
 };
-use ntex::rt;
+use ntex::{rt, time::timeout};
 
 use nanocl_error::io::{IoError, IoResult};
 
@@ -27,6 +27,8 @@ use crate::{models::SystemStateRef, utils, vars};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(30);
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(300);
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn cargo_has_committed_start(
   cargo: &nanocld_client::stubs::cargo::CargoInspect,
@@ -303,12 +305,14 @@ pub(super) async fn ensure_self_config(client: &NanocldClient) -> IoResult<()> {
 /// recovery. Further events cannot postpone an already scheduled retry.
 /// Await each handler and recovery serially: event-driven route refreshes must
 /// finish before another recovery resolves or commits its configuration.
-async fn consume_events<S, E, H, HF, R, RF>(
+async fn consume_events<S, E, H, HF, R, RF, LF>(
   mut stream: S,
   mut handle: H,
   mut recover: R,
+  mut latest: impl FnMut() -> LF,
   retry_delay: Duration,
   max_retry_delay: Duration,
+  inventory_interval: Duration,
 ) where
   S: Stream<Item = Result<Event, E>> + Unpin,
   E: std::fmt::Display,
@@ -316,16 +320,44 @@ async fn consume_events<S, E, H, HF, R, RF>(
   HF: Future<Output = IoResult<()>>,
   R: FnMut() -> RF,
   RF: Future<Output = IoResult<()>>,
+  LF: Future<Output = IoResult<Option<Event>>>,
 {
   let mut retry: LocalBoxFuture<'static, ()> = Box::pin(async {});
   let mut retry_scheduled = true;
+  let mut last_seen = None;
   let mut next_delay = retry_delay;
   loop {
     // Poll the retained timer first so a busy event stream cannot postpone it.
-    match select(&mut retry, stream.next()).await {
-      Either::Left(_) => {}
+    let marker = match select(&mut retry, stream.next()).await {
+      // Read before rebuilding so a concurrent change remains observable.
+      // Only the read has this deadline. Let the rebuild finish before
+      // handling queued events to avoid interrupting an nginx reload.
+      Either::Left(_) => match timeout(HISTORY_TIMEOUT, latest()).await {
+        Ok(Ok(event)) => {
+          let key = event.map(|event| event.key);
+          if !retry_scheduled && (key.is_none() || key == last_seen) {
+            retry = Box::pin(ntex::time::sleep(inventory_interval));
+            continue;
+          }
+          key
+        }
+        Ok(Err(err)) => {
+          log::warn!("event::loop: inventory lookup failed: {err}");
+          last_seen
+        }
+        Err(()) => {
+          log::warn!("event::loop: inventory lookup timed out");
+          last_seen
+        }
+      },
       Either::Right((Some(Ok(event)), _))
-        if event.is_process_inventory_sync() => {}
+        if event.is_process_inventory_sync() =>
+      {
+        if !retry_scheduled && last_seen == Some(event.key) {
+          continue;
+        }
+        Some(event.key)
+      }
       Either::Right((Some(Ok(event)), _)) => {
         if let Err(err) = handle(event).await {
           log::warn!("event::loop: {err}");
@@ -342,10 +374,11 @@ async fn consume_events<S, E, H, HF, R, RF>(
         break;
       }
       Either::Right((None, _)) => break,
-    }
+    };
     match recover().await {
       Ok(()) => {
-        retry = Box::pin(pending());
+        last_seen = marker;
+        retry = Box::pin(ntex::time::sleep(inventory_interval));
         retry_scheduled = false;
         next_delay = retry_delay;
       }
@@ -384,8 +417,16 @@ async fn r#loop(state: &SystemStateRef) {
           stream,
           |event| async move { on_event(&event, state, pending).await },
           || reconcile(state, pending),
+          || async {
+            state
+              .client
+              .latest_process_inventory_sync()
+              .await
+              .map_err(Into::into)
+          },
           RETRY_DELAY,
           MAX_RECOVERY_RETRY_DELAY,
+          INVENTORY_INTERVAL,
         )
         .await;
       }
@@ -481,14 +522,117 @@ mod tests {
         recoveries.set(recoveries.get() + 1);
         futures::future::ready(Err(IoError::other("Recovery", "unavailable")))
       },
+      || futures::future::ready(Ok(None)),
       Duration::from_secs(3600),
       Duration::from_secs(3600),
+      INVENTORY_INTERVAL,
     )
     .await;
     // Both startup and inventory-triggered recovery fail, but all ordinary
     // events are consumed before the pending retry; EOF cancels that timer.
     assert_eq!(recoveries.get(), 2);
     assert_eq!(handled.get(), 3);
+  }
+
+  #[ntex::test]
+  async fn an_open_stream_recovers_a_missed_inventory_once() {
+    let (events, stream) =
+      futures::channel::mpsc::unbounded::<Result<Event, IoError>>();
+    let delivered = std::cell::Cell::new(0);
+    let stream = stream.inspect(|_| delivered.set(delivered.get() + 1));
+    let mut attempts = Vec::new();
+    let step = std::cell::Cell::new(0);
+    ntex::time::timeout(
+      Duration::from_secs(5),
+      consume_events(
+        stream,
+        |_| futures::future::ready(Err(IoError::other("Stream", "unexpected"))),
+        || {
+          attempts.push(step.get());
+          futures::future::ready(if step.get() == 4 {
+            Err(IoError::other("Recovery", "temporarily unavailable"))
+          } else {
+            Ok(())
+          })
+        },
+        || async {
+          // Hold history steady if the timer wins before both live events.
+          if step.get() == 2 && delivered.get() < 2 {
+            return Ok(None);
+          }
+          let next = step.get() + 1;
+          step.set(next);
+          if next == 2 {
+            for _ in 0..2 {
+              events.unbounded_send(Ok(state_sync_event())).unwrap();
+            }
+          }
+          let mut event = state_sync_event();
+          if next >= 4 {
+            event.key = "00000000-0000-0000-0000-000000000001".parse().unwrap();
+          }
+          // A timeout triggers one fallback. The same marker then reappears.
+          if next == 6 {
+            return futures::future::pending().await;
+          }
+          if next == 7 {
+            events.close_channel();
+          }
+          Ok((next >= 3).then_some(event))
+        },
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+        Duration::from_millis(1),
+      ),
+    )
+    .await
+    .unwrap();
+    // Bootstrap, live marker, missed marker, its retry and one fallback.
+    assert_eq!(attempts, [1, 2, 4, 5, 6]);
+  }
+
+  #[ntex::test]
+  async fn stalled_inventory_lookup_allows_retry_and_queued_secret() {
+    let (events, stream) =
+      futures::channel::mpsc::unbounded::<Result<Event, IoError>>();
+    let attempts = std::cell::Cell::new(0);
+    let mut handled = 0;
+    timeout(
+      Duration::from_secs(5),
+      consume_events(
+        stream,
+        |_| {
+          assert_eq!(attempts.get(), 2);
+          handled += 1;
+          futures::future::ready(Ok(()))
+        },
+        || {
+          attempts.set(attempts.get() + 1);
+          futures::future::ready(if attempts.get() == 1 {
+            Err(IoError::other("Recovery", "temporarily unavailable"))
+          } else {
+            Ok(())
+          })
+        },
+        || async {
+          if attempts.get() == 0 {
+            return Ok(None);
+          }
+          // A live event arrives while the retry is waiting for history.
+          let mut event = state_sync_event();
+          event.actor.as_mut().unwrap().kind = EventActorKind::Secret;
+          events.unbounded_send(Ok(event)).unwrap();
+          events.close_channel();
+          futures::future::pending().await
+        },
+        Duration::from_millis(1),
+        MAX_RECOVERY_RETRY_DELAY,
+        INVENTORY_INTERVAL,
+      ),
+    )
+    .await
+    .expect("a stalled lookup blocked the proxy retry");
+    assert_eq!(handled, 1);
   }
 
   #[ntex::test]
@@ -520,8 +664,10 @@ mod tests {
             Ok(())
           })
         },
+        || futures::future::ready(Ok(None)),
         Duration::from_millis(1),
         Duration::from_millis(4),
+        INVENTORY_INTERVAL,
       ),
     )
     .await
@@ -562,8 +708,10 @@ mod tests {
           }
           futures::future::ready(Ok(()))
         },
+        || futures::future::ready(Ok(None)),
         Duration::from_millis(1),
         Duration::from_millis(4),
+        INVENTORY_INTERVAL,
       ),
     )
     .await
@@ -611,8 +759,10 @@ mod tests {
         order.borrow_mut().push("recovery completed");
         Ok(())
       },
+      || futures::future::ready(Ok(None)),
       Duration::from_secs(1),
       Duration::from_secs(30),
+      INVENTORY_INTERVAL,
     );
     futures::pin_mut!(consume);
     // Every operation yields while the remaining stream events are ready.

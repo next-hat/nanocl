@@ -47,6 +47,7 @@ use super::{
 mod identity;
 mod init;
 mod lifecycle;
+mod observation;
 mod readiness;
 pub(crate) mod recovery;
 mod replacement;
@@ -73,8 +74,14 @@ use init::{create_candidate_containers, reconcile_containers};
 #[cfg(test)]
 pub(crate) use init::{fail_next_init_wait, pause_next_init_start};
 
+pub(crate) use observation::{
+  listed_cargo_ids, reconciliation_owns_cargo_health, reduce_runtime_readiness,
+  retry_pending_readiness,
+};
 pub use readiness::has_container_healthcheck;
-pub(crate) use readiness::{all_desired_replicas_ready, promotion_actions};
+pub(crate) use readiness::{
+  all_desired_replicas_ready, observed_readiness, promotion_actions,
+};
 use readiness::{
   container_is_paused, healthcheck_enabled, observed_container_ready,
   required_candidate_topology_complete, required_slots_ready,

@@ -1,4 +1,6 @@
-use bollard_next::models::HostConfig;
+use bollard_next::models::{
+  ContainerState, ContainerStateStatusEnum, HostConfig,
+};
 use bollard_next::{
   models::ContainerCreateBody as Config,
   query_parameters::{
@@ -18,6 +20,25 @@ use nanocl_stubs::{
 use crate::models::{
   ObjPsStatusDb, OperationOwner, ProcessDb, RuntimeError, SystemState,
 };
+
+/// Docker can leave Running set between restart attempts. Only a stable,
+/// consistent observation can settle aggregate runtime status.
+pub(crate) fn observed_running(state: &ContainerState) -> Option<bool> {
+  use ContainerStateStatusEnum::*;
+  let running = state.running?;
+  if state.restarting == Some(true)
+    || (state.dead == Some(true) && running)
+    || (state.paused == Some(true) && !running)
+  {
+    return None;
+  }
+  match state.status {
+    None => Some(running),
+    Some(RUNNING | PAUSED) if running => Some(true),
+    Some(CREATED | EXITED | DEAD) if !running => Some(false),
+    _ => None,
+  }
+}
 
 pub(super) fn docker_request_rejected(
   error: &bollard_next::errors::Error,

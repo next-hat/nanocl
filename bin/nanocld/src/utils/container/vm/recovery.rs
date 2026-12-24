@@ -1,9 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-  models::{OperationDb, ProcessDb, SystemState, VmDb},
+  models::{OperationDb, ProcessDb, SystemState, VmDb, VmRuntimeIdentity},
   repositories::generic::*,
-  utils,
+  utils::{self, container::process::observed_running},
 };
 use nanocl_error::io::{IoError, IoResult};
 use nanocl_stubs::{
@@ -21,9 +21,24 @@ pub(crate) async fn observe(
   vm: &Vm,
   state: &SystemState,
 ) -> IoResult<(ObjPsStatusKind, Value)> {
+  let (actual, metadata, _) = observe_runtime(vm, state, false).await?;
+  Ok((actual, metadata))
+}
+
+pub(crate) async fn observe_with_identity(
+  vm: &Vm,
+  state: &SystemState,
+) -> IoResult<(ObjPsStatusKind, Value, VmRuntimeIdentity)> {
+  observe_runtime(vm, state, true).await
+}
+
+async fn observe_runtime(
+  vm: &Vm,
+  state: &SystemState,
+  restore_process: bool,
+) -> IoResult<(ObjPsStatusKind, Value, VmRuntimeIdentity)> {
   let processes =
-    ProcessDb::read_by_kind_key(&vm.spec.vm_key, None, &state.inner.pool)
-      .await?;
+    ProcessDb::runtime_observations(&vm.spec.vm_key, &state.inner.pool).await?;
   if processes.iter().any(|process| {
     process.kind != ProcessKind::Vm
       || process.node_name != state.inner.config.hostname
@@ -33,16 +48,22 @@ pub(crate) async fn observe(
       "Runtime process ownership is not local and unambiguous",
     ));
   }
-  ensure_auxiliary_stopped(vm, state).await?;
+  let listed = ensure_auxiliary_stopped(vm, state).await?;
   let name = format!("{}.v", vm.spec.vm_key);
-  let processes = processes
-    .iter()
-    .filter(|process| process.name == name)
-    .collect::<Vec<_>>();
-  let runtime = super::lifecycle::inspect_runtime(vm, state).await?;
+  let runtime = if restore_process {
+    super::lifecycle::inspect_status_runtime(vm, state).await?
+  } else {
+    super::lifecycle::inspect_runtime(vm, state).await?
+  };
+  if listed.as_ref() != runtime.as_ref().and_then(|runtime| runtime.id.as_ref())
+  {
+    return Err(conflict("VM inventory and canonical runtime disagree"));
+  }
   let Some(runtime) = runtime else {
     // A mutable-name miss must not hide an immutable runtime that was renamed.
-    for process in processes {
+    let mut missing = std::collections::HashMap::new();
+    for process in processes.into_iter().filter(|process| process.name == name)
+    {
       match state
         .inner
         .docker_api
@@ -52,7 +73,9 @@ pub(crate) async fn observe(
         Err(bollard_next::errors::Error::DockerResponseServerError {
           status_code: 404,
           ..
-        }) => {}
+        }) => {
+          missing.insert(process.key, (process.created_at, process.updated_at));
+        }
         Ok(_) => {
           return Err(conflict(
             "An owned runtime still exists under a different name",
@@ -68,22 +91,18 @@ pub(crate) async fn observe(
     return Ok((
       ObjPsStatusKind::Stop,
       json!({"Runtime": "absent", "ContainerId": null, "Specification": null, "StartedAt": null}),
+      VmRuntimeIdentity::Absent(missing),
     ));
   };
-  let generation = runtime
-    .config
-    .as_ref()
-    .and_then(|config| config.labels.as_ref())
-    .and_then(|labels| labels.get("io.nanocl.vm-spec"))
-    .and_then(|value| uuid::Uuid::parse_str(value).ok())
-    .ok_or_else(|| {
-      conflict("Runtime specification generation is missing or invalid")
-    })?;
-  super::validate_generation(vm, generation, state).await?;
+  let generation = super::runtime_generation(&runtime).ok_or_else(|| {
+    conflict("Runtime specification generation is missing or invalid")
+  })?;
+  // inspect_runtime already validated the retained generation against this
+  // incarnation. Confirm the same immutable container and run below.
   let running = runtime
     .state
     .as_ref()
-    .and_then(|state| state.running)
+    .and_then(observed_running)
     .ok_or_else(|| conflict("Runtime running state is unknown"))?;
   let started_at = runtime
     .state
@@ -101,7 +120,8 @@ pub(crate) async fn observe(
       conflict(&format!("Runtime confirmation unavailable: {error}"))
     })?;
   if super::owned_runtime_id(vm, &confirmed)? != id
-    || confirmed.state.as_ref().and_then(|state| state.running) != Some(running)
+    || confirmed.state.as_ref().and_then(observed_running) != Some(running)
+    || super::runtime_generation(&confirmed) != Some(generation)
     || confirmed
       .state
       .as_ref()
@@ -126,6 +146,10 @@ pub(crate) async fn observe(
       "AcceptedGenerationObserved": generation == vm.spec.key,
       "StartedAt": runtime.state.as_ref().and_then(|state| state.started_at.clone()),
     }),
+    VmRuntimeIdentity::Present {
+      id,
+      started_at: started_at.to_owned(),
+    },
   ))
 }
 
@@ -135,7 +159,7 @@ pub(crate) async fn observe(
 pub(super) async fn ensure_auxiliary_stopped(
   vm: &Vm,
   state: &SystemState,
-) -> IoResult<()> {
+) -> IoResult<Option<String>> {
   let containers = state
     .inner
     .docker_api
@@ -153,6 +177,7 @@ pub(super) async fn ensure_auxiliary_stopped(
     .map_err(|error| {
       conflict(&format!("VM container inventory unavailable: {error}"))
     })?;
+  let mut canonical = None;
   for container in containers {
     let id = container.id.filter(|id| !id.is_empty()).ok_or_else(|| {
       conflict("VM container inventory has no immutable identity")
@@ -188,16 +213,19 @@ pub(super) async fn ensure_auxiliary_stopped(
         .map(String::as_str)
         != Some("true")
     {
+      if canonical.replace(id).is_some() {
+        return Err(conflict("Multiple canonical VM runtimes"));
+      }
       continue;
     }
-    if runtime.state.as_ref().and_then(|state| state.running) != Some(false) {
+    if runtime.state.as_ref().and_then(observed_running) != Some(false) {
       return Err(conflict(&format!(
         "Owned VM auxiliary container {id} ({:?}) is active or unknown; wait for it to exit or explicitly stop it before retrying",
         runtime.name
       )));
     }
   }
-  Ok(())
+  Ok(canonical)
 }
 
 /// Settle exactly one abandoned acceptance. This never starts, stops, replaces,
@@ -251,23 +279,27 @@ pub(crate) async fn recover_one(
     "delete" => NativeEventAction::Destroying,
     _ => return Err(conflict("Unsupported pending phase")),
   };
-  let (actual, mut observation) =
-    tokio::time::timeout(Duration::from_secs(5), observe(&vm, state))
-      .await
-      .map_err(|_| {
-        conflict("Runtime observation timed out; recovery remains pending")
-      })??;
+  let watch = lifecycle_guard._lock.watch_runtime();
+  let (actual, mut observation, runtime) = tokio::time::timeout(
+    Duration::from_secs(5),
+    observe_with_identity(&vm, state),
+  )
+  .await
+  .map_err(|_| {
+    conflict("Runtime observation timed out; recovery remains pending")
+  })??;
   observation["Failure"] = json!(
     "The accepted operation lost its owner; no automatic replay was attempted"
   );
   observation["Operation"] = json!(candidate.key);
   observation["Phase"] = json!(candidate.action);
   let lease = (Arc::new(lifecycle_guard), owner_guard);
-  let finished = VmDb::finish_operation(
+  let finished = VmDb::finish_recovery(
     &current,
     actual,
-    "interrupted",
     observation,
+    runtime,
+    watch,
     lease.clone(),
     &state.inner.pool,
   )
@@ -348,7 +380,7 @@ pub(crate) async fn recover_pending(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use crate::models::{
     DistributedMutexDb, DistributedMutexPartial, OperationGuard, Pool, SpecDb,
@@ -373,12 +405,13 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     }
   }
 
-  async fn accept(
+  pub(crate) async fn accept(
     vm: &Vm,
     phase: &str,
     replacement: Option<SpecDb>,
@@ -460,7 +493,7 @@ mod tests {
   async fn interrupted_restart_recovers_stopped_runtime_and_allows_normal_retry()
    {
     use crate::{
-      models::{NamespaceDb, VmObjCreateIn},
+      models::{NamespaceDb, NodeDb, VmObjCreateIn},
       objects::generic::ObjCreate,
     };
     use ntex::web;
@@ -469,6 +502,7 @@ mod tests {
     #[derive(Clone)]
     struct DockerFixture {
       vm: Vm,
+      id: String,
       running: Arc<Mutex<bool>>,
       requests: Arc<Mutex<Vec<String>>>,
     }
@@ -481,7 +515,7 @@ mod tests {
         .lock()
         .unwrap()
         .push(format!("{} {path}", request.method()));
-      if path.ends_with("/containers/restart-runtime/start")
+      if path.ends_with(&format!("/containers/{}/start", fixture.id))
         && request.method() == ntex::http::Method::POST
       {
         *fixture.running.lock().unwrap() = true;
@@ -489,10 +523,9 @@ mod tests {
       }
       if request.method() == ntex::http::Method::GET {
         if path.ends_with("/containers/json") {
-          return web::HttpResponse::Ok()
-            .json(&json!([{"Id": "restart-runtime"}]));
+          return web::HttpResponse::Ok().json(&json!([{"Id": fixture.id}]));
         }
-        if path.ends_with("/containers/restart-runtime/json")
+        if path.ends_with(&format!("/containers/{}/json", fixture.id))
           || path.ends_with(&format!(
             "/containers/{}.v/json",
             fixture.vm.spec.vm_key
@@ -500,7 +533,8 @@ mod tests {
         {
           let running = *fixture.running.lock().unwrap();
           return web::HttpResponse::Ok().json(&json!({
-            "Id": "restart-runtime",
+            "Id": fixture.id,
+            "Created": "2026-01-01T00:00:00Z",
             "Name": format!("/{}.v", fixture.vm.spec.vm_key),
             "Config": {"Labels": {
               "io.nanocl.v": fixture.vm.spec.vm_key,
@@ -548,6 +582,7 @@ mod tests {
     let key = vm.spec.vm_key.clone();
     let fixture = DockerFixture {
       vm: vm.clone(),
+      id: format!("{namespace}-runtime"),
       running: Default::default(),
       requests: Default::default(),
     };
@@ -569,6 +604,14 @@ mod tests {
       .unwrap(),
     );
     let mut lock_keys = Vec::new();
+    let mut node = NodeDb::read_by_pk(
+      &system.state.inner.config.hostname,
+      &state.inner.pool,
+    )
+    .await
+    .unwrap();
+    node.name = namespace.clone();
+    NodeDb::create_from(node, &state.inner.pool).await.unwrap();
     let result = std::panic::AssertUnwindSafe(async {
       // Model controller loss after restart committed Starting but before its
       // Docker start request. The real runtime is still stopped.
@@ -689,7 +732,9 @@ mod tests {
         .cloned()
         .collect::<Vec<_>>();
       assert_eq!(mutations.len(), 1);
-      assert!(mutations[0].ends_with("/containers/restart-runtime/start"));
+      assert!(
+        mutations[0].ends_with(&format!("/containers/{}/start", fixture.id))
+      );
     })
     .catch_unwind()
     .await;
@@ -716,6 +761,12 @@ mod tests {
     }
     cleanup_mutex(&key, &state).await;
     VmDb::clear_by_pk(&key, &state.inner.pool).await.unwrap();
+    ProcessDb::del_by_pk(&fixture.id, &state.inner.pool)
+      .await
+      .unwrap();
+    NodeDb::del_by_pk(&namespace, &state.inner.pool)
+      .await
+      .unwrap();
     NamespaceDb::del_by_pk(&namespace, &state.inner.pool)
       .await
       .unwrap();

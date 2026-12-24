@@ -39,6 +39,15 @@ pub(crate) enum CargoPreviousRuntime {
 }
 
 pub(crate) type ProcessesByKey<'a> = HashMap<&'a str, &'a Process>;
+
+/// Evidence for one observation. The attached immutable IDs and their
+/// creation operations are checked again at status commit.
+pub(crate) struct CargoReadinessObservation {
+  pub(crate) slots: Vec<(CargoReplicaDb, CargoReplicaProcessDb)>,
+  pub(crate) creation_specs: HashMap<uuid::Uuid, uuid::Uuid>,
+  pub(crate) ready: bool,
+}
+
 pub(crate) type CargoStableProcesses<'a> =
   HashMap<(uuid::Uuid, CargoReplicaProcessRole, String), Vec<&'a Process>>;
 
