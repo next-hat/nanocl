@@ -202,7 +202,7 @@ impl CargoReadinessTrigger<'_> {
   fn into_events(self) -> Option<DeferredCargoEvents> {
     let mut events = DeferredCargoEvents::default();
     match self {
-      Self::Scan => return None,
+      Self::Scan | Self::Retry => return None,
       Self::Destroy => events.requires_scan = true,
       Self::Container(id) => {
         events.ids.insert(id.to_owned());
@@ -214,6 +214,7 @@ impl CargoReadinessTrigger<'_> {
 
   fn merge(self, mut prior: DeferredCargoEvents) -> Self {
     match self {
+      Self::Retry => {}
       // An inventory mismatch needs its own check even if every ID is stale.
       Self::Scan | Self::Destroy => prior.requires_scan = true,
       Self::Container(id) => {
@@ -225,6 +226,14 @@ impl CargoReadinessTrigger<'_> {
       }
     }
     Self::Deferred(prior)
+  }
+
+  fn needs_scan_retry(&self) -> bool {
+    match self {
+      Self::Destroy => true,
+      Self::Deferred(events) => events.requires_scan,
+      _ => false,
+    }
   }
 }
 
@@ -301,6 +310,9 @@ async fn observe_readiness(
   // Only current assignments can qualify an event after a lifecycle wait.
   // A queued destroy still needs a full scan even if every ID went stale.
   let trigger = match &source {
+    CargoReadinessTrigger::Retry => {
+      return defer("no saved event matches this lifecycle decision");
+    }
     CargoReadinessTrigger::Scan | CargoReadinessTrigger::Destroy => None,
     CargoReadinessTrigger::Container(id) => {
       if !is_mapped(id) {
@@ -677,6 +689,9 @@ pub(crate) async fn reduce_runtime_readiness(
       return Err(error);
     }
   };
+  // A destroy can leave a Process attached when cleanup fails. A later
+  // inventory with no sample for that ID cannot infer a mismatch on its own.
+  let retry_scan = source.needs_scan_retry();
   let mut retry = None;
   let proof = timeout_at(
     deadline,
@@ -687,9 +702,22 @@ pub(crate) async fn reduce_runtime_readiness(
   .await
   .map_err(readiness_timeout)
   .flatten();
-  let mut retain_on_error =
-    |_: &IoError| retain_trigger(kind_key, retry.take(), state);
-  let Some(observed) = proof.inspect_err(&mut retain_on_error)? else {
+  let retain = |trigger| {
+    retain_trigger(kind_key, trigger, state);
+    if retry_scan {
+      let events = DeferredCargoEvents {
+        requires_scan: true,
+        ..Default::default()
+      };
+      pending
+        .cargo_lookups()
+        .entry(kind_key.to_owned())
+        .or_default()
+        .slots = Some((version, events));
+    }
+  };
+  let Some(observed) = proof.inspect_err(|_| retain(retry.take()))? else {
+    retain(None);
     return Ok(None);
   };
   let ready = observed.ready;
@@ -728,7 +756,7 @@ pub(crate) async fn reduce_runtime_readiness(
     state,
   )
   .await
-  .inspect_err(retain_on_error)?;
+  .inspect_err(|_| retain(retry))?;
   if !changed {
     log::debug!(
       "Cargo {kind_key} readiness not written: ownership, status or serving slots no longer match"
@@ -740,6 +768,25 @@ pub(crate) async fn reduce_runtime_readiness(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn an_inventory_retry_preserves_only_the_saved_scan_requirement() {
+    use CargoReadinessTrigger::{Container, Destroy, Retry, Scan};
+
+    // A retry has no independent authority after its saved owner expires.
+    assert!(Retry.into_events().is_none());
+    assert!(!Scan.needs_scan_retry());
+    assert!(Destroy.needs_scan_retry());
+    let removal = Retry.merge(Destroy.into_events().unwrap());
+    assert!(removal.needs_scan_retry());
+    assert!(removal.into_events().unwrap().ids.is_empty());
+
+    // An ID must still be attached. An independent inventory mismatch
+    // needs a scan even if that ID is gone.
+    let ids = || Container("old-id").into_events().unwrap();
+    assert!(!Retry.merge(ids()).needs_scan_retry());
+    assert!(Scan.merge(ids()).needs_scan_retry());
+  }
 
   #[test]
   fn reconciliation_owns_in_progress_and_failed_update_events() {

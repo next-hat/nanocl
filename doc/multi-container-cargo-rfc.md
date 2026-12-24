@@ -360,6 +360,12 @@ timestamp before reusing the IDs. A lookup failure never selects one
 candidate at the expense of another. Only a current local attachment can
 serve as a recovery trigger.
 
+If Process cleanup fails, the removed container can remain attached to
+its slot. A failed or inconclusive removal check keeps a request to check
+again even if inventory has no sample for that ID. A retry alone cannot
+cross a new lifecycle decision. An independent inventory mismatch still
+triggers a fresh check of the current assignment.
+
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
 If Docker missed a sibling exit, that shortcut can leave readiness stale

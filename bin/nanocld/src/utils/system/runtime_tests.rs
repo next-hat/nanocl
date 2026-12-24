@@ -1512,7 +1512,7 @@ async fn destroy_rechecks_an_attached_slot_even_if_process_deletion_fails() {
   let key = f.cargo().await;
   let id = format!("{}-0-app", f.state.inner.config.hostname);
   let healthy = f.status(&key).await;
-  let pending = &f.state.inner.pending_observations.process_sync;
+  let pending = &f.state.inner.pending_observations;
   let failed_delete = || {
     crate::system::finish_destroy(
       Err(IoError::interrupted("Process", "delete failed")),
@@ -1533,25 +1533,89 @@ async fn destroy_rechecks_an_attached_slot_even_if_process_deletion_fails() {
     Some("Process")
   );
   assert_eq!(f.status(&key).await, healthy);
-  f.docker.lock().unwrap().unavailable.clear();
-  assert_eq!(
-    failed_delete().await.unwrap_err().context(),
-    Some("Process")
-  );
+  // The Process is still attached and this pass has no sample for it.
+  // Keep the destroy through a truncated list, without another event.
+  {
+    let mut docker = f.docker.lock().unwrap();
+    docker.unavailable.clear();
+    docker
+      .omitted
+      .insert(format!("{}-1-app", f.state.inner.config.hostname));
+  }
+  RuntimeInventory::default().finish(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, healthy);
+  f.docker.lock().unwrap().omitted.clear();
+  RuntimeInventory::default().finish(&f.state).await.unwrap();
   let failed = f.status(&key).await;
   assert_eq!(failed.actual, ObjPsStatusKind::Fail);
   assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
   assert_eq!(failed.wanted, healthy.wanted);
+  assert!(pending.cargo_lookups().is_empty());
+  let requests = f.docker.lock().unwrap().requests.len();
+  RuntimeInventory::default().finish(&f.state).await.unwrap();
+  assert_eq!(f.docker.lock().unwrap().requests.len(), requests);
+  assert_eq!(
+    failed_delete().await.unwrap_err().context(),
+    Some("Process")
+  );
   assert!(
     ProcessDb::read_by_pk(&id, &f.state.inner.pool)
       .await
       .is_ok()
   );
-  assert!(!pending.load(Ordering::Relaxed));
+  assert!(!pending.process_sync.load(Ordering::Relaxed));
 
   f.cargo_event(&key, &id, "destroy").await;
-  assert!(pending.load(Ordering::Relaxed));
+  assert!(pending.process_sync.load(Ordering::Relaxed));
   assert_eq!(f.status(&key).await, failed);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn deferred_destroy_retry_cannot_cross_a_successor_operation() {
+  use crate::models::{CargoReadinessTrigger, DeferredCargoEvents};
+
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let pool = &f.state.inner.pool;
+  let op = OperationDb::current("Cargo", &key, pool)
+    .await
+    .unwrap()
+    .unwrap();
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  let before = f.status(&key).await;
+  let pending = &f.state.inner.pending_observations;
+  {
+    let mut docker = f.docker.lock().unwrap();
+    docker.containers.remove(&id);
+    docker.unavailable.insert("containers".into());
+  }
+  let trigger = CargoReadinessTrigger::Deferred(DeferredCargoEvents {
+    requires_scan: true,
+    ..Default::default()
+  });
+  let result = cargo::reduce_runtime_readiness(
+    &key,
+    trigger,
+    "deferred Docker events",
+    &f.state,
+    cargo::lifecycle_lock(&key).try_observe_owned().unwrap(),
+  )
+  .await;
+  assert!(result.is_err());
+  assert!(pending.cargo_lookups().contains_key(&key));
+  assert!(pending.cargo_events().is_empty());
+
+  // The successor reuses the attachment. Without an independent inventory
+  // mismatch, the old removal must not start a check for the new operation.
+  f.operation("Cargo", &key, op.incarnation_key, op.spec_key)
+    .await;
+  f.docker.lock().unwrap().unavailable.clear();
+  let requests = f.docker.lock().unwrap().requests.len();
+  RuntimeInventory::default().finish(&f.state).await.unwrap();
+  assert_eq!(f.docker.lock().unwrap().requests.len(), requests);
+  assert!(pending.cargo_lookups().is_empty());
+  assert_eq!(f.status(&key).await, before);
   f.cleanup().await;
 }
 

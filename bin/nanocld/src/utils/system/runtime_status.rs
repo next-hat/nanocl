@@ -183,12 +183,12 @@ impl RuntimeInventory {
     })
     .await?;
     // A previous event may have failed before it could identify its slot.
-    // Retry even if the cached status agrees or a destroy left no Process.
+    // A retry alone cannot authorize a check after its owner has changed.
     let mut checks = pending
       .cargo_lookups()
       .keys()
-      .cloned()
-      .collect::<std::collections::BTreeSet<_>>();
+      .map(|key| (key.clone(), CargoReadinessTrigger::Retry))
+      .collect::<std::collections::BTreeMap<_, _>>();
     for slots in cargoes.chunk_by(|a, b| a.0 == b.0) {
       let (key, actual, health, _) = &slots[0];
       // Keep retries whose attachment is still eligible, even if inspection
@@ -223,11 +223,11 @@ impl RuntimeInventory {
         None => false,
       };
       if mismatch {
-        checks.insert(key.clone());
+        checks.insert(key.clone(), CargoReadinessTrigger::Scan);
       }
     }
-    for key in checks {
-      if let Err(error) = reconcile_cargo(&key, state).await {
+    for (key, source) in checks {
+      if let Err(error) = reconcile_cargo(&key, source, state).await {
         log::warn!("Cargo inventory {key}: {error}");
         self.failure.get_or_insert(error);
       }
@@ -250,21 +250,19 @@ impl RuntimeInventory {
   }
 }
 
-async fn reconcile_cargo(key: &str, state: &SystemState) -> IoResult<()> {
+async fn reconcile_cargo(
+  key: &str,
+  source: CargoReadinessTrigger<'_>,
+  state: &SystemState,
+) -> IoResult<()> {
   let Ok(guard) = cargo::lifecycle_lock(key).try_observe_owned() else {
     log::debug!(
       "Cargo inventory {key} deferred while the lifecycle lock is busy"
     );
     return Ok(());
   };
-  cargo::reduce_runtime_readiness(
-    key,
-    CargoReadinessTrigger::Scan,
-    "inventory",
-    state,
-    guard,
-  )
-  .await?;
+  cargo::reduce_runtime_readiness(key, source, "inventory", state, guard)
+    .await?;
   Ok(())
 }
 

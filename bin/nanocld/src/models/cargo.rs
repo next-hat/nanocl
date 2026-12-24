@@ -98,6 +98,8 @@ pub(crate) struct PendingCargoLookup {
 
 pub(crate) enum CargoReadinessTrigger<'a> {
   Scan,
+  /// Inventory found no mismatch. Only a still-current saved event may run.
+  Retry,
   Destroy,
   Container(&'a str),
   Deferred(DeferredCargoEvents),
