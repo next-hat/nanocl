@@ -77,14 +77,14 @@ jobs:
           build-warnings: ""
       # The image builds share the same Cargo registry and musl target mounts.
       # A layer cache alone does not export the contents of BuildKit mounts.
+      # Only restore the exact dependency set so obsolete release artifacts
+      # do not accumulate across lockfile changes.
       - name: Cache image dependencies
         id: image-cache
         uses: actions/cache@v6
         with:
           path: .buildx-cache
           key: musl-${{ inputs.runner || 'ubuntu-24.04' }}-${{ hashFiles('rust-toolchain.toml', 'bin/*/Dockerfile') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: |
-            musl-${{ inputs.runner || 'ubuntu-24.04' }}-${{ hashFiles('rust-toolchain.toml', 'bin/*/Dockerfile') }}-
       - name: Restore shared BuildKit cache mounts
         uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
         with:
