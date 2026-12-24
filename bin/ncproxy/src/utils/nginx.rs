@@ -835,7 +835,7 @@ async fn wait_for_worker(
       {
         return Ok(());
       }
-      ntex::time::sleep(Duration::from_millis(100)).await;
+      tokio::time::sleep(Duration::from_millis(100)).await;
     }
   })
   .await
@@ -1059,7 +1059,7 @@ async fn start_with_fences(
       if let Ok(Some(master)) = nginx_master(store) {
         break master;
       }
-      ntex::time::sleep(Duration::from_millis(100)).await;
+      tokio::time::sleep(Duration::from_millis(100)).await;
     };
     observed_master = Some(master);
     if !master_holds_fence(master, &fences.0)?
@@ -1143,7 +1143,7 @@ pub fn spawn(state: &SystemStateRef) {
           log::warn!("nginx::monitor: {err}");
         }
       }
-      ntex::time::sleep(Duration::from_secs(2)).await;
+      tokio::time::sleep(Duration::from_secs(2)).await;
     }
   });
 }

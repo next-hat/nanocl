@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
-use nanocld_client::stubs::system::Event;
+use nanocl_stubs::system::Event;
 
 use super::{GenericInspectOpts, GenericListOpts, format_age};
 
@@ -122,7 +122,7 @@ fn single_line(value: String) -> String {
 #[cfg(test)]
 mod tests {
   use chrono::{Duration, Utc};
-  use nanocld_client::stubs::system::{EventActor, EventActorKind, EventKind};
+  use nanocl_stubs::system::{EventActor, EventActorKind, EventKind};
 
   use crate::commands::GenericCommandLs;
 

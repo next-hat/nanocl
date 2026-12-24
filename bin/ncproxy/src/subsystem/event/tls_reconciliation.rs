@@ -40,7 +40,7 @@ async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
   let path = request.path().strip_prefix("/v0.0").unwrap();
   let ((status, body), pause) = {
     let mut daemon = request
-      .app_state::<Arc<Mutex<Daemon>>>()
+      .app_value::<Arc<Mutex<Daemon>>>()
       .unwrap()
       .lock()
       .unwrap();
@@ -75,7 +75,7 @@ impl Fixture {
     let daemon_ref = Arc::clone(&daemon);
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(daemon_ref.clone()))
+        .with_config(web::WebAppConfig::new().set_value(daemon_ref.clone()))
         .default_service(web::route().to(inspect))
     });
     let client = NanocldClient::connect_to(&ConnectOpts {

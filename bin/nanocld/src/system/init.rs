@@ -184,7 +184,7 @@ fn spawn_distributed_mutexes_gc(state: &SystemState) {
       if let Err(err) = DistributedMutexDb::del_by(&filter, &pool).await {
         log::warn!("boot::spawn_distributed_mutexes_gc: {err}");
       }
-      ntex::time::sleep(Duration::from_secs(1)).await;
+      tokio::time::sleep(Duration::from_secs(1)).await;
     }
   });
 }
@@ -214,7 +214,7 @@ pub fn docker_healthcheck(state: &SystemState) {
         );
         error.print_and_exit();
       }
-      ntex::time::sleep(std::time::Duration::from_secs(5)).await;
+      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
   });
 }

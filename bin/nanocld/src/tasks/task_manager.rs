@@ -8,7 +8,7 @@ use super::generic::ObjTaskFuture;
 use std::{sync::Arc, time::Duration};
 
 use futures_util::Future;
-use ntex::{rt, time};
+use ntex::time;
 
 use nanocl_error::io::IoResult;
 
@@ -17,7 +17,9 @@ impl ObjTask {
   where
     F: Future<Output = IoResult<()>> + 'static,
   {
-    let fut = Arc::new(futures_util::lock::Mutex::new(Some(rt::spawn(task))));
+    // Keep the future on this arbiter. Only the handle crosses worker threads.
+    let handle = tokio::task::spawn_local(task);
+    let fut = Arc::new(futures_util::lock::Mutex::new(Some(handle)));
     Self { kind, fut }
   }
 
@@ -99,7 +101,7 @@ impl TaskManager {
         && !handle.is_finished()
       {
         log::debug!("Cancelling task: {key} {kind}");
-        handle.cancel();
+        handle.abort();
       }
       log::debug!("Removing task: {key} {kind}");
     }
@@ -132,6 +134,34 @@ impl TaskManager {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[ntex::test]
+  async fn removing_a_task_cancels_its_local_future() {
+    let manager = TaskManager::new();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (mut hold, blocked) = tokio::sync::oneshot::channel::<()>();
+    manager
+      .add_task(
+        "Vm@test",
+        NativeEventAction::Starting,
+        Box::pin(async move {
+          started.send(()).unwrap();
+          let _ = blocked.await;
+          Ok(())
+        }),
+        |_| async { Ok(()) },
+      )
+      .await;
+    time::timeout(Duration::from_secs(2), running)
+      .await
+      .unwrap()
+      .unwrap();
+    manager.remove_task("Vm@test").await;
+    time::timeout(Duration::from_secs(2), hold.closed())
+      .await
+      .expect("cancelled task should drop the receiver");
+    assert!(manager.get_task("Vm@test").await.is_none());
+  }
 
   #[ntex::test]
   async fn delayed_task_waiter_preserves_the_registered_successor() {

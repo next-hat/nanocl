@@ -587,7 +587,7 @@ pub(crate) mod receipt_test {
     request: web::HttpRequest,
     body: String,
   ) -> web::HttpResponse {
-    let configured = request.app_state::<Response>().unwrap();
+    let configured = request.app_value::<Response>().unwrap();
     configured.requests.lock().unwrap().push(Request {
       method: request.method().to_string(),
       path: request.path().to_owned(),
@@ -638,7 +638,7 @@ pub(crate) mod receipt_test {
     };
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(response.clone()))
+        .with_config(web::WebAppConfig::new().set_value(response.clone()))
         .default_service(web::route().to(respond))
     });
     let client = NanocldClient::connect_to(&ConnectOpts {

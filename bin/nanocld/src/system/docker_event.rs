@@ -952,7 +952,7 @@ async fn refresh_observation_loop<F, R>(
     match refresh().await {
       Ok(()) => {
         next_retry = retry_delay;
-        let delay = ntex::time::sleep(interval);
+        let delay = tokio::time::sleep(interval);
         pin_mut!(delay);
         if matches!(
           select(delay, reconnects.next()).await,
@@ -966,7 +966,7 @@ async fn refresh_observation_loop<F, R>(
         let delay = next_retry;
         next_retry = next_retry.saturating_mul(2).min(interval);
         // Reconnects cannot bypass failure backoff or cancel an active scan.
-        ntex::time::sleep(delay).await;
+        tokio::time::sleep(delay).await;
       }
     }
   }
@@ -1052,7 +1052,7 @@ pub fn analyze(
           }
         }
         log::warn!("event::analyze_docker: disconnected trying to reconnect");
-        ntex::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
       }
     };
     // One worker survives individual event-stream reconnects. Both futures

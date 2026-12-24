@@ -1,4 +1,4 @@
-use nanocld_client::stubs::{
+use nanocl_stubs::{
   cargo_spec::CargoSpecRevision, job::JobSpec, resource::ResourceSpec,
   vm_spec::VmSpec,
 };

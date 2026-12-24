@@ -1,10 +1,56 @@
-use ntex::web;
-use ntex_cors::Cors;
-use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod, SslVerifyMode};
+use std::io::{Error, ErrorKind};
 
+use ntex::{
+  tls::{
+    Openssl,
+    server::{AlpnMismatch, ClientAuth, TlsServerConfig},
+    x509::{Certificate, Identity},
+  },
+  web,
+};
+use ntex_cors::Cors;
+use openssl::{
+  pkey::PKey,
+  x509::{X509, store::X509StoreBuilder},
+};
+
+use nanocl_stubs::system::SslConfig;
 use nanocl_utils::ntex::middlewares;
 
 use crate::{models::SystemState, services, vars};
+
+fn server_tls(ssl: &SslConfig) -> std::io::Result<TlsServerConfig> {
+  let (Some(cert), Some(key), Some(ca)) =
+    (&ssl.cert, &ssl.cert_key, &ssl.cert_ca)
+  else {
+    return Err(Error::new(
+      ErrorKind::InvalidInput,
+      "TLS requires --cert, --cert-key and --cert-ca",
+    ));
+  };
+  // ntex needs PKCS#8. Keep accepting the traditional OpenSSL PEM formats.
+  let key = PKey::private_key_from_pem(&std::fs::read(key)?)?;
+  let identity =
+    Identity::from_pem(&std::fs::read(cert)?, &key.private_key_to_pem_pkcs8()?)
+      .map_err(Error::other)?;
+  let ca = std::fs::read(ca)?;
+  let roots = Certificate::from_pem_multi(&ca).map_err(Error::other)?;
+  Ok(
+    TlsServerConfig::new(identity)
+      .alpn_mismatch(AlpnMismatch::Ignore)
+      .client_auth(ClientAuth::Required(roots))
+      .openssl_hook(move |builder| {
+        // Preserve set_ca_file's full-chain verification. ntex otherwise
+        // enables PARTIAL_CHAIN for every certificate in the bundle.
+        let mut store = X509StoreBuilder::new()?;
+        for cert in X509::stack_from_pem(&ca)? {
+          store.add_cert(cert)?;
+        }
+        builder.set_cert_store(store.build());
+        Ok(())
+      }),
+  )
+}
 
 /// This function will generate the HTTP server with the given configuration.
 /// It will also bind the server to the given address.
@@ -65,27 +111,12 @@ pub async fn generate(
       };
     } else if host.starts_with("tcp://") {
       let addr = host.replace("tcp://", "");
-      if let Some(ssl) = config.ssl.clone() {
+      if let Some(ssl) = &config.ssl {
         log::debug!("server::gen: {addr}: with ssl");
-        let cert = ssl.cert.clone().unwrap();
-        let cert_key = ssl.cert_key.clone().unwrap();
-        let cert_ca = ssl.cert_ca.clone().unwrap();
-        server = match server.bind_openssl(
+        server = match server.bind_tls(
           &addr,
-          {
-            let mut builder =
-              SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
-            builder
-              .set_private_key_file(cert_key, SslFiletype::PEM)
-              .unwrap();
-            builder.set_certificate_chain_file(cert).unwrap();
-            builder.set_ca_file(cert_ca).expect("Failed to set ca file");
-            builder.check_private_key().unwrap();
-            builder.set_verify(
-              SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
-            );
-            builder
-          },
+          &server_tls(ssl)?,
+          Openssl,
           ntex::SharedCfg::default(),
         ) {
           Err(err) => {
@@ -123,7 +154,6 @@ pub async fn generate(
       "server::gen: swagger available at http://0.0.0.0:8585/explorer/"
     );
   }
-  server = server.workers(num_cpus::get());
   server = server.disable_signals();
   let server = server.run();
   // Tests wait for a worker to construct the application routing before
@@ -150,7 +180,7 @@ mod tests {
   use clap::Parser;
   use nanocl_stubs::system::BinaryInfo;
   use ntex::http::StatusCode;
-  use openssl::ssl::SslConnector;
+  use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVerifyMode};
 
   use super::*;
 
@@ -250,7 +280,7 @@ mod tests {
       .set_private_key_file("../../tests/client.key", SslFiletype::PEM)
       .unwrap();
     let client = ntex::client::Client::builder()
-      .openssl(builder.build())
+      .tls_connector(ntex::connect::openssl::SslConnector::new(builder.build()))
       .build(ntex::SharedCfg::default());
     let res = client
       .get("https://0.0.0.0:6443/v0.16/version")
@@ -281,7 +311,7 @@ mod tests {
     let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
     builder.set_verify(SslVerifyMode::NONE);
     let client = ntex::client::Client::builder()
-      .openssl(builder.build())
+      .tls_connector(ntex::connect::openssl::SslConnector::new(builder.build()))
       .build(ntex::SharedCfg::default());
     let res = client
       .get("https://0.0.0.0:4443/v0.16/version")

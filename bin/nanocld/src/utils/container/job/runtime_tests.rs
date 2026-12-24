@@ -77,7 +77,7 @@ async fn create(
   request: web::HttpRequest,
   body: web::types::Json<Config>,
 ) -> web::HttpResponse {
-  let fixture = request.app_state::<DockerFixture>().unwrap();
+  let fixture = request.app_value::<DockerFixture>().unwrap();
   fixture.requests.lock().unwrap().push("create".into());
   if let Mode::CreateError(status) = fixture.mode {
     return web::HttpResponse::builder(
@@ -98,7 +98,7 @@ async fn create(
 }
 
 async fn request(request: web::HttpRequest) -> web::HttpResponse {
-  let fixture = request.app_state::<DockerFixture>().unwrap().clone();
+  let fixture = request.app_value::<DockerFixture>().unwrap().clone();
   let path = request.path();
   fixture
     .requests
@@ -357,7 +357,7 @@ impl Fixture {
     let server_fixture = docker.clone();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(server_fixture.clone()))
+        .with_config(web::WebAppConfig::new().set_value(server_fixture.clone()))
         .service(
           web::resource("/{version}/containers/create")
             .route(web::post().to(create)),

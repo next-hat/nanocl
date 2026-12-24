@@ -2,8 +2,8 @@ use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
-use nanocld_client::stubs::vm::VmSummary;
-use nanocld_client::stubs::vm_spec::{
+use nanocl_stubs::vm::VmSummary;
+use nanocl_stubs::vm_spec::{
   VmHostConfig, VmHostConfigUpdate, VmSpecPartial, VmSpecUpdate,
 };
 
@@ -81,7 +81,7 @@ pub struct VmLifecycleOpts {
   pub force: bool,
 }
 
-impl From<&VmLifecycleOpts> for nanocld_client::stubs::vm::VmLifecycleOptions {
+impl From<&VmLifecycleOpts> for nanocl_stubs::vm::VmLifecycleOptions {
   fn from(value: &VmLifecycleOpts) -> Self {
     Self {
       timeout: value.timeout,
@@ -107,7 +107,7 @@ pub struct VmResizeOpts {
   pub disk_size: Option<u64>,
 }
 
-impl From<&VmResizeOpts> for nanocld_client::stubs::vm::VmResizeOptions {
+impl From<&VmResizeOpts> for nanocl_stubs::vm::VmResizeOptions {
   fn from(value: &VmResizeOpts) -> Self {
     Self {
       cpu: value.cpu,
@@ -455,7 +455,7 @@ pub struct VmArg {
 #[cfg(test)]
 mod tests {
   use clap::Parser;
-  use nanocld_client::stubs::{system::ObjPsStatus, vm_spec::VmSpec};
+  use nanocl_stubs::{system::ObjPsStatus, vm_spec::VmSpec};
 
   #[test]
   fn vm_cli_revert_requires_target_and_revision() {
@@ -501,7 +501,7 @@ mod tests {
     let VmCommand::Resize(options) = args.command else {
       panic!("resize");
     };
-    let request = nanocld_client::stubs::vm::VmResizeOptions::from(&options);
+    let request = nanocl_stubs::vm::VmResizeOptions::from(&options);
     assert_eq!(request.cpu, Some(4));
     assert_eq!(request.memory, Some(2048));
     assert_eq!(request.disk_size, Some(8589934592));

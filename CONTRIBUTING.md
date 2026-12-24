@@ -60,7 +60,7 @@ git clone https://github.com/next-hat/nanocl
 
 To build and run `Nanocl` you will need these dependencies
 
-* [rust](https://www.rust-lang.org) >= 1.67
+* [rust](https://www.rust-lang.org) 1.101.0 (pinned in `rust-toolchain.toml`)
 * [docker](https://www.docker.com) >= 1.41
 
 * gcc
@@ -154,6 +154,9 @@ Once started, a swagger should be available on [http://localhost:8585/explorer](
 <div align="center">
   <img src="./doc/swagger.png" />
 </div>
+
+To build just the CLI, run `cargo build --locked -p nanocl` from the repository root.
+Selecting the package keeps the daemon’s Diesel and PostgreSQL features out of the build.
 
 Now you can run the CLI using cargo make
 

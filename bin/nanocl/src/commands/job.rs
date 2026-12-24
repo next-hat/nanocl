@@ -329,7 +329,7 @@ mod tests {
   }
 
   async fn serve_history(request: web::HttpRequest) -> web::HttpResponse {
-    let fixture = request.app_state::<Arc<HistoryFixture>>().unwrap();
+    let fixture = request.app_value::<Arc<HistoryFixture>>().unwrap();
     fixture
       .requests
       .lock()
@@ -408,7 +408,7 @@ mod tests {
     let server_fixture = fixture.clone();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(server_fixture.clone()))
+        .with_config(web::WebAppConfig::new().set_value(server_fixture.clone()))
         .service(
           web::resource(format!(
             "/v{NANOCLD_DEFAULT_VERSION}/jobs/{{name}}/histories"
@@ -600,14 +600,14 @@ mod tests {
     request: web::HttpRequest,
   ) -> web::HttpResponse {
     web::HttpResponse::Ok()
-      .json(&request.app_state::<Arc<RemovalFixture>>().unwrap().job)
+      .json(&request.app_value::<Arc<RemovalFixture>>().unwrap().job)
   }
 
   async fn reject_changed_removal(
     request: web::HttpRequest,
   ) -> web::HttpResponse {
     *request
-      .app_state::<Arc<RemovalFixture>>()
+      .app_value::<Arc<RemovalFixture>>()
       .unwrap()
       .query
       .lock()
@@ -648,7 +648,7 @@ mod tests {
     let server_fixture = fixture.clone();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(server_fixture.clone()))
+        .with_config(web::WebAppConfig::new().set_value(server_fixture.clone()))
         .service(
           web::resource(format!(
             "/v{NANOCLD_DEFAULT_VERSION}/jobs/backup/inspect"

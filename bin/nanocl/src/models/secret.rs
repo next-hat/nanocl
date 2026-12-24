@@ -4,7 +4,7 @@ use serde::Serialize;
 use tabled::Tabled;
 
 use nanocl_error::io::IoError;
-use nanocld_client::stubs::secret::{Secret, SecretPartial, SecretUpdate};
+use nanocl_stubs::secret::{Secret, SecretPartial, SecretUpdate};
 
 use super::{GenericInspectOpts, GenericListOpts, GenericRemoveOpts};
 

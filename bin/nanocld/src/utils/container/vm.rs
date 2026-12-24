@@ -1568,7 +1568,7 @@ mod tests {
     }
 
     async fn docker_request(request: web::HttpRequest) -> web::HttpResponse {
-      let fixture = request.app_state::<DockerFixture>().unwrap();
+      let fixture = request.app_value::<DockerFixture>().unwrap();
       let path = request.path();
       fixture
         .requests
@@ -1654,7 +1654,7 @@ mod tests {
     let server_fixture = fixture.clone();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(server_fixture.clone()))
+        .with_config(web::WebAppConfig::new().set_value(server_fixture.clone()))
         .default_service(web::route().to(docker_request))
     });
     let mut config = system.state.inner.config.clone();

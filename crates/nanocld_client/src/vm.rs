@@ -168,7 +168,9 @@ impl NanocldClient {
       #[cfg(feature = "openssl")]
       return Ok(
         ws::WsClient::new(&url, ntex::SharedCfg::default())
-          .openssl(crate::http_client::tls_connector(self.ssl.as_ref())?)
+          .connector(ntex::connect::openssl::SslConnector::new(
+            crate::http_client::tls_connector(self.ssl.as_ref())?,
+          ))
           .connect()
           .await
           .map_err(|err| err.map_err_context(|| "VM console HTTPS connection"))?

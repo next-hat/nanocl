@@ -50,7 +50,7 @@ pub fn app_config() -> web::WebAppConfig {
     .expect("Unable to write swagger.yaml");
     let swagger_conf =
       swagger::SwaggerConfig::new(api_doc, "/explorer/swagger.json");
-    config = config.set_state(swagger_conf);
+    config = config.set_value(swagger_conf);
   }
   config
 }

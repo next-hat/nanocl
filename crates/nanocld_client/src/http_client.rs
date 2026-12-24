@@ -180,7 +180,9 @@ impl NanocldClient {
     };
     #[cfg(feature = "openssl")]
     let client = if self.ssl.is_some() || self.url.starts_with("https://") {
-      client.openssl(tls_connector(self.ssl.as_ref())?)
+      client.tls_connector(ntex::connect::openssl::SslConnector::new(
+        tls_connector(self.ssl.as_ref())?,
+      ))
     } else {
       client
     };
