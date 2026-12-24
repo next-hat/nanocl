@@ -21,7 +21,7 @@ dev = [
 test = ["nanocl_utils/ntex_test_client"]
 
 [build-dependencies]
-nanocl_utils = { version = "0.9", features = ["build_tools"] }
+nanocl_utils = { version = "0.9", features = ["build_metadata"] }
 
 [dev-dependencies]
 serde_yaml = "0.9.34"

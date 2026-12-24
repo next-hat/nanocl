@@ -25,7 +25,8 @@ ntex_swagger = [
 unix = ["dep:libc", "nanocl_error/io"]
 versioning = []
 test = []
-build_tools = ["dep:clap", "dep:clap_mangen"]
+build_metadata = []
+build_tools = ["build_metadata", "dep:clap", "dep:clap_mangen"]
 ntex_test_client = ["dep:ntex", "dep:serde"]
 
 [dependencies]

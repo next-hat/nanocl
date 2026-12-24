@@ -26,14 +26,13 @@ mkdir -p "${release_path}"/usr/share/man/man1
 
 rustup target add ${target_arch}
 
-# Build binary
-cargo build --locked --release -p nanocl --target="${target_arch}" --features vendored
-
-# Generate man pages
-for file in ./bin/nanocl/target/man/*; do
-  file_name=$(basename "${file}")
-  gzip <"$file" >"${release_path}"/usr/share/man/man1/"$file_name".gz
-done
+# Generate only this revision's pages, even with a restored Cargo target.
+man_dir=$(mktemp -d)
+trap 'rm -rf "$man_dir"' EXIT
+NANOCL_MAN_DIR="$man_dir" cargo build --locked --release -p nanocl \
+  --target="${target_arch}" --features vendored,man-pages
+gzip "$man_dir"/*.1
+mv "$man_dir"/*.1.gz "$release_path/usr/share/man/man1/"
 
 # Copy binary
 cp ./target/${target_arch}/release/${pkg_name} "${release_path}"/usr/bin

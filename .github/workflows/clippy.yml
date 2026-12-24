@@ -31,7 +31,7 @@ jobs:
 
       - name: Check CLI release dependencies
         run: |
-          deps="$(cargo tree --locked -p nanocl --features vendored \
+          deps="$(cargo tree --locked -p nanocl --features vendored,man-pages \
             --edges normal,build --prefix none \
             --target x86_64-unknown-linux-musl \
             --target aarch64-apple-darwin \
@@ -42,7 +42,9 @@ jobs:
           fi
 
       - name: Run Clippy
-        run: cargo clippy --locked
+        run: |
+          cargo clippy --locked --workspace --features nanocl/man-pages
+          test -s bin/nanocl/target/man/nanocl.1
 
   fmt:
     name: Fmt

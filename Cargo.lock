@@ -2039,6 +2039,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
+ "clap_mangen",
  "colored",
  "ctrlc",
  "dialoguer",

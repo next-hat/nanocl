@@ -10,7 +10,7 @@ dev = ["nanocl_utils/dev"]
 test = []
 
 [build-dependencies]
-nanocl_utils = { version = "0.9", features = ["build_tools"] }
+nanocl_utils = { version = "0.9", features = ["build_metadata"] }
 
 [dependencies]
 nanocl_error = { version = "0.7", features = [

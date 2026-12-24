@@ -29,7 +29,7 @@ test = ["nanocl_utils/ntex_test_client", "nanocl_stubs/test"]
 release = []
 
 [build-dependencies]
-nanocl_utils = { version = "0.9", features = ["build_tools"] }
+nanocl_utils = { version = "0.9", features = ["build_metadata"] }
 
 [dev-dependencies]
 nanocl_stubs = { version = "0.19", features = ["test"] }

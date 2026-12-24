@@ -11,5 +11,5 @@ pub mod unix;
 #[cfg(feature = "versioning")]
 pub mod versioning;
 
-#[cfg(feature = "build_tools")]
+#[cfg(feature = "build_metadata")]
 pub mod build_tools;

@@ -157,6 +157,8 @@ Once started, a swagger should be available on [http://localhost:8585/explorer](
 
 To build just the CLI, run `cargo build --locked -p nanocl` from the repository root.
 Selecting the package keeps the daemon’s Diesel and PostgreSQL features out of the build.
+Add `--features man-pages` to generate the manuals under `bin/nanocl/target/man`.
+The packaging and documentation scripts use their own temporary output directories.
 
 Now you can run the CLI using cargo make
 

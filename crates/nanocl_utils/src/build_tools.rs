@@ -67,6 +67,7 @@ pub fn set_channel() -> Result<()> {
 }
 
 /// Function to generate a man page
+#[cfg(feature = "build_tools")]
 pub fn generate_man_page<'a>(
   name: &'a str,
   app: &'a clap::Command,
