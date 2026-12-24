@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore group access to the default Unix socket on every daemon restart.
 - Refresh aggregate Cargo readiness and VM status after missed Docker events.
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.

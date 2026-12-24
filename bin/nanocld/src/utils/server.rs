@@ -1,4 +1,7 @@
-use std::io::{Error, ErrorKind};
+use std::{
+  io::{Error, ErrorKind},
+  os::unix::fs::PermissionsExt,
+};
 
 use ntex::{
   tls::{
@@ -94,27 +97,26 @@ pub async fn generate(
       }
     },
   );
-  let config = daemon_state.inner.config.clone();
-  let mut count = 0;
-  let hosts = config.hosts.clone();
-  let len = hosts.len();
-  while count < len {
-    let host = &hosts[count];
-    if host.starts_with("unix://") {
-      let addr = host.replace("unix://", "");
-      server = match server.bind_uds(&addr, ntex::SharedCfg::default()) {
+  let config = &daemon_state.inner.config;
+  for host in &config.hosts {
+    if let Some(addr) = host.strip_prefix("unix://") {
+      server = match server.bind_uds(addr, ntex::SharedCfg::default()) {
         Err(err) => {
           log::error!("server::gen: {addr}: {err}");
           return Err(err);
         }
         Ok(server) => server,
       };
-    } else if host.starts_with("tcp://") {
-      let addr = host.replace("tcp://", "");
+      // bind_uds replaces the old socket on restart. Set the mode on the new
+      // socket before workers start, leaving custom listener modes alone.
+      if addr == "/run/nanocl/nanocl.sock" {
+        std::fs::set_permissions(addr, std::fs::Permissions::from_mode(0o770))?;
+      }
+    } else if let Some(addr) = host.strip_prefix("tcp://") {
       if let Some(ssl) = &config.ssl {
         log::debug!("server::gen: {addr}: with ssl");
         server = match server.bind_tls(
-          &addr,
+          addr,
           &server_tls(ssl)?,
           Openssl,
           ntex::SharedCfg::default(),
@@ -126,7 +128,7 @@ pub async fn generate(
           Ok(server) => server,
         };
       } else {
-        server = match server.bind(&addr, ntex::SharedCfg::default()) {
+        server = match server.bind(addr, ntex::SharedCfg::default()) {
           Err(err) => {
             log::error!("server::gen: {addr}: {err}");
             return Err(err);
@@ -144,7 +146,6 @@ pub async fn generate(
       ));
     }
     log::info!("server::gen: {host}");
-    count += 1;
   }
   #[cfg(feature = "dev")]
   {

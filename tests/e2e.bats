@@ -334,6 +334,10 @@ JSON
   before="$(docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$app")"
   ensure_containers_running "$E2E_OFFLINE_DAEMON"
   wait_unix_health /run/nanocl/nanocl.sock http://localhost/v0.0/version
+  # A root client can connect even if the replacement socket lost group write.
+  run stat -c '%a' /run/nanocl/nanocl.sock
+  [ "$status" -eq 0 ]
+  [ "$output" = "770" ]
   unset E2E_OFFLINE_DAEMON
 
   deadline=$((SECONDS + 60))

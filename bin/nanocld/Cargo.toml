@@ -80,7 +80,6 @@ metrsd_client = "0.6.0"
 nanocl_stubs = { version = "0.19", features = ["serde", "clap"] }
 nanocl_utils = { version = "0.9", features = ["unix", "ntex", "logger"] }
 utoipa = { version = "6.0.0", features = ["yaml"], optional = true }
-notify = "9.0.1"
 ntex-cors = "4.3.0"
 rand = "0.10.5"
 openssl = { version = "0.10.83" }
