@@ -323,10 +323,12 @@ Process rows because a previous scan may have recorded the exit or health
 change without updating the Cargo. A possible mismatch triggers a fresh
 check of the required serving slots under the Cargo lifecycle lock. A
 confirmed exit, unhealthy application, or missing required slot changes a
-started Cargo to `Fail`/`Unhealthy`. Docker can report `Running=true` between
-automatic restart attempts. A required container with matching `restarting`
-status and restart flags is unavailable during that interval. Contradictory
-flags leave readiness unconfirmed. When all required slots recover, the
+Cargo that still wants `Start` to `Fail`/`Unhealthy`, even if the previous
+observation was `Stop`. An explicit stop remains stopped.
+Docker can report `Running=true` between automatic restart attempts.
+A required container with matching `restarting` status and restart flags
+is unavailable during that interval. Contradictory flags leave readiness
+unconfirmed. When all required slots recover, the
 aggregate returns to `Start`/`Healthy`. A confirmed local failure disproves
 readiness even if a sibling's health sample is missing or its inspection
 fails. A cached failure tells the daemon which slot to inspect first. Once
@@ -362,9 +364,11 @@ serve as a recovery trigger.
 
 If Process cleanup fails, the removed container can remain attached to
 its slot. A failed or inconclusive removal check keeps a request to check
-again even if inventory has no sample for that ID. A retry alone cannot
-cross a new lifecycle decision. An independent inventory mismatch still
-triggers a fresh check of the current assignment.
+again even if inventory has no sample for that ID. A change to a known
+operation or status version invalidates the saved request. If the first
+operation lookup failed, the request has no owner to compare. It can
+trigger a fresh check of a completed successor even without an inventory
+mismatch. No retry reuses an earlier readiness result.
 
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
@@ -447,13 +451,16 @@ with no accepted operation; an absent Cargo with retained identity history must
 not be reconstructed. Retired or foreign operation labels cannot resurrect a
 deleted Cargo or attach its containers to a replacement.
 
-If a readiness check or lifecycle request owns a Cargo at startup, adoption
-defers immediately so other workloads can recover. The inventory worker
-retries on its existing backoff. It retains only the original container IDs
+If a readiness check or lifecycle request holds the local lock at startup,
+adoption defers immediately so other workloads can recover. The inventory
+worker retries on its existing backoff. It retains the original container IDs
 in memory and uses fresh inspections and a filtered Docker list to check
 the complete set again. A list timeout after five seconds leaves the work
 pending. A new generation cancels that adoption attempt. The same lifecycle
-and database ownership checks apply on every attempt.
+and database ownership checks apply on every attempt. Stop or delete intent,
+a transitional status, or an accepted operation prevents adoption and ends
+the retry. Completing an operation leaves its identity on the incarnation,
+so even a subsequent startup cannot adopt that runtime from labels.
 
 If an installer container was replaced while the daemon was offline, startup
 can reattach its existing slot after Docker confirms the old ID is gone and

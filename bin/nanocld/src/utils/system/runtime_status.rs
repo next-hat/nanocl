@@ -64,7 +64,9 @@ impl RuntimeInventory {
       Err(error) => {
         log::warn!("Process inventory {id}: {error}");
         if kind == "vm" {
-          self.vm_running.insert(key.to_owned(), None);
+          // An auxiliary failure cannot erase a canonical observation.
+          // The guarded check still verifies every auxiliary before writing.
+          self.vm_running.entry(key.to_owned()).or_insert(None);
         }
         self.failure.get_or_insert(error);
         (None, false)
@@ -182,8 +184,8 @@ impl RuntimeInventory {
       Ok((cargoes, vms))
     })
     .await?;
-    // A previous event may have failed before it could identify its slot.
-    // A retry alone cannot authorize a check after its owner has changed.
+    // Revalidate every known owner. If the first operation lookup failed,
+    // only a request to check current evidence survived.
     let mut checks = pending
       .cargo_lookups()
       .keys()
@@ -217,9 +219,8 @@ impl RuntimeInventory {
       }
       let mismatch = match ready {
         Some(true) => actual != "start" || health != "healthy",
-        Some(false) => {
-          actual != "stop" && (actual != "fail" || health != "unhealthy")
-        }
+        // The query already excludes explicit stops via wanted = start.
+        Some(false) => actual != "fail" || health != "unhealthy",
         None => false,
       };
       if mismatch {

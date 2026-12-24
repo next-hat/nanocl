@@ -1198,6 +1198,8 @@ async fn sync_bootstrap_cargo(
     Ok((live, spec, status)) => {
       let incarnation = live.incarnation_key;
       let cargo = CargoDb::transform((live, spec, status))?;
+      // Unlike lock contention, these are not reasons to retry adoption.
+      // Completion retains the operation pointer for this incarnation.
       if matches!(
         cargo.status.wanted,
         ObjPsStatusKind::Stop | ObjPsStatusKind::Destroy

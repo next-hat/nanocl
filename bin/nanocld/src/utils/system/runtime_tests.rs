@@ -1183,6 +1183,43 @@ async fn deferred_bootstrap_does_not_adopt_a_different_generation() {
 }
 
 #[ntex::test]
+async fn completed_operation_retires_deferred_installer_adoption() {
+  let f = Fixture::new().await;
+  let (key, id) = f.installer().await;
+  let pool = &f.state.inner.pool;
+  sync_processes(&f.state).await.unwrap();
+  let (live, spec, _) = CargoDb::read_by_pk(&key, pool).await.unwrap();
+  let pending = &f.state.inner.pending_observations;
+
+  // Startup can rediscover the installer, but cannot reattach it while
+  // a lifecycle request holds the lock.
+  ProcessDb::del_by_pk(&id, pool).await.unwrap();
+  let guard = cargo::lifecycle_lock(&key).try_lock_owned().unwrap();
+  assert_eq!(
+    sync_processes(&f.state).await.unwrap_err().inner.kind(),
+    std::io::ErrorKind::WouldBlock
+  );
+  assert!(pending.bootstraps()[&key].contains(&id));
+  f.operation("Cargo", &key, live.incarnation_key, spec.key)
+    .await;
+  drop(guard);
+
+  // The operation has finished, but its decision still owns the slot.
+  refresh_process_observations(&f.state).await.unwrap();
+  assert!(!pending.bootstraps().contains_key(&key));
+  sync_processes(&f.state).await.unwrap();
+  assert!(!pending.bootstraps().contains_key(&key));
+  let slots = CargoReplicaDb::runtime_slots(&key, pool).await.unwrap();
+  assert_eq!(slots.len(), 1);
+  assert!(slots[0].1.process_key.is_none());
+  assert_eq!(
+    CargoDb::read_by_pk(&key, pool).await.unwrap().1.key,
+    spec.key
+  );
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn installer_bootstrap_preserves_observed_health_on_repeated_startup() {
   let f = Fixture::new().await;
   let (key, id) = f.installer().await;
@@ -1207,6 +1244,13 @@ async fn installer_bootstrap_preserves_observed_health_on_repeated_startup() {
   let stopped = f.status(&key).await;
   sync_processes(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, stopped);
+  assert!(
+    !f.state
+      .inner
+      .pending_observations
+      .bootstraps()
+      .contains_key(&key)
+  );
   f.cleanup().await;
 }
 
@@ -1272,6 +1316,58 @@ async fn installer_replacement_reattaches_only_after_confirmed_removal() {
   assert_eq!(f.status(&key).await, failed);
   f.cleanup().await;
 }
+
+#[ntex::test]
+async fn vm_auxiliary_error_keeps_a_canonical_stop_for_guarded_confirmation() {
+  let f = Fixture::new().await;
+  let (key, id) = f.vm().await;
+  let node = &f.state.inner.config.hostname;
+  let aux = format!("{node}-init");
+  f.add(
+    &key,
+    "vm",
+    &aux,
+    &format!("{key}.init.v"),
+    json!({
+      (LABEL_KIND):"vm", "io.nanocl.v":key, "io.nanocl.n":node,
+      "io.nanocl.init-v":"true"
+    }),
+  )
+  .await;
+  f.set_status(&key, "stop", "stopping", "start").await;
+  let stopping = f.status(&key).await;
+  f.exit(&id);
+  f.exit(&aux);
+  f.docker.lock().unwrap().unavailable.insert(aux.clone());
+
+  // Force both inspection orders. On the second pass the auxiliary is
+  // reachable again in time for the guarded check, without a new event.
+  for (order, recovered) in [([&aux, &id], false), ([&id, &aux], true)] {
+    let mut inventory = RuntimeInventory::default();
+    for process_id in order {
+      let row = ProcessDb::read_by_pk(process_id, &f.state.inner.pool)
+        .await
+        .unwrap();
+      inventory.refresh(&row, &f.state).await;
+    }
+    assert_eq!(inventory.vm_running.get(&key), Some(&Some(false)));
+    if recovered {
+      f.docker.lock().unwrap().unavailable.clear();
+    }
+    // The failed observation remains reportable even if confirmation succeeds.
+    assert!(inventory.finish(&f.state).await.is_err());
+    if !recovered {
+      assert_eq!(f.status(&key).await, stopping);
+    }
+  }
+  let stopped = f.status(&key).await;
+  assert_eq!(stopped.wanted, ObjPsStatusKind::Stop);
+  assert_eq!(stopped.actual, ObjPsStatusKind::Stop);
+  let events = f.events().await;
+  assert_eq!(events.iter().filter(|action| *action == "stop").count(), 1);
+  f.cleanup().await;
+}
+
 #[ntex::test]
 async fn interrupted_ordinary_vm_stop_is_settled_only_on_confirmation() {
   let f = Fixture::new().await;
@@ -1357,6 +1453,46 @@ async fn legacy_vm_needs_local_evidence_when_placement_is_ambiguous() {
   sync_processes(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
   NodeDb::del_by_pk(&peer, pool).await.unwrap();
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn a_stopped_cargo_with_start_intent_still_checks_a_detached_app() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  f.set_status(&key, "start", "stop", "starting").await;
+  let before = f.status(&key).await;
+
+  // A detached slot alone cannot prove the application is gone.
+  ProcessDb::del_by_pk(&id, &f.state.inner.pool)
+    .await
+    .unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, before);
+  f.docker.lock().unwrap().containers.remove(&id);
+  refresh_process_observations(&f.state).await.unwrap();
+  let failed = f.status(&key).await;
+  assert_eq!(failed.wanted, ObjPsStatusKind::Start);
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+  assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+  let events = f.events().await;
+  assert_eq!(
+    events
+      .iter()
+      .filter(|action| *action == "unhealthy")
+      .count(),
+    1
+  );
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, failed);
+  assert_eq!(f.events().await, events);
+
+  f.set_status(&key, "stop", "stop", "stopping").await;
+  let stopped = f.status(&key).await;
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, stopped);
+  assert_eq!(f.events().await, events);
   f.cleanup().await;
 }
 
