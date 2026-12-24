@@ -420,7 +420,7 @@ async fn reduce_cargo_runtime_readiness(
   state: &SystemState,
 ) -> IoResult<Option<bool>> {
   let lock = cargo::lifecycle_lock(kind_key);
-  let guard = match lock.clone().try_lock_owned() {
+  let guard = match lock.clone().try_observe_owned() {
     Ok(guard) => guard,
     Err(_) => {
       // Recheck after the owning task without blocking the serial Docker
@@ -430,7 +430,7 @@ async fn reduce_cargo_runtime_readiness(
       let trigger = trigger.to_owned();
       let state = state.clone();
       rt::spawn(async move {
-        let guard = lock.lock_owned().await;
+        let guard = lock.observe_owned().await;
         if let Err(error) = cargo::reduce_runtime_readiness(
           &key,
           id.as_deref(),

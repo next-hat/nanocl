@@ -30,10 +30,10 @@ use nanocl_stubs::{
 
 use crate::{
   models::{
-    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, CargoReplicaProcessRole,
-    NamespaceDb, NewCargoReplicaDb, NewCargoReplicaProcessDb, ObjPsStatusDb,
-    OperationDb, ProcessDb, ProcessUpdateDb, RuntimeInventory, SpecDb,
-    SystemState,
+    CargoDb, CargoLifecycleGuard, CargoReplicaDb, CargoReplicaProcessDb,
+    CargoReplicaProcessRole, NamespaceDb, NewCargoReplicaDb,
+    NewCargoReplicaProcessDb, ObjPsStatusDb, OperationDb, ProcessDb,
+    ProcessUpdateDb, RuntimeInventory, SpecDb, SystemState,
   },
   repositories::{
     cargo_operation::lock_bootstrap_cargo,
@@ -371,7 +371,7 @@ async fn persist_bootstrap_observations(
   incarnation: uuid::Uuid,
   observed: &[CargoBootstrapProcess],
   reconstructed: Option<&ReconstructedCargo>,
-  guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+  guard: Arc<CargoLifecycleGuard>,
   state: &SystemState,
 ) -> IoResult<()> {
   if observed
@@ -453,7 +453,7 @@ async fn persist_bootstrap_observations(
 async fn persist_reconstructed_cargo(
   cargo_key: &str,
   reconstructed: &ReconstructedCargo,
-  guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+  guard: Arc<CargoLifecycleGuard>,
   state: &SystemState,
 ) -> IoResult<()> {
   reconstructed.spec.validate().map_err(|error| {

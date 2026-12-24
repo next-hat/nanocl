@@ -189,9 +189,17 @@ where
   let lock = utils::container::cargo::lifecycle_lock(key);
   let guard = match admission {
     CargoAdmission::SecretRefresh { .. } => lock.lock_owned().await,
-    _ => lock
-      .try_lock_owned()
-      .map_err(|_| HttpError::conflict("A Cargo lifecycle action is active"))?,
+    _ => lock.try_admit_owned().await.map_err(|error| {
+      match error.inner.kind() {
+        std::io::ErrorKind::WouldBlock => {
+          HttpError::conflict(error.inner.to_string())
+        }
+        std::io::ErrorKind::TimedOut => {
+          HttpError::new(ntex::http::StatusCode::GATEWAY_TIMEOUT, error)
+        }
+        _ => error.into(),
+      }
+    })?,
   };
   let key = key.to_owned();
   let state = state.clone();
@@ -1219,16 +1227,8 @@ async fn run_node(
   state: &SystemState,
 ) -> IoResult<()> {
   let guard = utils::container::cargo::lifecycle_lock(&operation.resource_key)
-    .try_lock_owned()
-    .map_err(|_| {
-      IoError::with_context(
-        "Cargo delegated operation",
-        std::io::Error::new(
-          std::io::ErrorKind::WouldBlock,
-          "A local Cargo worker is active",
-        ),
-      )
-    })?;
+    .try_admit_owned()
+    .await?;
   let lease = (std::sync::Arc::new(guard), None);
   let state = CargoRuntimeContext {
     operation,

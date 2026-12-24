@@ -1,21 +1,28 @@
 //! Steady-state Cargo observation shared by inventory and Docker events.
 //! Lifecycle recovery owns incomplete operations and generation selection.
-use std::collections::{HashMap, HashSet};
+use std::{
+  collections::{HashMap, HashSet},
+  pin::pin,
+  time::Duration,
+};
 
 use bollard_next::{
   models::ContainerInspectResponse, query_parameters::ListContainersOptions,
 };
+use futures::future::{Either, select};
 use nanocl_error::io::{FromIo, IoError, IoResult};
 use nanocl_stubs::{
   cargo::Cargo,
   process::{Process, ProcessKind},
   system::{NativeEventAction, ObjPsHealthStatusKind, ObjPsStatusKind},
 };
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
   models::{
-    CargoDb, CargoReadinessObservation, CargoReplicaDb, CargoReplicaProcessDb,
-    OperationDb, PendingCargoEvent, ProcessDb, SystemState,
+    CargoDb, CargoObservationGuard, CargoReadinessObservation, CargoReplicaDb,
+    CargoReplicaProcessDb, OperationDb, PendingCargoEvent, ProcessDb,
+    SystemState,
   },
   repositories::{cargo_operation::pending_phase, generic::*},
   utils::container::cargo_compiler::{LABEL_CARGO_KEY, LABEL_KIND},
@@ -203,6 +210,7 @@ async fn observe_readiness(
   operation: Option<uuid::Uuid>,
   trigger: Option<&str>,
   retry: &mut Option<PendingCargoEvent>,
+  deadline: Instant,
   state: &SystemState,
 ) -> IoResult<Option<CargoReadinessObservation>> {
   let key = &cargo.spec.cargo_key;
@@ -323,8 +331,11 @@ async fn observe_readiness(
       }
       continue;
     }
+    if !requires_steady_state_readiness(slot.role, slot.essential) {
+      continue;
+    }
     let Some(id) = &slot.process_key else {
-      detached |= requires_steady_state_readiness(slot.role, slot.essential);
+      detached = true;
       continue;
     };
     if first.is_none()
@@ -332,13 +343,42 @@ async fn observe_readiness(
         .get(id)
         .is_some_and(|p| observed_readiness(&p.data) == Some(false))
     {
-      first = Some(index);
+      first = Some((index, id));
     }
   }
-  // A scoped list can prove a detached slot is absent before any sibling
-  // recheck times out. If listing fails, a live exit can still prove loss.
+  // A fast list can prove removal without a second sibling inspection.
+  // If an exit is also suspected, let neither request consume the entire
+  // deadline. Keep the same list in flight while checking the exit.
+  let mut first_result = None;
   if detached && !unaccounted {
-    match confirm_missing(key, &local_ids, &slots, state).await {
+    let confirmation = async {
+      let mut list = pin!(confirm_missing(key, &local_ids, &slots, state));
+      let Some((_, id)) = first else {
+        return list.await;
+      };
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if let Ok(result) = timeout(remaining / 2, &mut list).await {
+        return result;
+      }
+      let inspect = pin!(state.inner.docker_api.inspect_container(id, None));
+      match select(list, inspect).await {
+        Either::Left((removed, inspect)) => {
+          if !matches!(removed, Ok(true)) {
+            first_result = Some(inspect.await);
+          }
+          removed
+        }
+        Either::Right((result, list)) => {
+          // A suspected exit still needs every serving identity check below.
+          let failed = result
+            .as_ref()
+            .is_ok_and(|runtime| observed_readiness(runtime) == Some(false));
+          first_result = Some(result);
+          if failed { Ok(false) } else { list.await }
+        }
+      }
+    };
+    match confirmation.await {
       Ok(true) => {
         return Ok(Some(CargoReadinessObservation {
           slots,
@@ -351,7 +391,7 @@ async fn observe_readiness(
     }
   }
   let mut not_found = false;
-  let (before, rest) = slots.split_at(first.unwrap_or(0));
+  let (before, rest) = slots.split_at(first.map_or(0, |(index, _)| index));
   for (replica, slot) in rest.iter().chain(before) {
     let is_local = replica.node_name.as_deref() == Some(local);
     if !requires_steady_state_readiness(slot.role, slot.essential) {
@@ -375,7 +415,11 @@ async fn observe_readiness(
       return defer("Process kind or node conflicts with assignment");
     }
     let runtime = if is_local {
-      match state.inner.docker_api.inspect_container(id, None).await {
+      let result = match first_result.take() {
+        Some(inspection) => inspection,
+        None => state.inner.docker_api.inspect_container(id, None).await,
+      };
+      match result {
         Ok(runtime) => Some(runtime),
         Err(bollard_next::errors::Error::DockerResponseServerError {
           status_code: 404,
@@ -476,7 +520,7 @@ pub(crate) async fn reduce_runtime_readiness(
   trigger_id: Option<&str>,
   trigger: &str,
   state: &SystemState,
-  guard: tokio::sync::OwnedMutexGuard<()>,
+  guard: CargoObservationGuard,
 ) -> IoResult<Option<bool>> {
   let operation =
     OperationDb::current("Cargo", kind_key, &state.inner.pool).await?;
@@ -522,14 +566,16 @@ pub(crate) async fn reduce_runtime_readiness(
   let operation = operation.map(|operation| operation.key);
   let cargo = CargoDb::transform((live, spec, status))?;
   let mut retry = None;
-  let proof = tokio::time::timeout(
-    std::time::Duration::from_secs(5),
+  let deadline = Instant::now() + Duration::from_secs(5);
+  let proof = timeout_at(
+    deadline,
     observe_readiness(
       &cargo,
       incarnation,
       operation,
       trigger_id,
       &mut retry,
+      deadline,
       state,
     ),
   )

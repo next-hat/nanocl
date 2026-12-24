@@ -5,10 +5,11 @@ use super::{
 };
 use crate::{
   models::{
-    CargoDb, CargoLifecycleLock, CargoLifecycleLocks, CargoReplicaDb,
-    CargoReplicaProcessDb, CargoReplicaProcessRole, CargoRuntimeContext,
-    CargoRuntimeError, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb,
-    ProcessDb, RuntimeError, SystemState,
+    CargoDb, CargoLifecycleGuard, CargoLifecycleLock, CargoLifecycleLocks,
+    CargoObservationGuard, CargoReplicaDb, CargoReplicaProcessDb,
+    CargoReplicaProcessRole, CargoRuntimeContext, CargoRuntimeError,
+    ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, ProcessDb, RuntimeError,
+    SystemState,
   },
   repositories::generic::*,
   utils::container::process::docker_request_rejected,
@@ -33,15 +34,92 @@ use std::{
 static LOCKS: LazyLock<CargoLifecycleLocks> =
   LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn lifecycle_lock(key: &str) -> CargoLifecycleLock {
+pub(crate) fn lifecycle_lock(key: &str) -> Arc<CargoLifecycleLock> {
   let mut locks = LOCKS.lock().unwrap_or_else(|error| error.into_inner());
   locks.retain(|_, lock| lock.strong_count() > 0);
   if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
     return lock;
   }
-  let lock = Arc::new(tokio::sync::Mutex::new(()));
+  let lock = Arc::new(CargoLifecycleLock::default());
   locks.insert(key.to_owned(), Arc::downgrade(&lock));
   lock
+}
+
+impl CargoLifecycleLock {
+  pub(crate) fn try_observe_owned(
+    self: Arc<Self>,
+  ) -> Result<CargoObservationGuard, tokio::sync::TryLockError> {
+    Ok(CargoObservationGuard {
+      _observation: self.observation.clone().try_lock_owned()?,
+      _lock: self,
+    })
+  }
+
+  pub(crate) async fn observe_owned(self: Arc<Self>) -> CargoObservationGuard {
+    CargoObservationGuard {
+      _observation: self.observation.clone().lock_owned().await,
+      _lock: self,
+    }
+  }
+
+  /// Recovery defers if either a mutation or an observation is active.
+  pub(crate) fn try_lock_owned(
+    self: Arc<Self>,
+  ) -> Result<CargoLifecycleGuard, tokio::sync::TryLockError> {
+    Ok(CargoLifecycleGuard {
+      _mutation: self.mutation.clone().try_lock_owned()?,
+      _observation: self.try_observe_owned()?,
+    })
+  }
+
+  pub(crate) async fn lock_owned(self: Arc<Self>) -> CargoLifecycleGuard {
+    CargoLifecycleGuard {
+      _mutation: self.mutation.clone().lock_owned().await,
+      _observation: self.observe_owned().await,
+    }
+  }
+
+  /// As for VMs, reserve mutation admission first, then wait for any
+  /// in-flight readiness check to finish its guarded write.
+  pub(crate) async fn try_admit_owned(
+    self: Arc<Self>,
+  ) -> IoResult<CargoLifecycleGuard> {
+    self
+      .try_admit_before(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+      )
+      .await
+  }
+
+  async fn try_admit_before(
+    self: Arc<Self>,
+    deadline: tokio::time::Instant,
+  ) -> IoResult<CargoLifecycleGuard> {
+    let mutation = self.mutation.clone().try_lock_owned().map_err(|_| {
+      IoError::with_context(
+        "Cargo lifecycle",
+        std::io::Error::new(
+          std::io::ErrorKind::WouldBlock,
+          "A Cargo lifecycle action is active",
+        ),
+      )
+    })?;
+    let observation = tokio::time::timeout_at(deadline, self.observe_owned())
+      .await
+      .map_err(|_| {
+        IoError::with_context(
+          "Cargo lifecycle observation",
+          std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Docker observation timed out before Cargo mutation admission",
+          ),
+        )
+      })?;
+    Ok(CargoLifecycleGuard {
+      _mutation: mutation,
+      _observation: observation,
+    })
+  }
 }
 
 pub(crate) async fn ensure_current(
@@ -811,6 +889,35 @@ mod tests {
     ready_replica_processes,
   };
   use super::*;
+
+  #[ntex::test]
+  async fn cancelled_or_expired_admission_leaves_the_observer_in_control() {
+    use futures::FutureExt;
+
+    let key = "global.cargo-admission-wait";
+    let observer = lifecycle_lock(key).try_observe_owned().unwrap();
+    // Poll once, then drop the pending request without releasing the observer.
+    assert!(
+      lifecycle_lock(key)
+        .try_admit_owned()
+        .now_or_never()
+        .is_none()
+    );
+    let Err(error) = lifecycle_lock(key)
+      .try_admit_before(tokio::time::Instant::now())
+      .await
+    else {
+      panic!("admission must expire while the observer holds the lock");
+    };
+    assert_eq!(error.inner.kind(), std::io::ErrorKind::TimedOut);
+    assert!(lifecycle_lock(key).try_observe_owned().is_err());
+    drop(observer);
+    let mutation = lifecycle_lock(key).try_admit_owned().await.unwrap();
+    assert!(lifecycle_lock(key).try_observe_owned().is_err());
+    assert!(lifecycle_lock(key).try_lock_owned().is_err());
+    drop(mutation);
+    assert!(lifecycle_lock(key).try_lock_owned().is_ok());
+  }
 
   #[test]
   fn retained_generation_requires_exact_slot_attachments_and_settled_runtime() {

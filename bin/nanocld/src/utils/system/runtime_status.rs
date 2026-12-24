@@ -235,7 +235,7 @@ impl RuntimeInventory {
 }
 
 async fn reconcile_cargo(key: &str, state: &SystemState) -> IoResult<()> {
-  let Ok(guard) = cargo::lifecycle_lock(key).try_lock_owned() else {
+  let Ok(guard) = cargo::lifecycle_lock(key).try_observe_owned() else {
     log::debug!(
       "Cargo inventory {key} deferred while the lifecycle lock is busy"
     );

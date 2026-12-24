@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refresh aggregate Cargo readiness and VM status after missed Docker events.
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.
+- Let a Cargo lifecycle request wait for an in-flight readiness check.
+  Competing mutations still return a conflict.
 - Notify controllers when Docker network snapshots change so DNS rules
   can pick up a new gateway even when no Process changed.
 - After a daemon restart, mark an abandoned Cargo update as interrupted when

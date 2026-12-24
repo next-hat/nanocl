@@ -339,6 +339,11 @@ observations for siblings assigned elsewhere. A detached sibling cannot
 prove recovery or mask a confirmed local failure. The daemon checks all
 Process rows for this Cargo, including rows beyond the default API page.
 
+A lifecycle request can reserve mutation admission while a readiness
+check finishes. As with VMs, it waits up to 30 seconds before returning
+a timeout without starting the mutation. A competing mutation still gets
+a conflict. Inventory skips busy Cargoes and checks again on a later pass.
+
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
 If Docker missed a sibling exit, that shortcut can leave readiness stale
@@ -375,9 +380,12 @@ reporting a slot missing, the daemon checks Docker for unaccounted containers
 belonging to the Cargo. The list must account for every other required local
 attachment, including any sibling whose inspection failed. For a detached
 slot the daemon checks this list before waiting on siblings. If the list
-proves removal, the daemon can skip their inspections. If the list fails,
-an independent inspection can still confirm an exit. The daemon locks the
-mappings for the final status comparison and write.
+proves removal, the daemon can skip their inspections. If a local exit
+is also suspected and the list is still outstanding halfway through the
+remaining observation time, the daemon rechecks that container while the
+list continues. Either request can establish failure within the same
+five-second deadline. A cached exit alone is insufficient. The daemon locks
+the mappings for the final status comparison and write.
 Ambiguous identities, incomplete observations, pending operations,
 and failed updates remain for a later scan or explicit recovery.
 Debug logs identify deferred checks and the evidence that was missing.

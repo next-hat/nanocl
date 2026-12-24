@@ -797,6 +797,65 @@ async fn a_stalled_sibling_cannot_hide_a_detached_local_slot() {
 }
 
 #[ntex::test]
+async fn a_stalled_list_cannot_hide_a_confirmed_exit() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  let missing = format!("{node}-1-app");
+  let sibling = format!("{node}-0-app");
+  f.docker.lock().unwrap().containers.remove(&missing);
+  f.exit(&sibling);
+  // Keep the list pending until reconciliation returns. Only a fresh
+  // inspection of the sibling can establish failure.
+  let resume = Arc::new(Notify::new());
+  f.docker.lock().unwrap().pause = Some((
+    "containers".into(),
+    1,
+    Arc::new(Notify::new()),
+    resume.clone(),
+  ));
+  let result = refresh_process_observations(&f.state).await;
+  resume.notify_one();
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail, "{result:?}");
+  assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+  result.unwrap();
+  {
+    let docker = f.docker.lock().unwrap();
+    assert!(docker.pause.is_none());
+    let path = format!("/containers/{sibling}/json");
+    assert_eq!(
+      docker
+        .requests
+        .iter()
+        .filter(|r| r.ends_with(&path))
+        .count(),
+      2
+    );
+  }
+
+  // Reverse the ordering. Let the original list return only after the
+  // second inspection starts, and keep that inspection blocked.
+  f.set_status(&key, "start", "start", "starting").await;
+  let resume = Arc::new(Notify::new());
+  f.during_confirmation("containers", 1, async {
+    let inspecting = Arc::new(Notify::new());
+    f.docker.lock().unwrap().pause =
+      Some((sibling.clone(), 1, inspecting.clone(), resume.clone()));
+    tokio::time::timeout(
+      std::time::Duration::from_secs(10),
+      inspecting.notified(),
+    )
+    .await
+    .unwrap();
+  })
+  .await;
+  resume.notify_one();
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn an_inspection_error_does_not_hide_a_verified_removal() {
   let f = Fixture::new().await;
   let key = f.cargo().await;
@@ -813,7 +872,7 @@ async fn an_inspection_error_does_not_hide_a_verified_removal() {
     None,
     "inventory",
     &f.state,
-    cargo::lifecycle_lock(&key).lock_owned().await,
+    cargo::lifecycle_lock(&key).observe_owned().await,
   )
   .await
   .unwrap();
@@ -1523,6 +1582,44 @@ async fn partial_failure_does_not_block_other_workloads_or_clear_intent() {
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, stopped);
   assert_eq!(f.status(&vm).await, vm_stopped);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn cargo_admission_waits_for_inventory_and_rejects_competing_mutations() {
+  use futures::FutureExt;
+  use nanocl_error::http::HttpError;
+  use nanocl_stubs::system::NativeEventAction;
+
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  f.exit(&id);
+  {
+    let remove = || {
+      crate::tasks::cargo::accept_task_with_operation(
+        &key,
+        NativeEventAction::Destroying,
+        &f.state,
+        |_, _| async {
+          // Reaching preparation proves admission. Stop before accepting
+          // an actual delete so this test never mutates Docker.
+          Err(HttpError::bad_request("test reached preparation"))
+        },
+      )
+    };
+    let request = remove();
+    futures::pin_mut!(request);
+    f.during_confirmation(&id, 2, async {
+      assert!(request.as_mut().now_or_never().is_none());
+      let conflict = remove().await.unwrap_err();
+      assert_eq!(conflict.status.as_u16(), 409);
+    })
+    .await;
+    assert_eq!(request.await.unwrap_err().status.as_u16(), 400);
+  }
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
+  assert!(cargo::lifecycle_lock(&key).try_lock_owned().is_ok());
   f.cleanup().await;
 }
 
