@@ -24,8 +24,9 @@ use nanocl_stubs::system::{
 
 use crate::{
   models::{
-    CargoDb, CargoReadinessTrigger, ObjPsStatusDb, ProcessDb, SystemState,
-    VmDb, VmLifecycleObservationGuard, VmRuntimeIdentity,
+    CargoDb, CargoReadinessTrigger, ObjPsStatusDb, ProcessDb,
+    ProcessObservationUpdate, SystemState, VmDb, VmLifecycleObservationGuard,
+    VmRuntimeIdentity,
   },
   repositories::generic::*,
   utils::{
@@ -146,6 +147,17 @@ fn vm_runtime_failure_guard(key: &str) -> Option<VmLifecycleObservationGuard> {
   utils::container::vm::lifecycle_lock(key).try_observe_owned()
 }
 
+/// Invalidate an in-flight check before waiting on a Process or Docker.
+fn note_vm_runtime_event(key: &str, name: &str, action: &str) {
+  if matches!(action, "start" | "die" | "destroy")
+    && name.strip_suffix(".v") == Some(key)
+  {
+    utils::container::vm::lifecycle_lock(key)
+      .runtime_events
+      .fetch_add(1, Ordering::Relaxed);
+  }
+}
+
 fn vm_exit_diagnostic(
   key: &str,
   name: &str,
@@ -200,7 +212,7 @@ async fn handle_vm_runtime_exit(
   }
   // A delayed die event can describe a replaced runtime or an earlier run of
   // a restarted container. Confirm that the current runtime is still exited.
-  let Some(exit) = utils::container::vm::inspect_runtime(vm, state)
+  let Some(exit) = utils::container::vm::inspect_status_runtime(vm, state)
     .await?
     .filter(|runtime| vm_runtime_has_exited(id, event_time, runtime))
     .and_then(|runtime| runtime.state)
@@ -252,7 +264,8 @@ async fn handle_vm_runtime_start(
   {
     return Ok(());
   }
-  let Some(runtime) = utils::container::vm::inspect_runtime(vm, state).await?
+  let Some(runtime) =
+    utils::container::vm::inspect_status_runtime(vm, state).await?
   else {
     return Ok(());
   };
@@ -379,29 +392,54 @@ async fn refresh_process_observation(
   kind: &EventActorKind,
   state: &SystemState,
 ) -> IoResult<String> {
-  let process = ProcessDb::read_by_pk(id, &state.inner.pool).await?;
-  let instance = state
-    .inner
-    .docker_api
-    .inspect_container(id, None::<InspectContainerOptions>)
-    .await
-    .map_err(|err| err.map_err_context(|| "Docker event"))?;
-  // Docker events retain the name that existed when they were emitted. A
-  // delayed Cargo candidate event can therefore arrive after promotion
-  // renamed the same container. Persist the inspected current Cargo name
-  // instead of reviving a stale candidate/tmp marker from the event payload.
-  let observed_name = if kind == &EventActorKind::Cargo {
-    current_process_name(instance.name.as_deref(), name)
-  } else {
-    name.to_owned()
+  let refresh = || async {
+    let process = match ProcessDb::read_by_pk(id, &state.inner.pool).await {
+      Ok(row) => row,
+      Err(error)
+        if *kind == EventActorKind::Vm
+          && error.inner.kind() == std::io::ErrorKind::NotFound =>
+      {
+        // Only a guarded canonical inspection can restore a missing row.
+        return Ok((name.to_owned(), ProcessObservationUpdate::Unchanged));
+      }
+      Err(error) => return Err(error),
+    };
+    let instance = state
+      .inner
+      .docker_api
+      .inspect_container(id, None::<InspectContainerOptions>)
+      .await
+      .map_err(|err| err.map_err_context(|| "Docker event"))?;
+    // A delayed candidate event can predate promotion of this same ID.
+    let observed_name = if kind == &EventActorKind::Cargo {
+      current_process_name(instance.name.as_deref(), name)
+    } else {
+      name.to_owned()
+    };
+    let update = utils::system::update_process_observation(
+      &process,
+      &observed_name,
+      &instance,
+      state,
+    )
+    .await?;
+    Ok((observed_name, update))
   };
-  if utils::system::update_process_observation(
-    &process,
-    &observed_name,
-    &instance,
-    state,
-  )
-  .await?
+  let (mut observed_name, mut update) = refresh().await?;
+  if *kind == EventActorKind::Vm
+    && update == ProcessObservationUpdate::Superseded
+  {
+    // Inventory won the comparison. Retry once from a fresh row and a
+    // fresh Docker inspection, never by replaying the rejected sample.
+    (observed_name, update) = refresh().await?;
+    if update == ProcessObservationUpdate::Superseded {
+      return Err(nanocl_error::io::IoError::interrupted(
+        "Docker event",
+        "VM Process changed again during refresh",
+      ));
+    }
+  }
+  if update == ProcessObservationUpdate::Stored
     && matches!(kind, EventActorKind::Cargo | EventActorKind::Vm)
   {
     // An event can store a new address without changing workload readiness.
@@ -621,6 +659,9 @@ pub(crate) async fn exec_docker(
   let id = actor.id.unwrap_or_default();
   let name = attributes.get("name").cloned().unwrap_or_default();
   let action = action.as_str();
+  if kind == EventActorKind::Vm {
+    note_vm_runtime_event(&kind_key, &name, action);
+  }
   let mut observation_refreshed = false;
   let mut vm_start_refresh = Ok(());
   let exit_code = attributes
@@ -1570,6 +1611,16 @@ mod tests {
     ] {
       let lock = utils::container::vm::lifecycle_lock(key);
       let lifecycle = lock.clone().try_lock_owned().await.unwrap();
+      let name = format!("{key}.v");
+      for action in ["start", "die", "destroy"] {
+        let before = lock.watch_runtime();
+        note_vm_runtime_event(key, &format!("{key}.init.v"), action);
+        note_vm_runtime_event(key, &name, "health_status: healthy");
+        assert!(before.is_current(key));
+        note_vm_runtime_event(key, &name, action);
+        assert!(!before.is_current(key));
+        assert!(lock.watch_runtime().is_current(key));
+      }
       let mut runtime: ContainerInspectResponse =
         serde_json::from_value(serde_json::json!({
           "Id": "same-runtime-id",

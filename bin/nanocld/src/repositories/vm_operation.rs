@@ -15,7 +15,7 @@ use crate::{
   models::{
     AcceptedVmOperation, DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate,
     OperationDb, Pool, SpecDb, SystemState, VmDb, VmObservationTarget,
-    VmRuntimeIdentity,
+    VmRuntimeIdentity, VmRuntimeWatch,
   },
   schema::{
     distributed_mutexes, nodes, object_process_statuses, operations, processes,
@@ -134,6 +134,64 @@ where
   })
 }
 
+/// Lock the canonical name and every inspected ID. A present run needs a
+/// matching Process. Only a confirmed absence can survive deletion of a row.
+fn runtime_is_current(
+  conn: &mut PgConnection,
+  vm: &VmDb,
+  node: &str,
+  actual: &str,
+  runtime: &VmRuntimeIdentity,
+  watch: &VmRuntimeWatch,
+) -> TransactionResult<bool> {
+  // Health probes can change updated_at without changing the Docker run.
+  let (ids, expected_run) = match runtime {
+    VmRuntimeIdentity::Present { id, started_at } => (
+      vec![id],
+      serde_json::json!({"State": {"StartedAt": started_at, "Running": actual == "start"}}),
+    ),
+    VmRuntimeIdentity::Absent(missing) => {
+      (missing.keys().collect(), serde_json::json!({}))
+    }
+  };
+  let name = format!("{}.v", vm.key);
+  let owners = processes::table
+    .filter(processes::kind_key.eq(&vm.key))
+    .filter(processes::name.eq(&name))
+    .or_filter(processes::key.eq_any(ids))
+    .select((
+      processes::key,
+      processes::created_at,
+      processes::updated_at,
+      processes::node_name
+        .eq(node)
+        .and(processes::kind.eq("vm"))
+        .and(processes::kind_key.eq(&vm.key))
+        .and(processes::name.eq(&name))
+        .and(processes::data.contains(expected_run)),
+    ))
+    .for_update()
+    .load::<(String, chrono::NaiveDateTime, chrono::NaiveDateTime, bool)>(
+      conn,
+    )?;
+  if matches!(runtime, VmRuntimeIdentity::Present { .. }) && owners.is_empty() {
+    return Ok(false);
+  }
+  for (id, created, updated, owned) in owners {
+    let matches = match runtime {
+      VmRuntimeIdentity::Present { id: expected, .. } => &id == expected,
+      VmRuntimeIdentity::Absent(missing) => {
+        missing.get(&id) == Some(&(created, updated))
+      }
+    };
+    if !owned || !matches {
+      return Ok(false);
+    }
+  }
+  // The event consumer marks a new run before refreshing its Process.
+  Ok(watch.is_current(&vm.key))
+}
+
 impl VmDb {
   pub(crate) async fn accept_operation<G: Send + 'static>(
     expected: &Vm,
@@ -202,6 +260,7 @@ impl VmDb {
       vm: expected,
       incarnation: expected_incarnation,
       operation: expected_operation,
+      watch,
     } = target;
     let actual = actual.to_string();
     let node = state.inner.config.hostname.clone();
@@ -258,49 +317,8 @@ impl VmDb {
           return Ok(false);
         }
       }
-      // Check both the canonical name and every ID we inspected. Deletion
-      // can race this commit, but a replacement or reassignment must veto it.
-      // Check the stored run and running state while locking the row.
-      // Unrelated Process updates (e.g. health probes) can change updated_at.
-      let (ids, expected_run) = match &runtime {
-        VmRuntimeIdentity::Present { id, started_at } => (
-          vec![id],
-          serde_json::json!({"State": {"StartedAt": started_at, "Running": actual == "start"}}),
-        ),
-        VmRuntimeIdentity::Absent(missing) => {
-          (missing.keys().collect(), serde_json::json!({}))
-        }
-      };
-      let name = format!("{}.v", vm.key);
-      let owners = processes::table
-        .filter(processes::kind_key.eq(&vm.key))
-        .filter(processes::name.eq(&name))
-        .or_filter(processes::key.eq_any(ids))
-        .select((
-          processes::key,
-          processes::created_at,
-          processes::updated_at,
-          processes::node_name
-            .eq(&node)
-            .and(processes::kind.eq("vm"))
-            .and(processes::kind_key.eq(&vm.key))
-            .and(processes::name.eq(&name))
-            .and(processes::data.contains(expected_run)),
-        ))
-        .for_update()
-        .load::<(String, chrono::NaiveDateTime, chrono::NaiveDateTime, bool)>(
-          conn,
-        )?;
-      for (id, created, updated, owned) in owners {
-        let matches = match &runtime {
-          VmRuntimeIdentity::Present { id: expected, .. } => &id == expected,
-          VmRuntimeIdentity::Absent(missing) => {
-            missing.get(&id) == Some(&(created, updated))
-          }
-        };
-        if !owned || !matches {
-          return Ok(false);
-        }
+      if !runtime_is_current(conn, &vm, &node, &actual, &runtime, &watch)? {
+        return Ok(false);
       }
       diesel::update(object_process_statuses::table.find(&vm.status_key))
         .set(ObjPsStatusUpdate {
@@ -314,11 +332,48 @@ impl VmDb {
     .await
   }
 
+  #[cfg(test)]
   pub(crate) async fn finish_operation<G: Send + 'static>(
     operation: &OperationDb,
     actual: ObjPsStatusKind,
     outcome: &str,
     diagnostic: serde_json::Value,
+    keepalive: G,
+    pool: &Pool,
+  ) -> IoResult<bool> {
+    Self::finish_on_current(
+      operation, actual, outcome, diagnostic, None, keepalive, pool,
+    )
+    .await
+  }
+
+  pub(crate) async fn finish_recovery<G: Send + 'static>(
+    operation: &OperationDb,
+    actual: ObjPsStatusKind,
+    diagnostic: serde_json::Value,
+    runtime: VmRuntimeIdentity,
+    watch: VmRuntimeWatch,
+    keepalive: G,
+    pool: &Pool,
+  ) -> IoResult<bool> {
+    Self::finish_on_current(
+      operation,
+      actual,
+      "interrupted",
+      diagnostic,
+      Some((runtime, watch)),
+      keepalive,
+      pool,
+    )
+    .await
+  }
+
+  async fn finish_on_current<G: Send + 'static>(
+    operation: &OperationDb,
+    actual: ObjPsStatusKind,
+    outcome: &str,
+    diagnostic: serde_json::Value,
+    observed: Option<(VmRuntimeIdentity, VmRuntimeWatch)>,
     keepalive: G,
     pool: &Pool,
   ) -> IoResult<bool> {
@@ -355,6 +410,18 @@ impl VmDb {
           .find(&vm.status_key)
           .for_update()
           .first::<ObjPsStatusDb>(conn)?;
+        if let Some((runtime, watch)) = &observed
+          && !runtime_is_current(
+            conn,
+            &vm,
+            &operation.node_name,
+            &actual,
+            runtime,
+            watch,
+          )?
+        {
+          return Ok(false);
+        }
         diesel::update(object_process_statuses::table.find(&vm.status_key))
           .set(ObjPsStatusUpdate {
             wanted: Some(actual.clone()),
@@ -1003,6 +1070,8 @@ mod tests {
           vm: snapshot.clone(),
           incarnation: fixture.incarnation,
           operation: Some(first.key),
+          watch: utils::container::vm::lifecycle_lock(&snapshot.spec.vm_key)
+            .watch_runtime(),
         },
         ObjPsStatusKind::Fail,
         VmRuntimeIdentity::Absent(Default::default()),
@@ -1029,6 +1098,8 @@ mod tests {
           vm: snapshot.clone(),
           incarnation: fixture.incarnation,
           operation: Some(first.key),
+          watch: utils::container::vm::lifecycle_lock(&snapshot.spec.vm_key)
+            .watch_runtime(),
         },
         ObjPsStatusKind::Fail,
         VmRuntimeIdentity::Absent(Default::default()),
@@ -1040,11 +1111,13 @@ mod tests {
       .unwrap()
     );
     assert!(
-      VmDb::observe_runtime_status(
+      !VmDb::observe_runtime_status(
         VmObservationTarget {
           vm: current.clone(),
           incarnation: fixture.incarnation,
           operation: Some(successor.key),
+          watch: utils::container::vm::lifecycle_lock(&current.spec.vm_key)
+            .watch_runtime(),
         },
         ObjPsStatusKind::Start,
         VmRuntimeIdentity::Present {
@@ -1290,6 +1363,10 @@ mod tests {
           vm: before_delete.clone(),
           incarnation: fixture.incarnation,
           operation: Some(deletion.key),
+          watch: utils::container::vm::lifecycle_lock(
+            &before_delete.spec.vm_key
+          )
+          .watch_runtime(),
         },
         ObjPsStatusKind::Fail,
         VmRuntimeIdentity::Absent(Default::default()),

@@ -92,6 +92,7 @@ pub(crate) struct VmLifecycleLock {
   pub key: String,
   pub mutation: std::sync::Arc<tokio::sync::Mutex<()>>,
   pub observation: std::sync::Arc<tokio::sync::Mutex<()>>,
+  pub runtime_events: std::sync::atomic::AtomicU64,
 }
 
 /// Keep the weak registry entry alive until both protected sections finish.
@@ -106,11 +107,19 @@ pub(crate) struct VmLifecycleObservationGuard {
   pub lock: std::sync::Arc<VmLifecycleLock>,
 }
 
+/// Detect an event that arrived during inspection, even before its Process
+/// write completes. The counter lives only as long as this VM's local lock.
+pub(crate) struct VmRuntimeWatch {
+  pub lock: std::sync::Arc<VmLifecycleLock>,
+  pub version: u64,
+}
+
 /// The live definition and operation pointer to compare at observation commit.
 pub(crate) struct VmObservationTarget {
   pub vm: nanocl_stubs::vm::Vm,
   pub incarnation: uuid::Uuid,
   pub operation: Option<uuid::Uuid>,
+  pub watch: VmRuntimeWatch,
 }
 
 /// A Docker restart preserves the container ID but changes StartedAt.

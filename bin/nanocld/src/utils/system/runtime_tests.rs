@@ -469,6 +469,23 @@ impl Fixture {
     inspection: usize,
     change: impl Future<Output = ()>,
   ) {
+    self
+      .during_inspection(
+        id,
+        inspection,
+        refresh_process_observations(&self.state),
+        change,
+      )
+      .await;
+  }
+
+  async fn during_inspection(
+    &self,
+    id: &str,
+    inspection: usize,
+    observe: impl Future<Output = IoResult<()>>,
+    change: impl Future<Output = ()>,
+  ) {
     let reached = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     {
@@ -487,9 +504,21 @@ impl Fixture {
       change.await;
       resume.notify_one();
     };
-    let (result, ()) =
-      futures::join!(refresh_process_observations(&self.state), concurrent);
+    let (result, ()) = futures::join!(observe, concurrent);
     result.unwrap();
+  }
+
+  async fn update_restart_count(&self, id: &str, count: u32) {
+    let pool = &self.state.inner.pool;
+    let row = ProcessDb::read_by_pk(id, pool).await.unwrap();
+    let mut data = row.data.clone();
+    data["RestartCount"] = json!(count);
+    assert!(
+      row
+        .update_observation_if_current(row.name.clone(), data, pool)
+        .await
+        .unwrap()
+    );
   }
 
   async fn cleanup(self) {
@@ -2815,24 +2844,116 @@ async fn cargo_ignores_unknown_health_candidates_and_conflicting_generations() {
   f.cleanup().await;
 }
 
+fn vm_event(
+  key: &str,
+  id: &str,
+  action: &str,
+  time: &str,
+) -> bollard_next::models::EventMessage {
+  let time = chrono::DateTime::parse_from_rfc3339(time)
+    .unwrap()
+    .timestamp_nanos_opt()
+    .unwrap();
+  serde_json::from_value(json!({
+    "Type": "container", "Action": action, "timeNano": time,
+    "Actor": {"ID": id, "Attributes": {
+      "io.nanocl": "true", (LABEL_KIND): "vm", "io.nanocl.v": key,
+      "name": format!("{key}.v")
+    }}
+  }))
+  .unwrap()
+}
+
+#[ntex::test]
+async fn vm_start_during_confirmation_defers_a_stop_or_abandoned_restart() {
+  let f = Fixture::new().await;
+  let (key, id) = f.vm().await;
+  let pool = &f.state.inner.pool;
+  let mut running = f.docker.lock().unwrap().containers[&id]["State"].clone();
+  f.set_status(&key, "stop", "stopping", "start").await;
+  let stopping = f.status(&key).await;
+  f.exit(&id);
+  let event = vm_event(&key, &id, "start", "2026-01-01T00:00:03Z");
+  let mut start = Box::pin(crate::system::exec_docker(&event, &f.state));
+  // Deliver the start while the last reply still describes the stopped
+  // guest. Hold the event future before its Process write.
+  f.during_confirmation(&id, 3, async {
+    assert!(futures::poll!(&mut start).is_pending());
+  })
+  .await;
+  assert_eq!(f.status(&key).await, stopping);
+  running["StartedAt"] = json!("2026-01-01T00:00:03Z");
+  f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"] =
+    running.clone();
+  start.await.unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, stopping);
+  f.exit(&id);
+  {
+    let mut docker = f.docker.lock().unwrap();
+    let exited = &mut docker.containers.get_mut(&id).unwrap()["State"];
+    exited["StartedAt"] = json!("2026-01-01T00:00:03Z");
+    exited["FinishedAt"] = json!("2026-01-01T00:00:04Z");
+  }
+  refresh_process_observations(&f.state).await.unwrap();
+  let stopped = VmDb::transform_read_by_pk(&key, pool).await.unwrap();
+  assert_eq!(stopped.status.actual, ObjPsStatusKind::Stop);
+  assert_eq!(stopped.status.wanted, ObjPsStatusKind::Stop);
+
+  // An accepted restart has a durable owner. The recovery scan must leave
+  // that exact operation pending and settle it on the next fresh check.
+  let (accepted, operation, owner) =
+    vm::recovery::tests::accept(&stopped, "restart", None, &f.state).await;
+  drop(owner);
+  let event = vm_event(&key, &id, "start", "2026-01-01T00:00:05Z");
+  let mut start = Box::pin(crate::system::exec_docker(&event, &f.state));
+  f.during_inspection(
+    &id,
+    2,
+    async {
+      assert!(!vm::recovery::recover_one(&operation, &f.state).await?);
+      Ok(())
+    },
+    async {
+      assert!(futures::poll!(&mut start).is_pending());
+    },
+  )
+  .await;
+  assert_eq!(f.status(&key).await, accepted.status);
+  assert_eq!(
+    OperationDb::current("Vm", &key, pool)
+      .await
+      .unwrap()
+      .as_ref(),
+    Some(&operation)
+  );
+  running["StartedAt"] = json!("2026-01-01T00:00:05Z");
+  f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"] = running;
+  start.await.unwrap();
+  assert!(
+    vm::recovery::recover_one(&operation, &f.state)
+      .await
+      .unwrap()
+  );
+  let current = OperationDb::current("Vm", &key, pool)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(current.key, operation.key);
+  assert_eq!(current.outcome.as_deref(), Some("interrupted"));
+  assert_eq!(
+    current.diagnostic.unwrap()["StartedAt"],
+    "2026-01-01T00:00:05Z"
+  );
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  f.cleanup().await;
+}
+
 #[ntex::test]
 async fn vm_events_and_inventory_agree_on_the_current_run() {
   let f = Fixture::new().await;
   let (key, id) = f.vm().await;
-  let event = |action: &str, time: &str| {
-    let time = chrono::DateTime::parse_from_rfc3339(time)
-      .unwrap()
-      .timestamp_nanos_opt()
-      .unwrap();
-    serde_json::from_value(json!({
-      "Type": "container", "Action": action, "timeNano": time,
-      "Actor": {"ID": id, "Attributes": {
-        "io.nanocl": "true", (LABEL_KIND): "vm", "io.nanocl.v": key,
-        "name": format!("{key}.v")
-      }}
-    }))
-    .unwrap()
-  };
+  let event = |action: &str, time: &str| vm_event(&key, &id, action, time);
   // The initial run started at 00:00:01. A queued exit for an earlier
   // run cannot report this one as failed, even when it too has exited.
   let mut running = f.docker.lock().unwrap().containers[&id]["State"].clone();
@@ -2842,9 +2963,28 @@ async fn vm_events_and_inventory_agree_on_the_current_run() {
     .await
     .unwrap();
   assert_eq!(f.status(&key).await, started);
-  crate::system::exec_docker(&event("die", "2026-01-01T00:00:02Z"), &f.state)
-    .await
-    .unwrap();
+  f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["ExitCode"] =
+    json!(1);
+  let event_inspections = || {
+    let path = format!("/containers/{id}/json");
+    f.docker
+      .lock()
+      .unwrap()
+      .requests
+      .iter()
+      .filter(|req| req.ends_with(&path))
+      .count()
+  };
+  // Give inventory the first write while Docker is answering each event.
+  // Both handlers must retry the rejected snapshot using current evidence.
+  f.during_inspection(
+    &id,
+    1,
+    crate::system::exec_docker(&event("die", "2026-01-01T00:00:02Z"), &f.state),
+    f.update_restart_count(&id, 1),
+  )
+  .await;
+  assert_eq!(event_inspections(), 2);
   let failed = f.status(&key).await;
   assert_eq!(failed.actual, ObjPsStatusKind::Fail);
   refresh_process_observations(&f.state).await.unwrap();
@@ -2859,9 +2999,17 @@ async fn vm_events_and_inventory_agree_on_the_current_run() {
   // The valid start must refresh the run before committing its status.
   f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["StartedAt"] =
     json!("2026-01-01T00:00:04Z");
-  crate::system::exec_docker(&event("start", "2026-01-01T00:00:04Z"), &f.state)
-    .await
-    .unwrap();
+  f.during_inspection(
+    &id,
+    1,
+    crate::system::exec_docker(
+      &event("start", "2026-01-01T00:00:04Z"),
+      &f.state,
+    ),
+    f.update_restart_count(&id, 2),
+  )
+  .await;
+  assert_eq!(event_inspections(), 2);
   let resumed = f.status(&key).await;
   assert_eq!(resumed.actual, ObjPsStatusKind::Start);
   refresh_process_observations(&f.state).await.unwrap();
@@ -2905,33 +3053,36 @@ async fn vm_exit_rechecks_the_stored_run_but_allows_unrelated_process_updates()
   exited_again["State"]["FinishedAt"] = json!("2026-01-01T00:00:04Z");
   // The final Docker reply describes the earlier exit. A concurrent
   // event already recorded the next run, which may itself have exited.
-  for newer in [restarted, exited_again] {
-    f.during_confirmation(&id, 3, async {
+  for (newer, missing) in [(restarted, false), (exited_again, true)] {
+    if missing {
+      ProcessDb::del_by_pk(&id, pool).await.unwrap();
+    }
+    // A missing row skips the ordinary first inspection. The guarded
+    // lookup must restore it before the last immutable-ID inspection.
+    f.during_confirmation(&id, if missing { 2 } else { 3 }, async {
       let row = ProcessDb::read_by_pk(&id, pool).await.unwrap();
       let instance = serde_json::from_value(newer).unwrap();
-      assert!(
+      assert_eq!(
         update_process_observation(&row, &row.name, &instance, &f.state)
           .await
-          .unwrap()
+          .unwrap(),
+        ProcessObservationUpdate::Stored
       );
     })
     .await;
     assert_eq!(f.status(&key).await, started);
     assert!(!f.events().await.iter().any(|action| action == "die"));
   }
-  // A new Process timestamp alone must not veto an otherwise valid exit.
+  // Deletion during confirmation invalidates the run. The next pass
+  // restores the row and can commit an independently confirmed exit.
   f.during_confirmation(&id, 3, async {
-    let row = ProcessDb::read_by_pk(&id, pool).await.unwrap();
-    let mut data = row.data.clone();
-    data["RestartCount"] = json!(2);
-    assert!(
-      row
-        .update_observation_if_current(row.name.clone(), data, pool)
-        .await
-        .unwrap()
-    );
+    ProcessDb::del_by_pk(&id, pool).await.unwrap();
   })
   .await;
+  assert_eq!(f.status(&key).await, started);
+  // A new Process timestamp alone must not veto an otherwise valid exit.
+  f.during_confirmation(&id, 2, f.update_restart_count(&id, 2))
+    .await;
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
   assert_eq!(f.events().await.iter().filter(|a| *a == "die").count(), 1);
   f.cleanup().await;

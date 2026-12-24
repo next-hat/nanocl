@@ -98,12 +98,19 @@ or unavailable, or a generation conflicts, the daemon defers the change.
 For older VMs without an operation record, only the sole registered node
 can infer runtime absence.
 
-Docker can restart a VM under the same container ID. When the runtime
-exists and has a Process row, the status transaction checks the stored
-`StartedAt` and `Running` values against the confirmed run. A start event
-refreshes the row even when aggregate status still says `Start`. An earlier
-exit cannot then record `Fail` or emit a VM `die` event for the new run.
-Unrelated probe updates do not prevent a valid status change.
+Docker can restart a VM under the same container ID. A start event refreshes
+the Process even when the VM still shows `Start`. If inventory wins a
+concurrent update, the event handler rereads the row and inspects Docker
+again once. A guarded check can restore a missing Process after verifying
+the local owner and generation. It then checks the runtime again.
+
+For a present runtime, the status transaction requires a canonical row
+with the confirmed Docker `StartedAt` and `Running` values. A probe update
+alone does not invalidate the observation. Each check also tracks start,
+exit and removal events on the local VM lock. An event received during
+inspection can invalidate the result before its Process write completes.
+An interrupted operation then remains pending for the recovery scanner.
+An ordinary stop retains its stop request until a later check confirms exit.
 
 If Process cleanup fails, the daemon still checks the canonical name and
 every recorded canonical ID. Each retained ID must return Docker 404 before

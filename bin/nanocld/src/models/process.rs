@@ -8,6 +8,14 @@ use nanocl_stubs::process::{Process, ProcessKind, ProcessPartial};
 
 use crate::schema::processes;
 
+/// A conditional write may lose to a different snapshot of the same ID.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProcessObservationUpdate {
+  Unchanged,
+  Stored,
+  Superseded,
+}
+
 /// Hints for one local scan. A mismatch schedules a guarded recheck. These
 /// observations alone never authorize a workload status write.
 #[derive(Default)]

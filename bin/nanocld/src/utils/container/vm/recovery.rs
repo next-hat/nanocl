@@ -21,13 +21,21 @@ pub(crate) async fn observe(
   vm: &Vm,
   state: &SystemState,
 ) -> IoResult<(ObjPsStatusKind, Value)> {
-  let (actual, metadata, _) = observe_with_identity(vm, state).await?;
+  let (actual, metadata, _) = observe_runtime(vm, state, false).await?;
   Ok((actual, metadata))
 }
 
 pub(crate) async fn observe_with_identity(
   vm: &Vm,
   state: &SystemState,
+) -> IoResult<(ObjPsStatusKind, Value, VmRuntimeIdentity)> {
+  observe_runtime(vm, state, true).await
+}
+
+async fn observe_runtime(
+  vm: &Vm,
+  state: &SystemState,
+  restore_process: bool,
 ) -> IoResult<(ObjPsStatusKind, Value, VmRuntimeIdentity)> {
   let processes =
     ProcessDb::runtime_observations(&vm.spec.vm_key, &state.inner.pool).await?;
@@ -42,7 +50,11 @@ pub(crate) async fn observe_with_identity(
   }
   let listed = ensure_auxiliary_stopped(vm, state).await?;
   let name = format!("{}.v", vm.spec.vm_key);
-  let runtime = super::lifecycle::inspect_runtime(vm, state).await?;
+  let runtime = if restore_process {
+    super::lifecycle::inspect_status_runtime(vm, state).await?
+  } else {
+    super::lifecycle::inspect_runtime(vm, state).await?
+  };
   if listed.as_ref() != runtime.as_ref().and_then(|runtime| runtime.id.as_ref())
   {
     return Err(conflict("VM inventory and canonical runtime disagree"));
@@ -267,23 +279,27 @@ pub(crate) async fn recover_one(
     "delete" => NativeEventAction::Destroying,
     _ => return Err(conflict("Unsupported pending phase")),
   };
-  let (actual, mut observation) =
-    tokio::time::timeout(Duration::from_secs(5), observe(&vm, state))
-      .await
-      .map_err(|_| {
-        conflict("Runtime observation timed out; recovery remains pending")
-      })??;
+  let watch = lifecycle_guard._lock.watch_runtime();
+  let (actual, mut observation, runtime) = tokio::time::timeout(
+    Duration::from_secs(5),
+    observe_with_identity(&vm, state),
+  )
+  .await
+  .map_err(|_| {
+    conflict("Runtime observation timed out; recovery remains pending")
+  })??;
   observation["Failure"] = json!(
     "The accepted operation lost its owner; no automatic replay was attempted"
   );
   observation["Operation"] = json!(candidate.key);
   observation["Phase"] = json!(candidate.action);
   let lease = (Arc::new(lifecycle_guard), owner_guard);
-  let finished = VmDb::finish_operation(
+  let finished = VmDb::finish_recovery(
     &current,
     actual,
-    "interrupted",
     observation,
+    runtime,
+    watch,
     lease.clone(),
     &state.inner.pool,
   )
@@ -364,7 +380,7 @@ pub(crate) async fn recover_pending(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use crate::models::{
     DistributedMutexDb, DistributedMutexPartial, OperationGuard, Pool, SpecDb,
@@ -395,7 +411,7 @@ mod tests {
     }
   }
 
-  async fn accept(
+  pub(crate) async fn accept(
     vm: &Vm,
     phase: &str,
     replacement: Option<SpecDb>,
@@ -477,7 +493,7 @@ mod tests {
   async fn interrupted_restart_recovers_stopped_runtime_and_allows_normal_retry()
    {
     use crate::{
-      models::{NamespaceDb, VmObjCreateIn},
+      models::{NamespaceDb, NodeDb, VmObjCreateIn},
       objects::generic::ObjCreate,
     };
     use ntex::web;
@@ -486,6 +502,7 @@ mod tests {
     #[derive(Clone)]
     struct DockerFixture {
       vm: Vm,
+      id: String,
       running: Arc<Mutex<bool>>,
       requests: Arc<Mutex<Vec<String>>>,
     }
@@ -498,7 +515,7 @@ mod tests {
         .lock()
         .unwrap()
         .push(format!("{} {path}", request.method()));
-      if path.ends_with("/containers/restart-runtime/start")
+      if path.ends_with(&format!("/containers/{}/start", fixture.id))
         && request.method() == ntex::http::Method::POST
       {
         *fixture.running.lock().unwrap() = true;
@@ -506,10 +523,9 @@ mod tests {
       }
       if request.method() == ntex::http::Method::GET {
         if path.ends_with("/containers/json") {
-          return web::HttpResponse::Ok()
-            .json(&json!([{"Id": "restart-runtime"}]));
+          return web::HttpResponse::Ok().json(&json!([{"Id": fixture.id}]));
         }
-        if path.ends_with("/containers/restart-runtime/json")
+        if path.ends_with(&format!("/containers/{}/json", fixture.id))
           || path.ends_with(&format!(
             "/containers/{}.v/json",
             fixture.vm.spec.vm_key
@@ -517,7 +533,8 @@ mod tests {
         {
           let running = *fixture.running.lock().unwrap();
           return web::HttpResponse::Ok().json(&json!({
-            "Id": "restart-runtime",
+            "Id": fixture.id,
+            "Created": "2026-01-01T00:00:00Z",
             "Name": format!("/{}.v", fixture.vm.spec.vm_key),
             "Config": {"Labels": {
               "io.nanocl.v": fixture.vm.spec.vm_key,
@@ -565,6 +582,7 @@ mod tests {
     let key = vm.spec.vm_key.clone();
     let fixture = DockerFixture {
       vm: vm.clone(),
+      id: format!("{namespace}-runtime"),
       running: Default::default(),
       requests: Default::default(),
     };
@@ -586,6 +604,14 @@ mod tests {
       .unwrap(),
     );
     let mut lock_keys = Vec::new();
+    let mut node = NodeDb::read_by_pk(
+      &system.state.inner.config.hostname,
+      &state.inner.pool,
+    )
+    .await
+    .unwrap();
+    node.name = namespace.clone();
+    NodeDb::create_from(node, &state.inner.pool).await.unwrap();
     let result = std::panic::AssertUnwindSafe(async {
       // Model controller loss after restart committed Starting but before its
       // Docker start request. The real runtime is still stopped.
@@ -706,7 +732,9 @@ mod tests {
         .cloned()
         .collect::<Vec<_>>();
       assert_eq!(mutations.len(), 1);
-      assert!(mutations[0].ends_with("/containers/restart-runtime/start"));
+      assert!(
+        mutations[0].ends_with(&format!("/containers/{}/start", fixture.id))
+      );
     })
     .catch_unwind()
     .await;
@@ -733,6 +761,12 @@ mod tests {
     }
     cleanup_mutex(&key, &state).await;
     VmDb::clear_by_pk(&key, &state.inner.pool).await.unwrap();
+    ProcessDb::del_by_pk(&fixture.id, &state.inner.pool)
+      .await
+      .unwrap();
+    NodeDb::del_by_pk(&namespace, &state.inner.pool)
+      .await
+      .unwrap();
     NamespaceDb::del_by_pk(&namespace, &state.inner.pool)
       .await
       .unwrap();

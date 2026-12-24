@@ -33,7 +33,8 @@ use crate::{
     CargoDb, CargoLifecycleGuard, CargoReplicaDb, CargoReplicaProcessDb,
     CargoReplicaProcessRole, NamespaceDb, NewCargoReplicaDb,
     NewCargoReplicaProcessDb, ObjPsStatusDb, OperationDb, ProcessDb,
-    ProcessUpdateDb, RuntimeInventory, SpecDb, SystemState,
+    ProcessObservationUpdate, ProcessUpdateDb, RuntimeInventory, SpecDb,
+    SystemState,
   },
   repositories::{
     cargo_operation::lock_bootstrap_cargo,
@@ -675,7 +676,7 @@ pub(crate) async fn update_process_observation(
   name: &str,
   instance: &ContainerInspectResponse,
   state: &SystemState,
-) -> IoResult<bool> {
+) -> IoResult<ProcessObservationUpdate> {
   if instance.id.as_deref() != Some(&process.key)
     || process.node_name != state.inner.config.hostname
   {
@@ -687,7 +688,7 @@ pub(crate) async fn update_process_observation(
   let data = serde_json::to_value(instance)
     .map_err(|error| error.map_err_context(|| "Process observation"))?;
   if name == process.name && same_process_data(&process.data, &data) {
-    return Ok(false);
+    return Ok(ProcessObservationUpdate::Unchanged);
   }
   // Labels on an immutable Docker ID cannot change. Overwriting them
   // here would let a later check validate a conflict against itself.
@@ -699,9 +700,38 @@ pub(crate) async fn update_process_observation(
       "Docker inspection changed immutable process labels",
     ));
   }
-  process
+  let stored = process
     .update_observation_if_current(name.to_owned(), data, &state.inner.pool)
-    .await
+    .await?;
+  Ok(if stored {
+    ProcessObservationUpdate::Stored
+  } else {
+    ProcessObservationUpdate::Superseded
+  })
+}
+
+/// Never overwrite a competing observation, even if the ID was missing
+/// when this inventory pass began.
+pub(crate) async fn insert_process_observation(
+  key: &str,
+  kind: &str,
+  instance: &ContainerInspectResponse,
+  state: &SystemState,
+) -> IoResult<bool> {
+  let observed =
+    ProcessDb::from(&new_process_observation(key, kind, instance, state)?);
+  run_query_owned(&state.inner.pool, (), move |conn| {
+    Ok(
+      diesel::insert_into(processes::table)
+        .values(&observed)
+        .on_conflict(processes::key)
+        .do_nothing()
+        .execute(conn)
+        .map_err(ProcessDb::map_err)?
+        == 1,
+    )
+  })
+  .await
 }
 
 /// Inspect the immutable ID after taking the Process snapshot. Neither an
@@ -713,7 +743,6 @@ async fn inspect_process(
   snapshot: Option<&ProcessDb>,
   state: &SystemState,
 ) -> IoResult<Option<(ContainerInspectResponse, bool)>> {
-  let pool = &state.inner.pool;
   if snapshot.is_some_and(|row| row.kind != kind || row.kind_key != key) {
     return Err(IoError::invalid_data(
       "Process inventory",
@@ -770,21 +799,9 @@ async fn inspect_process(
       .filter(|name| !name.is_empty())
       .unwrap_or(&process.name);
     update_process_observation(process, name, &instance, state).await?
+      == ProcessObservationUpdate::Stored
   } else {
-    let observed =
-      ProcessDb::from(&new_process_observation(key, kind, &instance, state)?);
-    run_query_owned(pool, (), move |conn| {
-      Ok(
-        diesel::insert_into(processes::table)
-          .values(&observed)
-          .on_conflict(processes::key)
-          .do_nothing()
-          .execute(conn)
-          .map_err(ProcessDb::map_err)?
-          == 1,
-      )
-    })
-    .await?
+    insert_process_observation(key, kind, &instance, state).await?
   };
   Ok(Some((instance, changed)))
 }

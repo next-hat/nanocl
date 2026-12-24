@@ -32,10 +32,12 @@ use crate::{
 mod lifecycle;
 pub(crate) mod recovery;
 mod resize;
+#[cfg(test)]
+pub(crate) use lifecycle::inspect_runtime;
 pub(crate) use lifecycle::{
-  enqueue_lifecycle, inspect_runtime, lifecycle_lock, restart_with_options,
-  run_restart_owned, runtime_status, socket_directory, state_is_unchanged,
-  stop_with_options, stop_with_outcome,
+  enqueue_lifecycle, inspect_status_runtime, lifecycle_lock,
+  restart_with_options, run_restart_owned, runtime_status, socket_directory,
+  state_is_unchanged, stop_with_options, stop_with_outcome,
 };
 pub(crate) use resize::{resize, runtime_resources};
 
