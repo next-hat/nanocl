@@ -43,7 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.
 - Let a Cargo lifecycle request wait for an in-flight readiness check.
-  Competing mutations still return a conflict.
+  Competing mutations still return a conflict. Retry busy installer adoption
+  without blocking other startup recovery.
+- Recheck Cargo readiness on container removal even if deleting the Process
+  row fails.
 - Notify controllers when Docker network snapshots change so DNS rules
   can pick up a new gateway even when no Process changed.
 - After a daemon restart, mark an abandoned Cargo update as interrupted when

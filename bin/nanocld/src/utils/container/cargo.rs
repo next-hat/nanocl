@@ -75,7 +75,7 @@ use init::{create_candidate_containers, reconcile_containers};
 pub(crate) use init::{fail_next_init_wait, pause_next_init_start};
 
 pub(crate) use observation::{
-  reconciliation_owns_cargo_health, reduce_runtime_readiness,
+  listed_cargo_ids, reconciliation_owns_cargo_health, reduce_runtime_readiness,
 };
 pub use readiness::has_container_healthcheck;
 pub(crate) use readiness::{

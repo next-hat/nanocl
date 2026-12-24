@@ -74,15 +74,10 @@ fn record_creation(
   }
 }
 
-// Deleting a Process clears its attachment. An empty attachment alone is not
-// evidence of removal. Refuse to select or adopt any unaccounted-for runtime,
-// including an uncommitted candidate, by name or by label.
-async fn confirm_missing(
+pub(crate) async fn listed_cargo_ids(
   key: &str,
-  mapped: &HashSet<&str>,
-  slots: &[(CargoReplicaDb, CargoReplicaProcessDb)],
   state: &SystemState,
-) -> IoResult<bool> {
+) -> IoResult<Option<HashSet<String>>> {
   let containers = state
     .inner
     .docker_api
@@ -96,17 +91,30 @@ async fn confirm_missing(
     }))
     .await
     .map_err(|err| err.map_err_context(|| "Cargo inventory"))?;
-  let Some(listed) = containers
-    .iter()
-    .map(|container| container.id.as_deref().filter(|id| !id.is_empty()))
-    .collect::<Option<HashSet<_>>>()
-  else {
+  Ok(
+    containers
+      .into_iter()
+      .map(|container| container.id.filter(|id| !id.is_empty()))
+      .collect(),
+  )
+}
+
+// Deleting a Process clears its attachment. An empty attachment alone is not
+// evidence of removal. Refuse to select or adopt any unaccounted-for runtime,
+// including an uncommitted candidate, by name or by label.
+async fn confirm_missing(
+  key: &str,
+  mapped: &HashSet<&str>,
+  slots: &[(CargoReplicaDb, CargoReplicaProcessDb)],
+  state: &SystemState,
+) -> IoResult<bool> {
+  let Some(listed) = listed_cargo_ids(key, state).await? else {
     return Ok(false);
   };
   // The list must account for every required local attachment except
   // confirmed 404s, including siblings whose inspection failed.
   Ok(
-    listed.is_subset(mapped)
+    listed.iter().all(|id| mapped.contains(id.as_str()))
       && slots
         .iter()
         .filter(|(_, slot)| {

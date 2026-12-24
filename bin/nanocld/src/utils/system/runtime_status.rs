@@ -22,13 +22,13 @@ use crate::{
 };
 
 impl RuntimeInventory {
-  /// True only when Docker confirmed absence and the same Process snapshot
-  /// was successfully deleted. A failed inspection or a lost race is unknown.
+  /// The second value is true only when Docker confirmed absence and
+  /// the same Process snapshot was successfully deleted.
   pub(super) async fn refresh(
     &mut self,
     process: &ProcessDb,
     state: &SystemState,
-  ) -> bool {
+  ) -> (Option<ContainerInspectResponse>, bool) {
     let (observed, changed) = self
       .inspect(
         &process.key,
@@ -38,7 +38,8 @@ impl RuntimeInventory {
         state,
       )
       .await;
-    observed.is_none() && changed
+    let removed = observed.is_none() && changed;
+    (observed, removed)
   }
 
   pub(super) async fn inspect(

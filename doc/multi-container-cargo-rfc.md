@@ -375,9 +375,11 @@ inspections leave the stored snapshot and its timestamp alone. If the
 notification fails, the pending flag stays set for the next scan.
 
 Removing a Process clears its slot attachment. A destroy event for a
-required container triggers a guarded recheck after detachment. Before
-reporting a slot missing, the daemon checks Docker for unaccounted containers
-belonging to the Cargo. The list must account for every other required local
+required container triggers a guarded recheck even if deleting the Process
+row fails. In that case the daemon reports the error and checks the still
+attached ID directly. A failed deletion alone cannot establish runtime loss.
+Before declaring a slot missing, the daemon lists Docker containers for
+the Cargo. The list must account for every other required local
 attachment, including any sibling whose inspection failed. For a detached
 slot the daemon checks this list before waiting on siblings. If the list
 proves removal, the daemon can skip their inspections. If a local exit
@@ -407,6 +409,14 @@ error rather than a reason to guess. Adoption requires an initial incarnation
 with no accepted operation; an absent Cargo with retained identity history must
 not be reconstructed. Retired or foreign operation labels cannot resurrect a
 deleted Cargo or attach its containers to a replacement.
+
+If a readiness check or lifecycle request owns a Cargo at startup, adoption
+defers immediately so other workloads can recover. The inventory worker
+retries on its existing backoff. It retains only the original container IDs
+in memory and uses fresh inspections and a filtered Docker list to check
+the complete set again. A list timeout after five seconds leaves the work
+pending. A new generation cancels that adoption attempt. The same lifecycle
+and database ownership checks apply on every attempt.
 
 If an installer container was replaced while the daemon was offline, startup
 can reattach its existing slot after Docker confirms the old ID is gone and

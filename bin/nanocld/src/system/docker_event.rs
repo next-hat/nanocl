@@ -522,6 +522,32 @@ fn process_observation<'a>(
   (action, note, None)
 }
 
+pub(crate) async fn finish_destroy(
+  deleted: IoResult<bool>,
+  active_cargo: Option<&str>,
+  state: &SystemState,
+) -> IoResult<()> {
+  if matches!(deleted, Ok(true)) {
+    state
+      .inner
+      .pending_observations
+      .process_sync
+      .store(true, Ordering::Relaxed);
+  }
+  // Even if cleanup failed, a fresh inspection and filtered list can
+  // prove that the attached ID is gone. Keep the cleanup error visible.
+  if let Some(key) = active_cargo
+    && let Err(error) =
+      reduce_cargo_runtime_readiness(key, None, "destroy", state).await
+  {
+    if deleted.is_ok() {
+      return Err(error);
+    }
+    log::warn!("event::docker Cargo {key} destroy readiness: {error}");
+  }
+  deleted.map(|_| ())
+}
+
 /// Take actions when a docker event is received
 pub(crate) async fn exec_docker(
   event: &EventMessage,
@@ -769,28 +795,17 @@ pub(crate) async fn exec_docker(
     }
     "destroy" => {
       state.spawn_emit_event(event);
-      if ProcessDb::delete_destroyed(
+      let deleted = ProcessDb::delete_destroyed(
         &id,
         &kind_key,
         &state.inner.config.hostname,
         &state.inner.pool,
       )
-      .await?
-      {
-        state
-          .inner
-          .pending_observations
-          .process_sync
-          .store(true, Ordering::Relaxed);
-      }
-      if kind == EventActorKind::Cargo
-        && labels_describe_active_cargo_runtime(&name, Some(&attributes))
-      {
-        // The FK has detached this ID. Recheck the current serving slots,
-        // even if the die event never arrived or a status commit just won.
-        reduce_cargo_runtime_readiness(&kind_key, None, action, state).await?;
-      }
-      return Ok(());
+      .await;
+      let active_cargo = (kind == EventActorKind::Cargo
+        && labels_describe_active_cargo_runtime(&name, Some(&attributes)))
+      .then_some(kind_key.as_str());
+      return finish_destroy(deleted, active_cargo, state).await;
     }
     "create" => {
       state.spawn_emit_event(event);

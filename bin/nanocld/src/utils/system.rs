@@ -801,10 +801,85 @@ pub(crate) async fn refresh_process_observations(
   state: &SystemState,
 ) -> IoResult<()> {
   let mut inventory = RuntimeInventory::default();
+  let pending = &state.inner.pending_observations;
+  let mut deferred = pending.bootstraps().clone();
+  let mut fresh = BTreeMap::<String, Vec<CargoBootstrapProcess>>::new();
   for process in local_processes(state).await? {
-    inventory.refresh(&process, state).await;
+    let (instance, removed) = inventory.refresh(&process, state).await;
+    let key = process.kind_key;
+    if process.kind != "cargo" || !deferred.contains_key(&key) {
+      continue;
+    }
+    let Some(instance) = instance else {
+      // Keep uncertain observations for the next scan. A confirmed removal
+      // invalidates this generation, even if its name has been reused.
+      deferred.remove(&key);
+      if removed {
+        pending.bootstraps().remove(&key);
+      }
+      continue;
+    };
+    match CargoBootstrapProcess::from_inspect(&instance) {
+      Ok(observed) => fresh.entry(key).or_default().push(observed),
+      Err(error) => {
+        deferred.remove(&key);
+        inventory.failure.get_or_insert(error);
+      }
+    }
+  }
+  for (key, ids) in deferred {
+    let observed = fresh.remove(&key).unwrap_or_default();
+    match retry_bootstrap_cargo(&key, &ids, &observed, state).await {
+      Ok(()) => {
+        pending.bootstraps().remove(&key);
+      }
+      Err(error) => {
+        inventory.failure.get_or_insert(error);
+      }
+    }
   }
   inventory.finish(state).await
+}
+
+/// A different local generation retires the retry. Incomplete evidence or a
+/// busy owner leaves it pending for the inventory worker's normal backoff.
+async fn retry_bootstrap_cargo(
+  key: &str,
+  ids: &HashSet<String>,
+  observed: &[CargoBootstrapProcess],
+  state: &SystemState,
+) -> IoResult<()> {
+  if observed.len() != ids.len()
+    || observed.iter().any(|process| {
+      !ids.contains(&process.process_key)
+        || !bootstrap_labels_are_unowned(&process.labels)
+    })
+  {
+    return Ok(());
+  }
+  // The regular refresh already inspected each immutable ID. Rule out
+  // new siblings before allowing adoption of the original set.
+  let listed = tokio::time::timeout(
+    std::time::Duration::from_secs(5),
+    cargo::listed_cargo_ids(key, state),
+  )
+  .await
+  .map_err(|_| {
+    IoError::interrupted(
+      "CargoBootstrap",
+      &format!("Docker list timed out for {key}"),
+    )
+  })??;
+  match listed {
+    Some(listed) if &listed == ids => {
+      sync_bootstrap_cargo(key, observed, state).await
+    }
+    Some(listed) if !listed.is_subset(ids) => Ok(()),
+    _ => Err(IoError::interrupted(
+      "CargoBootstrap",
+      &format!("Incomplete Docker list for {key} during bootstrap retry"),
+    )),
+  }
 }
 
 /// Claim failed notifications and changes recorded by Docker events. Deferred
@@ -1055,7 +1130,7 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
   for process in initial.into_values() {
     // A vanished ID no longer blocks reattachment of an installer slot.
     // Live, ambiguous or concurrently updated rows still veto adoption.
-    let removed = inventory.refresh(&process, state).await;
+    let (_, removed) = inventory.refresh(&process, state).await;
     if process.kind == "cargo" && !removed {
       skip_bootstrap.insert(process.kind_key);
     }
@@ -1096,7 +1171,29 @@ async fn sync_bootstrap_cargo(
   observed: &[CargoBootstrapProcess],
   state: &SystemState,
 ) -> IoResult<()> {
-  let guard = Arc::new(cargo::lifecycle_lock(cargo_key).lock_owned().await);
+  // Never queue behind a user action or reserve mutation admission while
+  // waiting for an observer. The inventory worker retries with fresh data.
+  let Ok(guard) = cargo::lifecycle_lock(cargo_key).try_lock_owned() else {
+    state
+      .inner
+      .pending_observations
+      .bootstraps()
+      .entry(cargo_key.to_owned())
+      .or_insert_with(|| {
+        observed
+          .iter()
+          .map(|process| process.process_key.clone())
+          .collect()
+      });
+    return Err(IoError::with_context(
+      "CargoBootstrap",
+      std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("Cargo {cargo_key} is busy, deferring adoption"),
+      ),
+    ));
+  };
+  let guard = Arc::new(guard);
   match CargoDb::read_by_pk(cargo_key, &state.inner.pool).await {
     Ok((live, spec, status)) => {
       let incarnation = live.incarnation_key;

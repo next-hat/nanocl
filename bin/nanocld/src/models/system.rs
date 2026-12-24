@@ -1,5 +1,5 @@
 use std::{
-  collections::HashMap,
+  collections::{BTreeMap, HashMap, HashSet},
   sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
 };
 
@@ -20,14 +20,24 @@ pub(crate) struct PendingCargoEvent {
 }
 
 type PendingCargoEvents = HashMap<String, Arc<PendingCargoEvent>>;
+type PendingBootstraps = BTreeMap<String, HashSet<String>>;
 
 #[derive(Default)]
 pub(crate) struct PendingObservations {
   pub(crate) process_sync: AtomicBool,
   cargo_events: Mutex<PendingCargoEvents>,
+  bootstraps: Mutex<PendingBootstraps>,
 }
 
 impl PendingObservations {
+  /// Only immutable IDs from a busy startup adoption, never cached configs.
+  pub(crate) fn bootstraps(&self) -> MutexGuard<'_, PendingBootstraps> {
+    self
+      .bootstraps
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+  }
+
   pub(crate) fn cargo_events(&self) -> MutexGuard<'_, PendingCargoEvents> {
     self
       .cargo_events

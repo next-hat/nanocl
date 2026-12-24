@@ -991,6 +991,142 @@ async fn readiness_includes_required_slots_beyond_the_first_process_page() {
 }
 
 #[ntex::test]
+async fn busy_bootstrap_leaves_mutation_admission_available() {
+  use futures::FutureExt;
+  let f = Fixture::new().await;
+  let (key, id) = f.installer().await;
+  let instance = f.docker.lock().unwrap().containers[&id].clone();
+  let observed = [CargoBootstrapProcess::from_inspect(
+    &serde_json::from_value(instance).unwrap(),
+  )
+  .unwrap()];
+  let lock = cargo::lifecycle_lock(&key);
+  let observer = lock.clone().try_observe_owned().unwrap();
+  {
+    let bootstrap = sync_bootstrap_cargo(&key, &observed, &f.state);
+    futures::pin_mut!(bootstrap);
+    let attempt = bootstrap.as_mut().now_or_never();
+    let request = lock.clone().try_admit_owned();
+    futures::pin_mut!(request);
+    assert!(
+      request.as_mut().now_or_never().is_none(),
+      "a user mutation should wait for observation, not conflict with bootstrap"
+    );
+    drop(observer);
+    let mutation = request.await.unwrap();
+    assert_eq!(
+      attempt.unwrap().unwrap_err().inner.kind(),
+      std::io::ErrorKind::WouldBlock
+    );
+    drop(mutation);
+  }
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn busy_installer_retries_with_fresh_inventory_without_delaying_vm_stop()
+{
+  let f = Fixture::new().await;
+  let (key, id) = f.installer().await;
+  let (vm, vmid) = f.vm().await;
+  f.set_status(&vm, "stop", "stopping", "start").await;
+  f.exit(&vmid);
+  let guard = cargo::lifecycle_lock(&key).try_lock_owned().unwrap();
+  let result = tokio::time::timeout(
+    std::time::Duration::from_secs(30),
+    sync_processes(&f.state),
+  )
+  .await
+  .expect("startup must finish while a user operation owns the Cargo");
+  assert_eq!(
+    result.unwrap_err().inner.kind(),
+    std::io::ErrorKind::WouldBlock
+  );
+  assert_eq!(f.status(&vm).await.actual, ObjPsStatusKind::Stop);
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  let pool = &f.state.inner.pool;
+  assert!(CargoDb::read_by_pk(&key, pool).await.is_err());
+  drop(guard);
+
+  // The queued startup work must survive a failed inspection. Rebuild the
+  // installer from live evidence when Docker is available again.
+  f.docker.lock().unwrap().unavailable.insert(id.clone());
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  assert!(CargoDb::read_by_pk(&key, pool).await.is_err());
+  {
+    let mut docker = f.docker.lock().unwrap();
+    docker.unavailable.clear();
+    docker.omitted.insert(id.clone());
+  }
+  assert!(refresh_process_observations(&f.state).await.is_err());
+  assert!(CargoDb::read_by_pk(&key, pool).await.is_err());
+  {
+    let mut docker = f.docker.lock().unwrap();
+    docker.omitted.clear();
+    docker.containers.get_mut(&id).unwrap()["State"]["Health"]["Status"] =
+      json!("unhealthy");
+  }
+  refresh_process_observations(&f.state).await.unwrap();
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+  assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+  let slots = CargoReplicaDb::runtime_slots(&key, pool).await.unwrap();
+  assert_eq!(slots.len(), 1);
+  assert_eq!(slots[0].1.process_key.as_ref(), Some(&id));
+  // Once adopted, even a busy lock must not schedule another bootstrap.
+  let _guard = cargo::lifecycle_lock(&key).try_lock_owned().unwrap();
+  f.docker.lock().unwrap().requests.clear();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.status(&key).await, failed);
+  assert!(
+    !f.docker
+      .lock()
+      .unwrap()
+      .requests
+      .iter()
+      .any(|r| r.ends_with("/containers/json"))
+  );
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn deferred_bootstrap_does_not_adopt_a_different_generation() {
+  let f = Fixture::new().await;
+  let (key, id) = f.installer().await;
+  let guard = cargo::lifecycle_lock(&key).try_observe_owned().unwrap();
+  assert_eq!(
+    sync_processes(&f.state).await.unwrap_err().inner.kind(),
+    std::io::ErrorKind::WouldBlock
+  );
+  drop(guard);
+
+  // The old ID still inspects successfully but the next list also
+  // contains a new runtime with the same Cargo key.
+  let other = format!("{id}-other");
+  {
+    let mut docker = f.docker.lock().unwrap();
+    let mut new = docker.containers[&id].clone();
+    new["Id"] = json!(other);
+    new["Name"] = json!(format!("/{key}-other.c"));
+    new["Config"]["Labels"][cargo::LABEL_OPERATION] =
+      json!(uuid::Uuid::new_v4());
+    docker.containers.insert(other.clone(), new);
+  }
+  refresh_process_observations(&f.state).await.unwrap();
+  f.docker.lock().unwrap().containers.remove(&other);
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(
+    CargoDb::read_by_pk(&key, &f.state.inner.pool)
+      .await
+      .unwrap_err()
+      .inner
+      .kind(),
+    std::io::ErrorKind::NotFound
+  );
+  f.cleanup().await;
+}
+
+#[ntex::test]
 async fn installer_bootstrap_preserves_observed_health_on_repeated_startup() {
   let f = Fixture::new().await;
   let (key, id) = f.installer().await;
@@ -1310,6 +1446,56 @@ async fn completed_coordinator_does_not_block_local_inventory() {
       .key,
     op.key
   );
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn destroy_rechecks_an_attached_slot_even_if_process_deletion_fails() {
+  use std::sync::atomic::Ordering;
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  let healthy = f.status(&key).await;
+  let pending = &f.state.inner.pending_observations.process_sync;
+  let failed_delete = || {
+    crate::system::finish_destroy(
+      Err(IoError::interrupted("Process", "delete failed")),
+      Some(&key),
+      &f.state,
+    )
+  };
+  f.docker.lock().unwrap().containers.remove(&id);
+  // A 404 without a complete list is insufficient. Report the original
+  // deletion error even if the readiness check also fails.
+  f.docker
+    .lock()
+    .unwrap()
+    .unavailable
+    .insert("containers".into());
+  assert_eq!(
+    failed_delete().await.unwrap_err().context(),
+    Some("Process")
+  );
+  assert_eq!(f.status(&key).await, healthy);
+  f.docker.lock().unwrap().unavailable.clear();
+  assert_eq!(
+    failed_delete().await.unwrap_err().context(),
+    Some("Process")
+  );
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+  assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+  assert_eq!(failed.wanted, healthy.wanted);
+  assert!(
+    ProcessDb::read_by_pk(&id, &f.state.inner.pool)
+      .await
+      .is_ok()
+  );
+  assert!(!pending.load(Ordering::Relaxed));
+
+  f.cargo_event(&key, &id, "destroy").await;
+  assert!(pending.load(Ordering::Relaxed));
+  assert_eq!(f.status(&key).await, failed);
   f.cleanup().await;
 }
 
