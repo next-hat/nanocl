@@ -26,25 +26,23 @@ for file in "$man_dir"/*.1; do
   count=$((count+1))
 done
 
-echo """# Man Page
+cat > ./doc/man/readme.md <<'EOF'
+# Man pages
 
-This is a collection of man pages for the projects in this repository.
-It's only include man for the \`nanocl\` binary.
-It is generated using \`pandoc\`.
-With \`scripts/generate_man.sh\` script.
+Run `scripts/generate_man.sh` to rebuild the `nanocl` command reference with Pandoc.
 
 ## Summary
-""" > ./doc/man/readme.md
+
+EOF
 
 for file in ./doc/man/*.md; do
-  echo "Processing $file"
-  file_name=$(basename "$file")
-  if [ "$file_name" = "readme.md" ]; then
-    continue
-  fi
-  # remove .md from the file_name
-  basename="${file_name%.md}"
-  # replace _ and - with a space in the file name
+  file_name=${file##*/}
+  basename=${file_name%.md}
+  # Keep the daemon and proxy pages, but skip removed CLI commands.
+  case "$basename" in
+    readme) continue ;;
+    nanocl-*) [ -f "$man_dir/$basename.1" ] || continue ;;
+  esac
   title=$(echo "$basename" | sed 's/[_-]/ /g; s/.*/\u&/')
   echo "* [${title}](./${file_name})" >> ./doc/man/readme.md
 done
