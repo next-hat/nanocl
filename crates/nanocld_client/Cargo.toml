@@ -17,6 +17,7 @@ default = ["tokio"]
 tokio = ["ntex/tokio"]
 utoipa = ["nanocl_stubs/utoipa"]
 openssl = ["dep:openssl", "ntex/openssl"]
+vendored = ["openssl", "openssl/vendored"]
 test = []
 
 [dependencies]

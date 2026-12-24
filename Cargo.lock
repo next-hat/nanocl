@@ -2052,7 +2052,6 @@ dependencies = [
  "nanocld_client",
  "nix 0.32.0",
  "ntex 4.13.4",
- "openssl",
  "regex",
  "ring",
  "serde",

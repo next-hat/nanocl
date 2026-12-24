@@ -38,41 +38,37 @@ pub(crate) fn tls_connector(
   if ssl.verify {
     builder
       .set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
-    let cert_ca = openssl::x509::X509::from_pem(
-      ssl.cert_ca.clone().expect("Ssl.ca to be fill").as_bytes(),
-    )
-    .expect("Invalid ssl cert ca");
-    let mut store_builder = openssl::x509::store::X509StoreBuilder::new()
-      .expect("Failed to create X509 store builder");
-    store_builder
-      .add_cert(cert_ca)
-      .expect("Failed to add CA certificate to store");
+    let ca = ssl.cert_ca.as_deref().ok_or_else(|| {
+      IoError::invalid_data("Invalid ssl cert ca", "Missing CA certificate")
+    })?;
+    let invalid_ca = |err: openssl::error::ErrorStack| {
+      IoError::invalid_data("Invalid ssl cert ca", &err.to_string())
+    };
+    let cert_ca =
+      openssl::x509::X509::from_pem(ca.as_bytes()).map_err(invalid_ca)?;
+    let mut store_builder =
+      openssl::x509::store::X509StoreBuilder::new().map_err(invalid_ca)?;
+    store_builder.add_cert(cert_ca).map_err(invalid_ca)?;
     builder.set_cert_store(store_builder.build());
   } else {
     builder.set_verify(SslVerifyMode::NONE);
   }
-  let cert = openssl::x509::X509::from_pem(
-    ssl.cert.clone().expect("Ssl.cert to be fill").as_bytes(),
-  )
-  .map_err(|err| {
-    IoError::invalid_data("Invalid ssl cert", err.to_string().as_str())
+  let cert = ssl.cert.as_deref().ok_or_else(|| {
+    IoError::invalid_data("Invalid ssl cert", "Missing client certificate")
   })?;
-  let cert_key = openssl::pkey::PKey::private_key_from_pem(
-    ssl
-      .cert_key
-      .clone()
-      .expect("Ssl.cert_key to be fill")
-      .as_bytes(),
-  )
-  .map_err(|err| {
-    IoError::invalid_data("Invalid ssl cert key", err.to_string().as_str())
+  let key = ssl.cert_key.as_deref().ok_or_else(|| {
+    IoError::invalid_data("Invalid ssl cert key", "Missing client key")
   })?;
-  builder.set_certificate(&cert).map_err(|err| {
-    IoError::invalid_data("Invalid ssl cert", err.to_string().as_str())
-  })?;
-  builder.set_private_key(&cert_key).map_err(|err| {
-    IoError::invalid_data("Invalid ssl cert key", err.to_string().as_str())
-  })?;
+  openssl::x509::X509::from_pem(cert.as_bytes())
+    .and_then(|cert| builder.set_certificate(&cert))
+    .map_err(|err| {
+      IoError::invalid_data("Invalid ssl cert", &err.to_string())
+    })?;
+  openssl::pkey::PKey::private_key_from_pem(key.as_bytes())
+    .and_then(|key| builder.set_private_key(&key))
+    .map_err(|err| {
+      IoError::invalid_data("Invalid ssl cert key", &err.to_string())
+    })?;
   Ok(builder.build())
 }
 
@@ -553,6 +549,26 @@ mod tests {
 
   use super::*;
 
+  #[ntex::test]
+  async fn unix_request_builders_keep_socket_and_api_version_separate() {
+    let client = NanocldClient::connect_with_unix_version("v0.18");
+    let request = client.head("/version").await.unwrap();
+    assert_eq!(
+      client.unix_socket.as_deref(),
+      Some("/run/nanocl/nanocl.sock")
+    );
+    assert_eq!(client.to_string(), "http://localhost");
+    assert_eq!(
+      request.get_uri().to_string(),
+      "http://localhost/v0.18/version"
+    );
+    assert_eq!(request.get_method(), ntex::http::Method::HEAD);
+    assert_eq!(
+      request.headers().get("user-agent").unwrap(),
+      "nanocld_client"
+    );
+  }
+
   #[cfg(feature = "openssl")]
   #[test]
   fn tls_connector_without_config_verifies_server_without_client_identity() {
@@ -619,6 +635,48 @@ mod tests {
         String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap(),
       ),
       ..Default::default()
+    }
+  }
+
+  #[cfg(feature = "openssl")]
+  #[ntex::test]
+  async fn https_requests_validate_identity_before_connecting() {
+    let (cert, key) = tls_test_identity();
+    let mut identity = tls_test_config(&cert, &key);
+    identity.verify = true;
+    let mut client = NanocldClient::connect_to(&ConnectOpts {
+      url: "https://server.test".into(),
+      ..Default::default()
+    })
+    .unwrap();
+    client.set_version("0.19");
+    // Building the request exercises the connector without sending it.
+    for ssl in [None, Some(identity.clone())] {
+      client.ssl = ssl;
+      let request = client.get("/version").await.unwrap();
+      assert_eq!(
+        request.get_uri().to_string(),
+        "https://server.test/v0.19/version"
+      );
+    }
+
+    for empty in [None, Some(String::new())] {
+      let mut cert = identity.clone();
+      cert.cert = empty.clone();
+      let mut key = identity.clone();
+      key.cert_key = empty.clone();
+      let mut ca = identity.clone();
+      ca.cert_ca = empty;
+      for (ssl, context) in [
+        (cert, "Invalid ssl cert"),
+        (key, "Invalid ssl cert key"),
+        (ca, "Invalid ssl cert ca"),
+      ] {
+        client.ssl = Some(ssl);
+        let err = client.get("/version").await.unwrap_err();
+        assert_eq!(err.context(), Some(context));
+        assert_eq!(err.into_inner().kind(), std::io::ErrorKind::InvalidData);
+      }
     }
   }
 

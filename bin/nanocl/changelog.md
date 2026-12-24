@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report incomplete or invalid client TLS credentials without panicking.
 - Start stopped VMs when applying a matching Statefile and correlate lifecycle
   completion and errors with the accepted operation.
 - Export all pages of backup collections and prevent conflicting backup paths.

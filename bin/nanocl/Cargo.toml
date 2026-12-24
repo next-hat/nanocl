@@ -18,7 +18,7 @@ path = "src/main.rs"
 [features]
 default = []
 dev = ["nanocl_utils/dev"]
-vendored = ["openssl/vendored"]
+vendored = ["nanocld_client/vendored"]
 test = []
 
 [build-dependencies]
@@ -73,7 +73,6 @@ ctrlc = "3.5.4"
 toml = "1.2.3"
 ring = "0.17.14"
 dotenvy = "0.15.7"
-openssl = "0.10.83"
 async-recursion = "1.2.0"
 url = "2.5.9"
 colored = "3.1.1"

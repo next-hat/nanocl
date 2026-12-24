@@ -88,20 +88,6 @@ fn complete(
     let Ok(config) = crate::load_cli_config(host, true) else {
       return Vec::new();
     };
-    // The HTTP client expects complete TLS credentials and parses the CA with
-    // `expect`. Invalid completion configuration must not panic on each Tab.
-    if let Some(ssl) = &config.client.ssl {
-      if ssl.cert.is_none() || ssl.cert_key.is_none() {
-        return Vec::new();
-      }
-      if ssl.verify
-        && ssl.cert_ca.as_ref().is_none_or(|ca| {
-          openssl::x509::X509::from_pem(ca.as_bytes()).is_err()
-        })
-      {
-        return Vec::new();
-      }
-    }
     remote_candidates(
       config.client,
       kind,
@@ -192,6 +178,13 @@ mod tests {
     );
     assert!(preceding_args(&words(&["nanocl"]), None).is_empty());
     assert!(preceding_args(&words(&["nanocl", "--"]), None).is_empty());
+    // The shell can place the cursor before the command itself.
+    let before_command = preceding_args(&args, Some(0));
+    assert!(before_command.is_empty());
+    assert!(
+      complete(CompletionKind::Cargo, before_command, OsStr::new(""))
+        .is_empty()
+    );
     let exec = words(&["nanocl", "--", "nanocl", "exec", "--", "cmd"]);
     assert_eq!(preceding_args(&exec, Some(99)), &exec[2..]);
     assert_eq!(
