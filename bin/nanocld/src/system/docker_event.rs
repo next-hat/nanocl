@@ -24,9 +24,9 @@ use nanocl_stubs::system::{
 
 use crate::{
   models::{
-    CargoDb, CargoReadinessTrigger, ObjPsStatusDb, ProcessDb,
-    ProcessObservationUpdate, SystemState, VmDb, VmLifecycleObservationGuard,
-    VmRuntimeIdentity,
+    CargoDb, CargoReadinessTrigger, DeferredCargoEvents, ObjPsStatusDb,
+    ProcessDb, ProcessObservationUpdate, SystemState, VmDb,
+    VmLifecycleObservationGuard, VmRuntimeIdentity,
   },
   repositories::generic::*,
   utils::{
@@ -391,18 +391,23 @@ async fn refresh_process_observation(
   name: &str,
   kind: &EventActorKind,
   state: &SystemState,
-) -> IoResult<String> {
-  let refresh = || async {
-    let process = match ProcessDb::read_by_pk(id, &state.inner.pool).await {
-      Ok(row) => row,
+) -> IoResult<(String, ProcessObservationUpdate)> {
+  let lookup = || async {
+    match ProcessDb::read_by_pk(id, &state.inner.pool).await {
+      Ok(row) => Ok(Some(row)),
       Err(error)
         if *kind == EventActorKind::Vm
           && error.inner.kind() == std::io::ErrorKind::NotFound =>
       {
-        // Only a guarded canonical inspection can restore a missing row.
-        return Ok((name.to_owned(), ProcessObservationUpdate::Unchanged));
+        Ok(None)
       }
-      Err(error) => return Err(error),
+      Err(error) => Err(error),
+    }
+  };
+  let refresh = || async {
+    let Some(process) = lookup().await? else {
+      // Only a guarded canonical inspection can restore a missing row.
+      return Ok((name.to_owned(), ProcessObservationUpdate::Missing));
     };
     let instance = state
       .inner
@@ -416,23 +421,33 @@ async fn refresh_process_observation(
     } else {
       name.to_owned()
     };
-    let update = utils::system::update_process_observation(
+    let mut update = utils::system::update_process_observation(
       &process,
       &observed_name,
       &instance,
       state,
     )
     .await?;
-    Ok((observed_name, update))
+    // An event can take the duplicate shortcut immediately. Inventory
+    // verifies its no-op snapshots in bulk before reconciliation instead.
+    if update == ProcessObservationUpdate::MatchesSnapshot
+      && matches!(kind, EventActorKind::Cargo | EventActorKind::Vm)
+      && lookup().await?.as_ref() != Some(&process)
+    {
+      update = ProcessObservationUpdate::Superseded;
+    }
+    Ok::<_, nanocl_error::io::IoError>((observed_name, update))
   };
   let (mut observed_name, mut update) = refresh().await?;
-  if *kind == EventActorKind::Vm
+  if matches!(kind, EventActorKind::Cargo | EventActorKind::Vm)
     && update == ProcessObservationUpdate::Superseded
   {
     // Inventory won the comparison. Retry once from a fresh row and a
     // fresh Docker inspection, never by replaying the rejected sample.
     (observed_name, update) = refresh().await?;
-    if update == ProcessObservationUpdate::Superseded {
+    if *kind == EventActorKind::Vm
+      && update == ProcessObservationUpdate::Superseded
+    {
       return Err(nanocl_error::io::IoError::interrupted(
         "Docker event",
         "VM Process changed again during refresh",
@@ -450,7 +465,7 @@ async fn refresh_process_observation(
       .process_sync
       .store(true, Ordering::Relaxed);
   }
-  Ok(observed_name)
+  Ok((observed_name, update))
 }
 
 fn current_process_name(
@@ -466,7 +481,7 @@ fn current_process_name(
 
 async fn reduce_cargo_runtime_readiness(
   kind_key: &str,
-  trigger_id: Option<&str>,
+  process: Option<(&str, ProcessObservationUpdate)>,
   trigger: &str,
   state: &SystemState,
 ) -> IoResult<Option<bool>> {
@@ -480,7 +495,7 @@ async fn reduce_cargo_runtime_readiness(
         let mut pending = lock.deferred_events();
         let queued = pending.is_some();
         let events = pending.get_or_insert_default();
-        if let Some(id) = trigger_id {
+        if let Some((id, _)) = process {
           if !events.ids.contains(id) {
             events.ids.insert(id.to_owned());
           }
@@ -514,22 +529,19 @@ async fn reduce_cargo_runtime_readiness(
       return Ok(None);
     }
   };
-  let source = trigger_id.map_or(
-    CargoReadinessTrigger::Destroy,
-    CargoReadinessTrigger::Container,
-  );
+  let source = match process {
+    // Both writes lost their comparisons. Revalidate this attachment
+    // without the cached duplicate shortcut, just like a queued event.
+    Some((id, ProcessObservationUpdate::Superseded)) => {
+      CargoReadinessTrigger::Deferred(DeferredCargoEvents {
+        ids: [id.to_owned()].into(),
+        ..Default::default()
+      })
+    }
+    Some((id, _)) => CargoReadinessTrigger::Container(id),
+    None => CargoReadinessTrigger::Destroy,
+  };
   cargo::reduce_runtime_readiness(kind_key, source, trigger, state, guard).await
-}
-
-async fn handle_cargo_health_event(
-  kind_key: &str,
-  id: &str,
-  action: &str,
-  state: &SystemState,
-) -> IoResult<()> {
-  let _ =
-    reduce_cargo_runtime_readiness(kind_key, Some(id), action, state).await?;
-  Ok(())
 }
 
 fn process_observation<'a>(
@@ -705,17 +717,19 @@ pub(crate) async fn exec_docker(
   }
   match action {
     "start" => {
-      let mut is_active_cargo_runtime_event = false;
+      let mut cargo_update = None;
       if kind == EventActorKind::Cargo {
-        let current_name =
+        let (current_name, update) =
           refresh_process_observation(&id, &name, &kind, state).await?;
         observation_refreshed = true;
-        is_active_cargo_runtime_event =
-          labels_describe_active_cargo_runtime(&name, Some(&attributes))
-            && labels_describe_active_cargo_runtime(
-              &current_name,
-              Some(&attributes),
-            );
+        if labels_describe_active_cargo_runtime(&name, Some(&attributes))
+          && labels_describe_active_cargo_runtime(
+            &current_name,
+            Some(&attributes),
+          )
+        {
+          cargo_update = Some((id.as_str(), update));
+        }
       } else if kind == EventActorKind::Vm {
         // Record the new run before looking at aggregate status, even if it
         // still says Start. A missing row must not suppress the VM event.
@@ -732,7 +746,7 @@ pub(crate) async fn exec_docker(
         // Cargo reconciler. A sandbox, init container, or the first app start
         // event must never promote the whole Cargo.
         (EventActorKind::Cargo, actual)
-          if is_active_cargo_runtime_event
+          if cargo_update.is_some()
             && !reconciliation_owns_cargo_health(
               actual,
               &actual_status.prev_actual,
@@ -741,7 +755,7 @@ pub(crate) async fn exec_docker(
         {
           let _ = reduce_cargo_runtime_readiness(
             &kind_key,
-            Some(&id),
+            cargo_update,
             "container start",
             state,
           )
@@ -772,7 +786,7 @@ pub(crate) async fn exec_docker(
       }
     }
     action if action.starts_with("health_status:") => {
-      let current_name =
+      let (current_name, update) =
         refresh_process_observation(&id, &name, &kind, state).await?;
       observation_refreshed = true;
       if kind == EventActorKind::Cargo
@@ -781,16 +795,21 @@ pub(crate) async fn exec_docker(
           &current_name,
           Some(&attributes),
         )
-        && let Err(err) =
-          handle_cargo_health_event(&kind_key, &id, action, state).await
+        && let Err(err) = reduce_cargo_runtime_readiness(
+          &kind_key,
+          Some((&id, update)),
+          action,
+          state,
+        )
+        .await
       {
         log::warn!("event::docker health_status: {err}");
       }
     }
     "die" => {
-      let current_name =
+      let (current_name, update) =
         match refresh_process_observation(&id, &name, &kind, state).await {
-          Ok(name) => name,
+          Ok(observed) => observed,
           Err(error) => {
             // Replacement can remove the exited container and process row
             // before this queued event is consumed. Keep its event even when
@@ -830,7 +849,7 @@ pub(crate) async fn exec_docker(
                 .await?;
             if reduce_cargo_runtime_readiness(
               &kind_key,
-              Some(&id),
+              Some((&id, update)),
               "container die",
               state,
             )
@@ -898,7 +917,7 @@ pub(crate) async fn exec_docker(
   }
   state.spawn_emit_event(event);
   if !observation_refreshed {
-    let current_name =
+    let (current_name, update) =
       refresh_process_observation(&id, &name, &kind, state).await?;
     if cargo_pause_affects_readiness(
       &kind,
@@ -907,9 +926,13 @@ pub(crate) async fn exec_docker(
       &current_name,
       &attributes,
     ) {
-      let _ =
-        reduce_cargo_runtime_readiness(&kind_key, Some(&id), action, state)
-          .await?;
+      let _ = reduce_cargo_runtime_readiness(
+        &kind_key,
+        Some((&id, update)),
+        action,
+        state,
+      )
+      .await?;
     }
   }
   vm_start_refresh

@@ -19,7 +19,8 @@ use crate::{
   repositories::{generic::*, operation::run_query_owned},
   schema::{
     cargo_replica_processes, cargo_replicas, cargoes, nodes,
-    object_process_statuses as status, operations, resource_incarnations, vms,
+    object_process_statuses as status, operations, processes,
+    resource_incarnations, vms,
   },
   utils::container::{cargo, process::observed_running, vm},
 };
@@ -29,7 +30,7 @@ impl RuntimeInventory {
   /// the same Process snapshot was successfully deleted.
   pub(super) async fn refresh(
     &mut self,
-    process: &ProcessDb,
+    process: ProcessDb,
     state: &SystemState,
   ) -> (Option<ContainerInspectResponse>, bool) {
     let (observed, changed) = self
@@ -37,11 +38,14 @@ impl RuntimeInventory {
         &process.key,
         &process.kind,
         &process.kind_key,
-        Some(process),
+        Some(&process),
         state,
       )
       .await;
     let removed = observed.is_none() && changed;
+    if observed.is_some() && !changed && process.kind != "job" {
+      self.unwritten.insert(process.key.clone(), process);
+    }
     (observed, removed)
   }
 
@@ -99,7 +103,54 @@ impl RuntimeInventory {
     }
   }
 
+  /// A Docker sample can match the pre-scan row after an event has written
+  /// different data. Check those snapshots and rejected writes in one read.
+  /// Only retry the same local assignment, never recreate a deleted row.
+  async fn recheck_unwritten(&mut self, state: &SystemState) -> IoResult<()> {
+    let snapshots = std::mem::take(&mut self.unwritten);
+    if snapshots.is_empty() {
+      return Ok(());
+    }
+    let changed = run_query_owned(&state.inner.pool, (), move |conn| {
+      let rows = processes::table
+        .filter(processes::key.eq_any(snapshots.keys()))
+        .load_iter::<ProcessDb, diesel::connection::DefaultLoadingMode>(conn)
+        .map_err(ProcessDb::map_err)?;
+      let mut changed = Vec::new();
+      for row in rows {
+        let row = row.map_err(ProcessDb::map_err)?;
+        if let Some(old) = snapshots.get(&row.key)
+          && row.node_name == old.node_name
+          && row.kind == old.kind
+          && row.kind_key == old.kind_key
+          && row.created_at == old.created_at
+          && &row != old
+        {
+          changed.push(row);
+        }
+      }
+      Ok(changed)
+    })
+    .await?;
+    for row in changed {
+      // Discard the first hint before retrying. A transient failure must
+      // not leave the old readiness sample available to the reducer.
+      if row.kind == "cargo" {
+        self.cargo_ready.remove(&row.key);
+      } else if row.kind == "vm" && row.name == format!("{}.v", row.kind_key) {
+        self.vm_running.remove(&row.kind_key);
+      }
+      self
+        .inspect(&row.key, &row.kind, &row.kind_key, Some(&row), state)
+        .await;
+    }
+    Ok(())
+  }
+
   pub(super) async fn finish(mut self, state: &SystemState) -> IoResult<()> {
+    if let Err(error) = self.recheck_unwritten(state).await {
+      self.failure.get_or_insert(error);
+    }
     if let Err(error) = self.reconcile(state).await {
       self.failure.get_or_insert(error);
     }

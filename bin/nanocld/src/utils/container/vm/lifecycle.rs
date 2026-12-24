@@ -264,30 +264,32 @@ pub(crate) async fn inspect_status_runtime(
     return Ok(Some(runtime));
   }
   let id = super::owned_runtime_id(vm, &runtime)?;
+  let pending = &state.inner.pending_observations.process_sync;
   let row = match ProcessDb::read_by_pk(&id, &state.inner.pool).await {
-    Ok(row)
-      if row.node_name == state.inner.config.hostname
-        && row.kind == "vm"
-        && row.kind_key == vm.spec.vm_key
-        && row.name == format!("{}.v", vm.spec.vm_key) =>
-    {
-      Some(row)
+    Ok(row) => row,
+    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
+      if crate::utils::system::insert_process_observation(
+        &vm.spec.vm_key,
+        "vm",
+        &runtime,
+        state,
+      )
+      .await?
+      {
+        pending.store(true, std::sync::atomic::Ordering::Relaxed);
+      }
+      // Take the stored snapshot before confirming Docker, even if an
+      // event or another scan won the insert.
+      ProcessDb::read_by_pk(&id, &state.inner.pool).await?
     }
-    Ok(_) => return Err(conflict("Conflicting VM Process owner")),
-    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => None,
     Err(error) => return Err(error),
   };
-  let pending = &state.inner.pending_observations.process_sync;
-  if row.is_none()
-    && crate::utils::system::insert_process_observation(
-      &vm.spec.vm_key,
-      "vm",
-      &runtime,
-      state,
-    )
-    .await?
+  if row.node_name != state.inner.config.hostname
+    || row.kind != "vm"
+    || row.kind_key != vm.spec.vm_key
+    || row.name != format!("{}.v", vm.spec.vm_key)
   {
-    pending.store(true, std::sync::atomic::Ordering::Relaxed);
+    return Err(conflict("Conflicting VM Process owner"));
   }
   // A start may have arrived while there was no row to refresh. Check
   // after insertion or after taking the snapshot used for a conditional update.
@@ -299,12 +301,11 @@ pub(crate) async fn inspect_status_runtime(
   if confirmed.id != runtime.id {
     return Err(conflict("VM runtime changed while restoring its Process"));
   }
-  if let Some(row) = row
-    && crate::utils::system::update_process_observation(
-      &row, &row.name, &confirmed, state,
-    )
-    .await?
-      == crate::models::ProcessObservationUpdate::Stored
+  if crate::utils::system::update_process_observation(
+    &row, &row.name, &confirmed, state,
+  )
+  .await?
+    == crate::models::ProcessObservationUpdate::Stored
   {
     pending.store(true, std::sync::atomic::Ordering::Relaxed);
   }

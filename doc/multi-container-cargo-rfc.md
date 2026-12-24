@@ -379,7 +379,10 @@ tries the check after releasing the lifecycle lock. A busy lock leaves it
 for the next event or scan. No retry reuses an earlier readiness result.
 
 A duplicate healthy event or a repeated failure of the triggering container
-can skip extra sibling inspections.
+can skip extra sibling inspections. If the Process changes while Docker is
+answering, the handler reads the row and inspects the container again.
+After a second conflict a mapped event uses the same guarded check as a
+queued event, including fresh local inspections.
 If Docker missed a sibling exit, that shortcut can leave readiness stale
 until the next successful startup, reconnect or five-minute scan. Inventory
 uses the current scan even when no Process row changed.
@@ -403,6 +406,13 @@ trigger a write or an inventory notification. A first result, a changed exit
 code or output, and changes to health or network settings still refresh the
 Process. Docker can also report a temporary change to the active exec IDs
 while a probe runs. This is a separate change to the Process snapshot.
+
+Before reconciling status, inventory checks the Cargo and VM rows it did
+not write in one batch. A concurrent change can leave a stored row out of
+date even when Docker matches the original snapshot. Inventory inspects
+that ID once more if the assignment is still the same. A conflict on
+the retry leaves the competing write intact for a later scan.
+
 A Docker event can also record a changed address without changing workload
 readiness. The daemon coalesces material Cargo and VM Process changes, including
 removals, into one inventory notification at the next scan. This lets ncproxy

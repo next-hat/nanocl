@@ -688,7 +688,7 @@ pub(crate) async fn update_process_observation(
   let data = serde_json::to_value(instance)
     .map_err(|error| error.map_err_context(|| "Process observation"))?;
   if name == process.name && same_process_data(&process.data, &data) {
-    return Ok(ProcessObservationUpdate::Unchanged);
+    return Ok(ProcessObservationUpdate::MatchesSnapshot);
   }
   // Labels on an immutable Docker ID cannot change. Overwriting them
   // here would let a later check validate a conflict against itself.
@@ -816,11 +816,11 @@ pub(crate) async fn refresh_process_observations(
   let mut deferred = pending.bootstraps().clone();
   let mut fresh = BTreeMap::<String, Vec<CargoBootstrapProcess>>::new();
   for process in local_processes(state).await? {
-    let (instance, removed) = inventory.refresh(&process, state).await;
-    let key = process.kind_key;
-    if process.kind != "cargo" || !deferred.contains_key(&key) {
-      continue;
-    }
+    let bootstrap = (process.kind == "cargo"
+      && deferred.contains_key(&process.kind_key))
+    .then(|| process.kind_key.clone());
+    let (instance, removed) = inventory.refresh(process, state).await;
+    let Some(key) = bootstrap else { continue };
     let Some(instance) = instance else {
       // Keep uncertain observations for the next scan. A confirmed removal
       // invalidates this generation, even if its name has been reused.
@@ -1135,7 +1135,7 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
       continue;
     };
     let snapshot = initial.remove(&id);
-    let (Some(container), _) = inventory
+    let (Some(container), changed) = inventory
       .inspect(&id, kind, key, snapshot.as_ref(), state)
       .await
     else {
@@ -1144,6 +1144,9 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
       }
       continue;
     };
+    if !changed && let Some(row) = snapshot {
+      inventory.unwritten.insert(id, row);
+    }
     if kind == "cargo" && !skip_bootstrap.contains(key) {
       if !bootstrap_labels_are_unowned(&labels)
         || !container
@@ -1172,9 +1175,10 @@ pub async fn sync_processes(state: &SystemState) -> IoResult<()> {
   for process in initial.into_values() {
     // A vanished ID no longer blocks reattachment of an installer slot.
     // Live, ambiguous or concurrently updated rows still veto adoption.
-    let (_, removed) = inventory.refresh(&process, state).await;
-    if process.kind == "cargo" && !removed {
-      skip_bootstrap.insert(process.kind_key);
+    let cargo = (process.kind == "cargo").then(|| process.kind_key.clone());
+    let (_, removed) = inventory.refresh(process, state).await;
+    if !removed && let Some(key) = cargo {
+      skip_bootstrap.insert(key);
     }
   }
   for (key, observed) in observed_cargoes {

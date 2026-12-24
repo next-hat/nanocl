@@ -486,6 +486,18 @@ impl Fixture {
     observe: impl Future<Output = IoResult<()>>,
     change: impl Future<Output = ()>,
   ) {
+    self
+      .during_inspections(id, inspection, observe, [change])
+      .await;
+  }
+
+  async fn during_inspections(
+    &self,
+    id: &str,
+    inspection: usize,
+    observe: impl Future<Output = IoResult<()>>,
+    changes: impl IntoIterator<Item = impl Future<Output = ()>>,
+  ) {
     let reached = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     {
@@ -495,14 +507,21 @@ impl Fixture {
         Some((id.into(), inspection, reached.clone(), resume.clone()));
     }
     let concurrent = async {
-      tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        reached.notified(),
-      )
-      .await
-      .unwrap();
-      change.await;
-      resume.notify_one();
+      let mut changes = changes.into_iter().peekable();
+      while let Some(change) = changes.next() {
+        tokio::time::timeout(
+          std::time::Duration::from_secs(30),
+          reached.notified(),
+        )
+        .await
+        .unwrap();
+        change.await;
+        if changes.peek().is_some() {
+          self.docker.lock().unwrap().pause =
+            Some((id.into(), 1, reached.clone(), resume.clone()));
+        }
+        resume.notify_one();
+      }
     };
     let (result, ()) = futures::join!(observe, concurrent);
     result.unwrap();
@@ -658,6 +677,107 @@ async fn missed_cargo_exit_and_health_reconcile_on_boot_and_refresh() {
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
   assert_eq!(f.events().await, expected);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn superseded_cargo_health_events_cannot_use_cached_success() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  let pool = &f.state.inner.pool;
+  for conflicts in [1, 2] {
+    f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["Health"]
+      ["Status"] = json!("unhealthy");
+    // Keep the competing row healthy on each attempt. The first loss
+    // retries the write. A second loss must force fresh readiness evidence.
+    f.during_inspections(
+      &id,
+      1,
+      f.try_cargo_event(&key, &id, "health_status: unhealthy"),
+      (1..=conflicts).map(|count| f.update_restart_count(&id, count)),
+    )
+    .await;
+    let failed = f.status(&key).await;
+    assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+    assert_eq!(failed.health, ObjPsHealthStatusKind::Unhealthy);
+    let stored = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+    if conflicts == 1 {
+      assert_eq!(stored.data["State"]["Health"]["Status"], "unhealthy");
+    } else {
+      assert_eq!(stored.data["RestartCount"], 2);
+      assert_eq!(stored.data["State"]["Health"]["Status"], "healthy");
+    }
+    f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["Health"]
+      ["Status"] = json!("healthy");
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  }
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn unchanged_inventory_rechecks_only_the_concurrently_changed_row() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  let pool = &f.state.inner.pool;
+  refresh_process_observations(&f.state).await.unwrap();
+  let healthy = f.status(&key).await;
+  for startup in [false, true] {
+    let before = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+    let notifications = f.inventory_updates().await;
+    f.during_inspection(
+      &id,
+      1,
+      async {
+        if startup {
+          sync_processes(&f.state).await
+        } else {
+          refresh_process_observations(&f.state).await
+        }
+      },
+      async {
+        // Docker still matches the pre-scan snapshot. Change just the
+        // stored data, retaining even the same timestamp.
+        let mut data = before.data.clone();
+        data["RestartCount"] = json!(17);
+        ProcessDb::update_pk(
+          &id,
+          ProcessUpdateDb {
+            data: Some(data),
+            ..Default::default()
+          },
+          pool,
+        )
+        .await
+        .unwrap();
+      },
+    )
+    .await;
+    let restored = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+    assert_eq!(restored.data, before.data);
+    assert_eq!(f.inventory_updates().await, notifications + 1);
+    assert_eq!(f.status(&key).await, healthy);
+    {
+      let docker = f.docker.lock().unwrap();
+      for container in docker.containers.keys() {
+        let path = format!("/containers/{container}/json");
+        let count = docker
+          .requests
+          .iter()
+          .filter(|req| req.ends_with(&path))
+          .count();
+        assert_eq!(count, if container == &id { 2 } else { 1 }, "{container}");
+      }
+    }
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.inventory_updates().await, notifications + 1);
+    assert_eq!(
+      ProcessDb::read_by_pk(&id, pool).await.unwrap().updated_at,
+      restored.updated_at
+    );
+  }
   f.cleanup().await;
 }
 
@@ -1409,7 +1529,7 @@ async fn vm_auxiliary_error_keeps_a_canonical_stop_for_guarded_confirmation() {
       let row = ProcessDb::read_by_pk(process_id, &f.state.inner.pool)
         .await
         .unwrap();
-      inventory.refresh(&row, &f.state).await;
+      inventory.refresh(row, &f.state).await;
     }
     assert_eq!(inventory.vm_running.get(&key), Some(&Some(false)));
     if recovered {
@@ -2862,6 +2982,31 @@ fn vm_event(
     }}
   }))
   .unwrap()
+}
+
+#[ntex::test]
+async fn vm_start_updates_the_run_restored_from_a_missing_process() {
+  let f = Fixture::new().await;
+  let (key, id) = f.vm().await;
+  let pool = &f.state.inner.pool;
+  f.set_status(&key, "start", "fail", "start").await;
+  ProcessDb::del_by_pk(&id, pool).await.unwrap();
+  let started = "2026-01-01T00:00:03Z";
+  let event = vm_event(&key, &id, "start", started);
+  f.during_inspection(
+    &format!("{key}.v"),
+    2,
+    crate::system::exec_docker(&event, &f.state),
+    async {
+      let inserted = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+      assert_eq!(inserted.data["State"]["StartedAt"], "2026-01-01T00:00:01Z");
+      f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["StartedAt"] = json!(started);
+    },
+  ).await;
+  let stored = ProcessDb::read_by_pk(&id, pool).await.unwrap();
+  assert_eq!(stored.data["State"]["StartedAt"], started);
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+  f.cleanup().await;
 }
 
 #[ntex::test]

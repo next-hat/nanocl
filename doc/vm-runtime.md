@@ -99,10 +99,12 @@ For older VMs without an operation record, only the sole registered node
 can infer runtime absence.
 
 Docker can restart a VM under the same container ID. A start event refreshes
-the Process even when the VM still shows `Start`. If inventory wins a
+an existing Process even when the VM still shows `Start`. If inventory wins a
 concurrent update, the event handler rereads the row and inspects Docker
 again once. A guarded check can restore a missing Process after verifying
-the local owner and generation. It then checks the runtime again.
+the local owner and generation. It takes the stored row as its new
+snapshot and checks Docker again so a restart during restoration can
+update the row without overwriting a concurrent observation.
 
 For a present runtime, the status transaction requires a canonical row
 with the confirmed Docker `StartedAt` and `Running` values. A probe update
