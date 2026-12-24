@@ -95,6 +95,21 @@ if [ "${E2E_SKIP_NANOCL_BUILD:-0}" != "1" ]; then
   sudo chmod +x /usr/bin/nanocl
 fi
 
+# ncproxy uses host networking. On a fresh runner a conflicting listener
+# prevents nginx from starting, long before the health check can succeed.
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  for attempt in {1..15}; do
+    listeners="$(sudo ss -H -ltnp '( sport = :80 or sport = :443 )')"
+    [ -z "$listeners" ] && break
+    if [ "$attempt" -eq 15 ]; then
+      echo "ncproxy needs host TCP ports 80 and 443. Found listeners:" >&2
+      echo "$listeners" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+fi
+
 nanocl install -t installer.yml
 
 if [ -d /var/lib/nanocl/store/certs ]; then
@@ -174,6 +189,7 @@ done
 
 if [ "$proxy_ready" -ne 1 ]; then
   echo "ncproxy did not become ready in time" >&2
+  sudo ss -H -ltnp '( sport = :80 or sport = :443 )' || true
   diagnose_unix_service ncproxy /run/nanocl/proxy.sock
   docker ps -a
   log_system_app ndaemon
