@@ -187,6 +187,26 @@ mod tests {
 
   use crate::{cli::Cli, config, utils::tests::*};
 
+  #[test]
+  fn tls_rejects_incomplete_configuration_before_reading_files() {
+    for (cert, cert_key, cert_ca) in [
+      (None, Some("key"), Some("ca")),
+      (Some("cert"), None, Some("ca")),
+      (Some("cert"), Some("key"), None),
+    ] {
+      let config = SslConfig {
+        cert: cert.map(str::to_owned),
+        cert_key: cert_key.map(str::to_owned),
+        cert_ca: cert_ca.map(str::to_owned),
+        ..Default::default()
+      };
+      assert!(matches!(
+        server_tls(&config),
+        Err(err) if err.kind() == ErrorKind::InvalidInput
+      ));
+    }
+  }
+
   fn init_test_config(cmd: Vec<&str>) -> Cli {
     before();
     let mut cmd = cmd.clone();

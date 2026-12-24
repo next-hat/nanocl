@@ -755,8 +755,7 @@ pub async fn get_network_addr(
   }
 }
 
-// Generate the hsts config
-pub async fn gen_hsts_config(hsts: Option<Hsts>) -> Option<HstsConfig> {
+pub fn gen_hsts_config(hsts: Option<Hsts>) -> Option<HstsConfig> {
   Some(match hsts? {
     Hsts::Recommended => HstsConfig {
       max_age: 31536000,
@@ -990,6 +989,31 @@ mod tests {
   };
 
   use super::*;
+
+  #[test]
+  fn hsts_presets_and_custom_settings_are_distinct() {
+    assert_eq!(gen_hsts_config(None), None);
+    let recommended = gen_hsts_config(Some(Hsts::Recommended)).unwrap();
+    assert_eq!(recommended.max_age, 365 * 24 * 60 * 60);
+    assert!(recommended.always);
+    assert!(!recommended.preload);
+    assert!(!recommended.include_sub_domains);
+
+    let strict = gen_hsts_config(Some(Hsts::Strict)).unwrap();
+    assert_eq!(strict.max_age, 2 * recommended.max_age);
+    assert!(strict.always && strict.preload && strict.include_sub_domains);
+
+    let custom = HstsConfig {
+      max_age: 0,
+      always: false,
+      preload: false,
+      include_sub_domains: true,
+    };
+    assert_eq!(
+      gen_hsts_config(Some(Hsts::Config(custom.clone()))),
+      Some(custom)
+    );
+  }
 
   #[test]
   fn tls_reconciliation_recognizes_trusted_leaf_before_ordinary_chain() {

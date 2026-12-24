@@ -1821,8 +1821,7 @@ async fn render_rule(
           .ssl
           .as_ref()
           .and_then(|ssl| resolved_ssl(ssl, secrets, &mut files));
-        let hsts_config =
-          super::rule::gen_hsts_config(http_rule.hsts.clone()).await;
+        let hsts_config = super::rule::gen_hsts_config(http_rule.hsts.clone());
         let hide_upstream = http_rule.ssl.is_some() && ssl.is_none();
         for location in &http_rule.locations {
           match &location.target {
