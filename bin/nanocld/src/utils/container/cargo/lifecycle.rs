@@ -8,8 +8,8 @@ use crate::{
     CargoDb, CargoLifecycleGuard, CargoLifecycleLock, CargoLifecycleLocks,
     CargoObservationGuard, CargoReplicaDb, CargoReplicaProcessDb,
     CargoReplicaProcessRole, CargoRuntimeContext, CargoRuntimeError,
-    ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, ProcessDb, RuntimeError,
-    SystemState,
+    DeferredCargoEvents, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb,
+    ProcessDb, RuntimeError, SystemState,
   },
   repositories::generic::*,
   utils::container::process::docker_request_rejected,
@@ -46,6 +46,15 @@ pub(crate) fn lifecycle_lock(key: &str) -> Arc<CargoLifecycleLock> {
 }
 
 impl CargoLifecycleLock {
+  pub(crate) fn deferred_events(
+    &self,
+  ) -> std::sync::MutexGuard<'_, Option<DeferredCargoEvents>> {
+    self
+      .deferred
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+  }
+
   pub(crate) fn try_observe_owned(
     self: Arc<Self>,
   ) -> Result<CargoObservationGuard, tokio::sync::TryLockError> {

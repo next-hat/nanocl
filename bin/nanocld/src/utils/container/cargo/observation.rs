@@ -20,9 +20,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
   models::{
-    CargoDb, CargoObservationGuard, CargoReadinessObservation, CargoReplicaDb,
-    CargoReplicaProcessDb, OperationDb, PendingCargoEvent, ProcessDb,
-    SystemState,
+    CargoDb, CargoObservationGuard, CargoReadinessObservation,
+    CargoReadinessTrigger, CargoReplicaDb, CargoReplicaProcessDb, OperationDb,
+    PendingCargoEvent, ProcessDb, SystemState,
   },
   repositories::{cargo_operation::pending_phase, generic::*},
   utils::container::cargo_compiler::{LABEL_CARGO_KEY, LABEL_KIND},
@@ -216,7 +216,7 @@ async fn observe_readiness(
   cargo: &Cargo,
   incarnation: uuid::Uuid,
   operation: Option<uuid::Uuid>,
-  trigger: Option<&str>,
+  source: CargoReadinessTrigger<'_>,
   retry: &mut Option<PendingCargoEvent>,
   deadline: Instant,
   state: &SystemState,
@@ -244,7 +244,14 @@ async fn observe_readiness(
         && event.updated_at == cargo.status.updated_at
     })
     .cloned();
-  if let Some(id) = trigger
+  let candidate = match &source {
+    CargoReadinessTrigger::Scan => None,
+    CargoReadinessTrigger::Container(id) => Some(*id),
+    CargoReadinessTrigger::Deferred(events) => {
+      events.ids.first().map(String::as_str)
+    }
+  };
+  if let Some(id) = candidate
     && (cargo.status.actual != ObjPsStatusKind::Start
       || cargo.status.health != ObjPsHealthStatusKind::Healthy)
   {
@@ -260,22 +267,42 @@ async fn observe_readiness(
   }
   let slots = CargoReplicaDb::runtime_slots(key, &state.inner.pool).await?;
   let local = state.inner.config.hostname.as_str();
-  let is_mapped = |id: &str| {
-    slots.iter().any(|(replica, slot)| {
+  let local_attachments = slots
+    .iter()
+    .filter(|(replica, slot)| {
       replica.node_name.as_deref() == Some(local)
-        && slot.process_key.as_deref() == Some(id)
         && requires_steady_state_readiness(slot.role, slot.essential)
     })
+    .filter_map(|(_, slot)| slot.process_key.as_deref());
+  let is_mapped = |id: &str| local_attachments.clone().any(|key| key == id);
+  // Only current assignments can qualify an event after a lifecycle wait.
+  // A queued destroy still needs a full scan even if every ID went stale.
+  let trigger = match &source {
+    CargoReadinessTrigger::Scan => None,
+    CargoReadinessTrigger::Container(id) => {
+      if !is_mapped(id) {
+        return defer("trigger is not a required local attachment");
+      }
+      Some(*id)
+    }
+    CargoReadinessTrigger::Deferred(events) => {
+      let id = local_attachments
+        .clone()
+        .find(|id| events.ids.contains(*id));
+      if id.is_none() {
+        if !events.destroyed {
+          return defer("no queued event is a required local attachment");
+        }
+        *retry = None;
+      }
+      id
+    }
   };
-  if let Some(id) = trigger {
-    if !is_mapped(id) {
-      return defer("trigger is not a required local attachment");
-    }
-    if let Some(event) = retry.as_mut()
-      && event.id != id
-    {
-      id.clone_into(&mut event.id);
-    }
+  if let Some(id) = trigger
+    && let Some(event) = retry.as_mut()
+    && event.id != id
+  {
+    id.clone_into(&mut event.id);
   }
   let Some(replicas) = serving_replicas(cargo, &slots) else {
     retain_trigger(key, retry.take(), state);
@@ -293,10 +320,9 @@ async fn observe_readiness(
     process.kind == ProcessKind::Cargo && !mapped.contains(process.key.as_str())
   });
   instances.retain(|process| mapped.contains(process.key.as_str()));
-  // Avoid inspecting every sibling for duplicate Docker events. Inventory
-  // has already performed its own bulk check using this scan's observations.
-  // A missed sibling event may remain invisible until that next scan.
-  if let Some(id) = trigger {
+  // Only an immediate event can take the duplicate shortcut. A deferred
+  // batch can include a sibling change during a lifecycle commit.
+  if let CargoReadinessTrigger::Container(id) = source {
     let ready = all_desired_replicas_ready(cargo, &replicas, &instances);
     if (ready
       && cargo.status.actual == ObjPsStatusKind::Start
@@ -526,7 +552,7 @@ fn successful_cargo_readiness_actions(
 
 pub(crate) async fn reduce_runtime_readiness(
   kind_key: &str,
-  trigger_id: Option<&str>,
+  source: CargoReadinessTrigger<'_>,
   trigger: &str,
   state: &SystemState,
   guard: CargoObservationGuard,
@@ -582,7 +608,7 @@ pub(crate) async fn reduce_runtime_readiness(
       &cargo,
       incarnation,
       operation,
-      trigger_id,
+      source,
       &mut retry,
       deadline,
       state,

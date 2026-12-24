@@ -66,6 +66,21 @@ pub(crate) type CargoLifecycleLocks = std::sync::Mutex<
 pub(crate) struct CargoLifecycleLock {
   pub mutation: std::sync::Arc<tokio::sync::Mutex<()>>,
   pub observation: std::sync::Arc<tokio::sync::Mutex<()>>,
+  pub deferred: std::sync::Mutex<Option<DeferredCargoEvents>>,
+}
+
+/// One waiter per busy Cargo. Only IDs, never readiness samples, survive
+/// the wait. A destroy also requires a scan if no event ID remains mapped.
+#[derive(Default)]
+pub(crate) struct DeferredCargoEvents {
+  pub ids: std::collections::BTreeSet<String>,
+  pub destroyed: bool,
+}
+
+pub(crate) enum CargoReadinessTrigger<'a> {
+  Scan,
+  Container(&'a str),
+  Deferred(DeferredCargoEvents),
 }
 
 pub(crate) struct CargoObservationGuard {

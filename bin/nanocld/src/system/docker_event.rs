@@ -24,8 +24,8 @@ use nanocl_stubs::system::{
 
 use crate::{
   models::{
-    CargoDb, ObjPsStatusDb, ProcessDb, SystemState, VmDb,
-    VmLifecycleObservationGuard,
+    CargoDb, CargoReadinessTrigger, ObjPsStatusDb, ProcessDb, SystemState,
+    VmDb, VmLifecycleObservationGuard,
   },
   repositories::generic::*,
   utils::{
@@ -423,18 +423,35 @@ async fn reduce_cargo_runtime_readiness(
   let guard = match lock.clone().try_observe_owned() {
     Ok(guard) => guard,
     Err(_) => {
-      // Recheck after the owning task without blocking the serial Docker
-      // stream or losing a crash during the final operation commit.
+      // Keep at most one FIFO waiter ahead of the next user mutation.
+      // An old ID cannot displace a still-mapped event or a destroy.
+      {
+        let mut pending = lock.deferred_events();
+        let queued = pending.is_some();
+        let events = pending.get_or_insert_default();
+        if let Some(id) = trigger_id {
+          if !events.ids.contains(id) {
+            events.ids.insert(id.to_owned());
+          }
+        } else {
+          events.destroyed = true;
+        }
+        if queued {
+          return Ok(None);
+        }
+      }
       let key = kind_key.to_owned();
-      let id = trigger_id.map(str::to_owned);
-      let trigger = trigger.to_owned();
       let state = state.clone();
       rt::spawn(async move {
-        let guard = lock.observe_owned().await;
+        let guard = lock.clone().observe_owned().await;
+        // Events during the actual check need a fresh follow-up.
+        let Some(events) = lock.deferred_events().take() else {
+          return;
+        };
         if let Err(error) = cargo::reduce_runtime_readiness(
           &key,
-          id.as_deref(),
-          &trigger,
+          CargoReadinessTrigger::Deferred(events),
+          "deferred Docker events",
           &state,
           guard,
         )
@@ -446,8 +463,11 @@ async fn reduce_cargo_runtime_readiness(
       return Ok(None);
     }
   };
-  cargo::reduce_runtime_readiness(kind_key, trigger_id, trigger, state, guard)
-    .await
+  let source = trigger_id.map_or(
+    CargoReadinessTrigger::Scan,
+    CargoReadinessTrigger::Container,
+  );
+  cargo::reduce_runtime_readiness(kind_key, source, trigger, state, guard).await
 }
 
 async fn handle_cargo_health_event(

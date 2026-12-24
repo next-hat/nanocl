@@ -877,7 +877,7 @@ async fn an_inspection_error_does_not_hide_a_verified_removal() {
   // A 404 during the guarded recheck can precede Process detachment.
   let result = cargo::reduce_runtime_readiness(
     &key,
-    None,
+    crate::models::CargoReadinessTrigger::Scan,
     "inventory",
     &f.state,
     cargo::lifecycle_lock(&key).observe_owned().await,
@@ -1863,6 +1863,96 @@ async fn partial_failure_does_not_block_other_workloads_or_clear_intent() {
   refresh_process_observations(&f.state).await.unwrap();
   assert_eq!(f.status(&key).await, stopped);
   assert_eq!(f.status(&vm).await, vm_stopped);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn busy_cargo_coalesces_events_before_mutation_admission() {
+  use futures::FutureExt;
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let id = format!("{}-0-app", f.state.inner.config.hostname);
+  let lock = cargo::lifecycle_lock(&key);
+  let owner = lock.clone().lock_owned().await;
+  f.docker.lock().unwrap().containers.remove(&id);
+  for _ in 0..8 {
+    f.cargo_event(&key, &id, "destroy").await;
+  }
+  let lists = || {
+    f.docker
+      .lock()
+      .unwrap()
+      .requests
+      .iter()
+      .filter(|r| r.ends_with("/containers/json"))
+      .count()
+  };
+  assert_eq!(lists(), 0);
+
+  // Hold the first recheck while another mutation reserves admission.
+  let reached = Arc::new(Notify::new());
+  let resume = Arc::new(Notify::new());
+  f.docker.lock().unwrap().pause =
+    Some(("containers".into(), 1, reached.clone(), resume.clone()));
+  drop(owner);
+  tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+    .await
+    .unwrap();
+  let next = lock.clone().try_admit_owned();
+  futures::pin_mut!(next);
+  assert!(next.as_mut().now_or_never().is_none());
+  // More events arrive during this check. They must schedule one follow-up
+  // behind the waiting mutation, even when each deletion was a no-op.
+  f.docker.lock().unwrap().pause =
+    Some(("containers".into(), 1, reached.clone(), resume.clone()));
+  for _ in 0..8 {
+    crate::system::finish_destroy(Ok(false), Some(&key), &f.state)
+      .await
+      .unwrap();
+  }
+  resume.notify_one();
+  let owner = next.await.unwrap();
+  assert_eq!(lists(), 1, "only one recheck may precede the mutation");
+  let failed = f.status(&key).await;
+  assert_eq!(failed.actual, ObjPsStatusKind::Fail);
+  drop(owner);
+  tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+    .await
+    .unwrap();
+  resume.notify_one();
+  drop(lock.observe_owned().await);
+  assert_eq!(lists(), 2);
+  assert_eq!(f.status(&key).await, failed);
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn deferred_events_revalidate_ids_and_check_for_sibling_loss() {
+  let f = Fixture::new().await;
+  let key = f.cargo().await;
+  let node = &f.state.inner.config.hostname;
+  let app = format!("{node}-0-app");
+  let ignored = format!("{node}-0-logs");
+  let sibling = format!("{node}-1-app");
+  let lock = cargo::lifecycle_lock(&key);
+  let owner = lock.clone().lock_owned().await;
+  // A queued event's label can claim an essential app, but only the
+  // committed mapping counts. Neither the first nor the last ID qualifies.
+  for id in [&ignored, &app, &app, &ignored] {
+    f.cargo_event(&key, id, "start").await;
+  }
+  f.exit(&sibling);
+  let reached = Arc::new(Notify::new());
+  let resume = Arc::new(Notify::new());
+  f.docker.lock().unwrap().pause =
+    Some((sibling, 1, reached.clone(), resume.clone()));
+  drop(owner);
+  tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+    .await
+    .unwrap();
+  resume.notify_one();
+  drop(lock.observe_owned().await);
+  assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Fail);
   f.cleanup().await;
 }
 

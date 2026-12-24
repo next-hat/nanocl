@@ -345,6 +345,14 @@ delegated node requests return HTTP 504 if that wait expires before the
 worker starts. A competing mutation still gets HTTP 409. Inventory skips
 busy Cargoes and checks again on a later pass.
 
+Docker events for a busy Cargo share one waiting readiness check. The
+daemon keeps distinct container IDs and records whether a removal needs
+checking. Once it acquires the guard, it validates those IDs against the
+current serving slots and checks live readiness. A removal still gets a
+check if every queued ID has detached. Events that arrive during that check
+share one follow-up, so a burst cannot queue a task per event ahead of the
+next mutation.
+
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
 If Docker missed a sibling exit, that shortcut can leave readiness stale

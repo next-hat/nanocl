@@ -42,7 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refresh aggregate Cargo readiness and VM status after missed Docker events.
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.
-- Let a Cargo lifecycle request wait for an in-flight readiness check.
+- Coalesce Docker events for a busy Cargo into one waiting readiness check.
+  Let a Cargo lifecycle request wait for an in-flight check.
   Local and delegated requests return HTTP 504 if the wait expires.
   Competing mutations still return HTTP 409.
 - Retry busy installer adoption without blocking other startup recovery.

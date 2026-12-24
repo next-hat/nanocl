@@ -12,7 +12,10 @@ use nanocl_stubs::system::{EventKind, NativeEventAction, ObjPsStatusKind};
 
 use super::{emit_process_sync, inspect_process};
 use crate::{
-  models::{CargoDb, ProcessDb, RuntimeInventory, SystemState, VmDb},
+  models::{
+    CargoDb, CargoReadinessTrigger, ProcessDb, RuntimeInventory, SystemState,
+    VmDb,
+  },
   repositories::{generic::*, operation::run_query_owned},
   schema::{
     cargo_replica_processes, cargo_replicas, cargoes, nodes,
@@ -242,7 +245,14 @@ async fn reconcile_cargo(key: &str, state: &SystemState) -> IoResult<()> {
     );
     return Ok(());
   };
-  cargo::reduce_runtime_readiness(key, None, "inventory", state, guard).await?;
+  cargo::reduce_runtime_readiness(
+    key,
+    CargoReadinessTrigger::Scan,
+    "inventory",
+    state,
+    guard,
+  )
+  .await?;
   Ok(())
 }
 
