@@ -1,6 +1,7 @@
 use std::{
   io::{Error, ErrorKind},
-  os::unix::fs::PermissionsExt,
+  os::unix::fs::{MetadataExt, PermissionsExt},
+  path::Path,
 };
 
 use ntex::{
@@ -21,6 +22,22 @@ use nanocl_stubs::system::SslConfig;
 use nanocl_utils::ntex::middlewares;
 
 use crate::{models::SystemState, services, vars};
+
+fn is_default_socket(path: &Path) -> bool {
+  let default = Path::new(vars::DEFAULT_SOCKET);
+  if path == default {
+    return true;
+  }
+  // Directory aliases such as /var/run may lead to the same bound socket.
+  // Compare the entries themselves so a symlink to a custom socket is distinct.
+  if path.file_name() == default.file_name()
+    && let (Ok(bound), Ok(expected)) =
+      (path.symlink_metadata(), default.symlink_metadata())
+  {
+    return bound.dev() == expected.dev() && bound.ino() == expected.ino();
+  }
+  false
+}
 
 fn server_tls(ssl: &SslConfig) -> std::io::Result<TlsServerConfig> {
   let (Some(cert), Some(key), Some(ca)) =
@@ -109,7 +126,7 @@ pub async fn generate(
       };
       // bind_uds replaces the old socket on restart. Set the mode on the new
       // socket before workers start, leaving custom listener modes alone.
-      if addr == "/run/nanocl/nanocl.sock" {
+      if is_default_socket(Path::new(addr)) {
         std::fs::set_permissions(addr, std::fs::Permissions::from_mode(0o770))?;
       }
     } else if let Some(addr) = host.strip_prefix("tcp://") {
@@ -186,6 +203,18 @@ mod tests {
   use super::*;
 
   use crate::{cli::Cli, config, utils::tests::*};
+
+  #[test]
+  fn default_socket_ignores_redundant_path_components() {
+    for path in [
+      "/run/nanocl/nanocl.sock",
+      "/run/nanocl/./nanocl.sock",
+      "/run//nanocl/nanocl.sock",
+    ] {
+      assert!(is_default_socket(Path::new(path)));
+    }
+    assert!(!is_default_socket(Path::new("/run/nanocl/custom.sock")));
+  }
 
   #[test]
   fn tls_rejects_incomplete_configuration_before_reading_files() {

@@ -8,7 +8,7 @@ use nanocl_stubs::system::SslConfig;
 #[command(author = "Next Hat team <team@next-hat.com>")]
 #[command(version)]
 pub struct Cli {
-  /// Hosts to listen to use tcp:// and unix:// [default: unix:///run/nanocl.sock]
+  /// Listen on tcp:// or unix:// addresses [default: unix:///run/nanocl/nanocl.sock]
   #[clap(short = 'H', long = "hosts")]
   pub hosts: Option<Vec<String>>,
   /// Docker daemon socket to connect [default: unix:///var/run/docker.sock]

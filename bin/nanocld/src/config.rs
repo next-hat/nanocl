@@ -3,20 +3,19 @@ use nanocl_stubs::config::{DaemonConfig, DaemonConfigFile};
 use nanocl_error::io::{FromIo, IoResult};
 use nanocl_utils::unix;
 
-use crate::cli::Cli;
+use crate::{cli::Cli, vars};
 
 /// Merge cli and config file together to generate the daemon config
 fn gen_daemon_conf(
   args: &Cli,
   config: &DaemonConfigFile,
 ) -> IoResult<DaemonConfig> {
-  let hosts = if let Some(ref hosts) = args.hosts {
-    hosts.to_owned()
-  } else if let Some(ref hosts) = config.hosts {
-    hosts.to_owned()
-  } else {
-    vec![String::from("unix:///run/nanocl/nanocl.sock")]
-  };
+  let hosts = args
+    .hosts
+    .as_ref()
+    .or(config.hosts.as_ref())
+    .cloned()
+    .unwrap_or_else(|| vec![format!("unix://{}", vars::DEFAULT_SOCKET)]);
   let state_dir = if let Some(ref state_dir) = args.state_dir {
     state_dir.to_owned()
   } else if let Some(ref state_dir) = config.state_dir {
@@ -106,6 +105,30 @@ mod tests {
   use std::os::unix::prelude::PermissionsExt;
 
   use super::*;
+
+  #[test]
+  fn listener_hosts_prefer_cli_then_config_then_default_socket() {
+    let mut args = Cli {
+      gateway: Some("192.0.2.1".into()),
+      hostname: Some("node".into()),
+      ..Default::default()
+    };
+    let mut file = DaemonConfigFile::default();
+    assert_eq!(
+      gen_daemon_conf(&args, &file).unwrap().hosts,
+      ["unix:///run/nanocl/nanocl.sock"]
+    );
+    file.hosts = Some(vec!["unix:///custom.sock".into()]);
+    assert_eq!(
+      gen_daemon_conf(&args, &file).unwrap().hosts,
+      ["unix:///custom.sock"]
+    );
+    args.hosts = Some(vec!["unix:///run/nanocl/./nanocl.sock".into()]);
+    assert_eq!(
+      gen_daemon_conf(&args, &file).unwrap().hosts,
+      ["unix:///run/nanocl/./nanocl.sock"]
+    );
+  }
 
   /// Test merge config
   #[test]
