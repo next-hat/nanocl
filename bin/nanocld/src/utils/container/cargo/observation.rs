@@ -486,6 +486,7 @@ async fn observe_readiness(
       return Err(error);
     }
     if detached || not_found {
+      retain_trigger(key, retry.take(), state);
       return defer("unaccounted container or incomplete removal evidence");
     }
     if unconfirmed {

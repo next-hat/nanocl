@@ -340,9 +340,10 @@ prove recovery or mask a confirmed local failure. The daemon checks all
 Process rows for this Cargo, including rows beyond the default API page.
 
 A lifecycle request can reserve mutation admission while a readiness
-check finishes. As with VMs, it waits up to 30 seconds before returning
-a timeout without starting the mutation. A competing mutation still gets
-a conflict. Inventory skips busy Cargoes and checks again on a later pass.
+check finishes. As with VMs, it waits up to 30 seconds. Local requests and
+delegated node requests return HTTP 504 if that wait expires before the
+worker starts. A competing mutation still gets HTTP 409. Inventory skips
+busy Cargoes and checks again on a later pass.
 
 A duplicate healthy event or a repeated failure of the triggering container
 can skip extra sibling inspections.
@@ -353,26 +354,31 @@ uses the current scan even when no Process row changed.
 The daemon records the aggregate change and its lifecycle events in one
 transaction. If the event insert fails, the next scan can retry the change.
 If a recovery event encounters a failed slot lookup, incomplete assignments,
-unknown readiness or a persistence error, the daemon can keep one trigger ID
-per Cargo in memory. If the aggregate remains unhealthy, it also keeps the
-trigger while a sibling is unready or the triggering container is still
-waiting for its first successful health check. Either can recover without
-another event. A retry requires the same incarnation, specification,
-operation and status timestamp. The ID must be attached to a required local
-slot. The daemon validates the complete mapping and checks readiness again.
+inconclusive removal evidence, unknown readiness or a persistence error, the
+daemon can keep one trigger ID per Cargo in memory. While the aggregate
+remains unhealthy, the daemon keeps the trigger if a sibling is unready or
+the triggering container is waiting for its first successful health check.
+Either can recover without another event. A retry requires the same
+incarnation, specification, operation and status timestamp. The ID must be
+attached to a required local slot. The daemon validates the complete mapping
+and checks readiness again.
 The local event loop receives the events only after commit.
-An unchanged scan leaves Process rows and timestamps alone. Repeated
-identical probes do not trigger a write or an inventory notification, even
-while Docker's health log is filling. A first result, a changed exit code or
-output, and changes to health or network settings still refresh the Process.
+
+An unchanged scan leaves Process rows and timestamps alone. Probe timestamps
+and repeated copies of the same result in Docker's health log alone do not
+trigger a write or an inventory notification. A first result, a changed exit
+code or output, and changes to health or network settings still refresh the
+Process. Docker can also report a temporary change to the active exec IDs
+while a probe runs. This is a separate change to the Process snapshot.
 A Docker event can also record a changed address without changing workload
 readiness. The daemon coalesces material Cargo and VM Process changes, including
 removals, into one inventory notification at the next scan. This lets ncproxy
-and ncdns pick up changes that are already present in the database. A new
-or changed Docker network snapshot also requests this notification so ncdns
-can resolve a named gateway even when no Process changed. Identical network
-inspections leave the stored snapshot and its timestamp alone. If the
-notification fails, the pending flag stays set for the next scan.
+and ncdns pick up changes that are already present in the database. Adding,
+changing or deleting a Docker network snapshot also requests this notification.
+Even when no Process changes, ncdns can resolve a new gateway and ncproxy
+can withdraw listeners for a deleted network. Identical inspections and
+repeated deletions stay silent. If the notification fails, the pending flag
+stays set for the next scan.
 
 Removing a Process clears its slot attachment. A destroy event for a
 required container triggers a guarded recheck even if deleting the Process

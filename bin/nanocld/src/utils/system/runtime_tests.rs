@@ -67,8 +67,16 @@ async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
     return web::HttpResponse::InternalServerError()
       .json(&json!({"message":"unavailable"}));
   }
+  if path.ends_with("/networks") {
+    return web::HttpResponse::Ok()
+      .json(&docker.networks.values().collect::<Vec<_>>());
+  }
   if path.contains("/networks/") {
-    return web::HttpResponse::Ok().json(&docker.networks[id]);
+    return match docker.networks.get(id) {
+      Some(network) => web::HttpResponse::Ok().json(network),
+      None => web::HttpResponse::NotFound()
+        .json(&json!({"message":"no such network"})),
+    };
   }
   if path.ends_with("/containers/json") {
     let labels = url::form_urlencoded::parse(request.query_string().as_bytes())
@@ -900,6 +908,54 @@ async fn an_inspection_error_does_not_hide_a_verified_removal() {
   f.cleanup().await;
 }
 
+async fn check_network_removal(event: bool) {
+  use crate::utils::container::network::{reconcile_networks, refresh_network};
+  let f = Fixture::new().await;
+  let name = "private-api";
+  let destroy = serde_json::from_value(json!({
+    "Type":"network", "Action":"destroy",
+    "Actor":{"ID":"old-id","Attributes":{"name":name}}
+  }))
+  .unwrap();
+  f.docker.lock().unwrap().networks.insert(
+    name.into(),
+    json!({"Name":name, "Id":"replacement",
+      "IPAM":{"Config":[{"Gateway":"192.0.2.1"}]}}),
+  );
+  refresh_network(name, Some(name), &f.state).await.unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  let before = f.inventory_updates().await;
+  // A stale event must keep the same-name replacement and stay silent.
+  crate::system::exec_docker(&destroy, &f.state)
+    .await
+    .unwrap();
+  refresh_process_observations(&f.state).await.unwrap();
+  assert_eq!(f.inventory_updates().await, before);
+  f.docker.lock().unwrap().networks.clear();
+  for _ in 0..2 {
+    if event {
+      crate::system::exec_docker(&destroy, &f.state)
+        .await
+        .unwrap();
+    } else {
+      reconcile_networks(&f.state).await.unwrap();
+    }
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.inventory_updates().await, before + 1);
+  }
+  f.cleanup().await;
+}
+
+#[ntex::test]
+async fn network_destroy_notifies_controllers_once() {
+  check_network_removal(true).await;
+}
+
+#[ntex::test]
+async fn network_pruning_notifies_controllers_once() {
+  check_network_removal(false).await;
+}
+
 #[ntex::test]
 async fn gateway_changes_notify_controllers_without_process_changes() {
   use crate::utils::container::network::refresh_network;
@@ -1634,6 +1690,45 @@ async fn local_failure_checks_preserve_mapped_sibling_observations() {
   assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
   refresh_process_observations(&f.state).await.unwrap();
   assert!(f.state.inner.pending_observations.cargo_events().is_empty());
+  // Neither a 404 with an incomplete list nor a detached, still-present
+  // sandbox can establish readiness. Once the same sandbox is confirmed,
+  // inventory needs the mapped app event to check the sibling assignment.
+  let slot = CargoReplicaDb::runtime_slots(&key, &pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .find(|(_, slot)| slot.process_key.as_ref() == Some(&sandbox))
+    .unwrap()
+    .1
+    .key;
+  for detached in [false, true] {
+    f.set_status(&key, "start", "fail", "start").await;
+    let failed = f.status(&key).await;
+    if detached {
+      CargoReplicaProcessDb::clear_process(slot, &pool)
+        .await
+        .unwrap();
+      f.cargo_event(&key, &app, "start").await;
+      CargoReplicaProcessDb::attach_process(slot, &sandbox, &pool)
+        .await
+        .unwrap();
+    } else {
+      let runtime = {
+        let mut docker = f.docker.lock().unwrap();
+        docker.omitted.insert(app.clone());
+        docker.containers.remove(&sandbox).unwrap()
+      };
+      f.cargo_event(&key, &app, "start").await;
+      let mut docker = f.docker.lock().unwrap();
+      docker.containers.insert(sandbox.clone(), runtime);
+      docker.omitted.clear();
+    }
+    assert_eq!(f.status(&key).await, failed);
+    refresh_process_observations(&f.state).await.unwrap();
+    assert_eq!(f.status(&key).await.actual, ObjPsStatusKind::Start);
+    refresh_process_observations(&f.state).await.unwrap();
+    assert!(f.state.inner.pending_observations.cargo_events().is_empty());
+  }
   // An app can recover while its sandbox is still down. The sandbox
   // recovers silently, so inventory needs the mapped app trigger.
   f.set_status(&key, "start", "fail", "start").await;
@@ -1800,6 +1895,7 @@ async fn cargo_admission_waits_for_inventory_and_rejects_competing_mutations() {
       assert!(request.as_mut().now_or_never().is_none());
       let conflict = remove().await.unwrap_err();
       assert_eq!(conflict.status.as_u16(), 409);
+      assert_eq!(conflict.msg, "A Cargo lifecycle action is active");
     })
     .await;
     assert_eq!(request.await.unwrap_err().status.as_u16(), 400);

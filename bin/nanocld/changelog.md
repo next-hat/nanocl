@@ -43,12 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.
 - Let a Cargo lifecycle request wait for an in-flight readiness check.
-  Competing mutations still return a conflict. Retry busy installer adoption
-  without blocking other startup recovery.
+  Local and delegated requests return HTTP 504 if the wait expires.
+  Competing mutations still return HTTP 409.
+- Retry busy installer adoption without blocking other startup recovery.
 - Recheck Cargo readiness on container removal even if deleting the Process
-  row fails.
-- Notify controllers when Docker network snapshots change so DNS rules
-  can pick up a new gateway even when no Process changed.
+  row fails. Retry mapped recovery events when removal is uncertain.
+- Notify controllers when Docker networks change or disappear so DNS rules
+  can pick up new gateways and ncproxy can withdraw obsolete listeners
+  even when no Process changed.
 - After a daemon restart, mark an abandoned Cargo update as interrupted when
   the previous generation is intact and serving. Recovery leaves those containers
   running and preserves the requested specification for an explicit retry.

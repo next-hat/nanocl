@@ -107,6 +107,7 @@ async fn current_node_operation(
   responses(
     (status = 200, description = "Accepted Cargo replicas started on this node"),
     (status = 409, description = "Cargo operation is stale or mismatched"),
+    (status = 504, description = "Timed out waiting for a Cargo observation"),
   ),
 ))]
 pub async fn start_node_cargo_operation(
@@ -173,6 +174,7 @@ pub(crate) fn node_start_error(
   responses(
     (status = 200, description = "Accepted Cargo runtime deleted on this node"),
     (status = 409, description = "Cargo operation is stale or mismatched"),
+    (status = 504, description = "Timed out waiting for a Cargo observation"),
   ),
 ))]
 pub async fn delete_node_cargo_operation(

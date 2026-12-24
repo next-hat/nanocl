@@ -96,12 +96,9 @@ impl CargoLifecycleLock {
     deadline: tokio::time::Instant,
   ) -> IoResult<CargoLifecycleGuard> {
     let mutation = self.mutation.clone().try_lock_owned().map_err(|_| {
-      IoError::with_context(
-        "Cargo lifecycle",
-        std::io::Error::new(
-          std::io::ErrorKind::WouldBlock,
-          "A Cargo lifecycle action is active",
-        ),
+      std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "A Cargo lifecycle action is active",
       )
     })?;
     let observation = tokio::time::timeout_at(deadline, self.observe_owned())

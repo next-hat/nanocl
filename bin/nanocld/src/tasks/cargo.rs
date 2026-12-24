@@ -108,10 +108,12 @@ where
 }
 
 pub(crate) fn http_error(error: IoError) -> HttpError {
-  if error.inner.kind() == std::io::ErrorKind::WouldBlock {
-    HttpError::conflict(error.to_string())
-  } else {
-    error.into()
+  match error.inner.kind() {
+    std::io::ErrorKind::WouldBlock => HttpError::conflict(error),
+    std::io::ErrorKind::TimedOut => {
+      HttpError::new(ntex::http::StatusCode::GATEWAY_TIMEOUT, error)
+    }
+    _ => error.into(),
   }
 }
 
@@ -189,17 +191,7 @@ where
   let lock = utils::container::cargo::lifecycle_lock(key);
   let guard = match admission {
     CargoAdmission::SecretRefresh { .. } => lock.lock_owned().await,
-    _ => lock.try_admit_owned().await.map_err(|error| {
-      match error.inner.kind() {
-        std::io::ErrorKind::WouldBlock => {
-          HttpError::conflict(error.inner.to_string())
-        }
-        std::io::ErrorKind::TimedOut => {
-          HttpError::new(ntex::http::StatusCode::GATEWAY_TIMEOUT, error)
-        }
-        _ => error.into(),
-      }
-    })?,
+    _ => lock.try_admit_owned().await.map_err(http_error)?,
   };
   let key = key.to_owned();
   let state = state.clone();
@@ -1922,6 +1914,27 @@ mod tests {
     ));
     remote.context = Some("Cargo update rolled back".into());
     assert!(RuntimeError::is_uncertain(&remote));
+  }
+
+  #[test]
+  fn cargo_admission_timeouts_return_http_gateway_timeout() {
+    let timeout = IoError::with_context(
+      "Cargo lifecycle observation",
+      std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "observation timed out",
+      ),
+    );
+    let start = crate::services::node_start_error(
+      timeout.clone(),
+      uuid::Uuid::nil(),
+      uuid::Uuid::nil(),
+      uuid::Uuid::nil(),
+    );
+    let delete = http_error(timeout);
+    assert_eq!(start.status, ntex::http::StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(delete.status, start.status);
+    assert_eq!(delete.msg, start.msg);
   }
 
   #[test]

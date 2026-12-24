@@ -95,6 +95,20 @@ impl RepositoryReadByTransform for NetworkDb {
 }
 
 impl NetworkDb {
+  /// Report actual removals without a separate existence check.
+  pub(crate) async fn remove_snapshots(
+    filter: GenericFilter,
+    pool: &Pool,
+  ) -> IoResult<bool> {
+    super::operation::run_query_owned(pool, (), move |conn| {
+      let removed = Self::gen_del_query(&filter)
+        .execute(conn)
+        .map_err(Self::map_err)?;
+      Ok(removed != 0)
+    })
+    .await
+  }
+
   /// Return whether the stored Docker network inspection changed.
   ///
   /// Metadata is accepted for the first insert and deliberately omitted from
