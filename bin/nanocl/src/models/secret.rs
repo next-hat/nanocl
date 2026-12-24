@@ -262,6 +262,38 @@ mod tests {
   use crate::commands::GenericCommandLs;
 
   #[test]
+  fn registry_create_and_patch_share_the_same_payload() {
+    let args = [
+      "secret",
+      "images",
+      "container-registry",
+      "user",
+      "password",
+      "auth",
+      "user@example.test",
+      "registry.example.test",
+    ];
+    let create = SecretCreateOpts::try_parse_from(args).unwrap();
+    let patch = SecretPatchOpts::try_parse_from(args).unwrap();
+    let created = SecretPartial::try_from(create).unwrap();
+    let updated = SecretUpdate::try_from(patch).unwrap();
+    assert_eq!(created.kind, "nanocl.io/container-registry");
+    assert_eq!(
+      created.data,
+      serde_json::json!({
+        "Username": "user",
+        "Password": "password",
+        "Auth": "auth",
+        "Email": "user@example.test",
+        "Serveraddress": "registry.example.test",
+        "Identitytoken": null,
+        "Registrytoken": null,
+      })
+    );
+    assert_eq!(updated.data, created.data);
+  }
+
+  #[test]
   fn inline_tls_create_and_patch_share_the_same_payload() {
     let args = [
       "secret",
