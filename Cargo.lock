@@ -370,9 +370,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -2324,9 +2324,9 @@ dependencies = [
  "ntex-h2 4.10.0",
  "ntex-http 2.2.2",
  "ntex-httparse",
- "ntex-io 4.10.5",
+ "ntex-io 4.11.0",
  "ntex-macros 4.8.1",
- "ntex-net 4.15.2",
+ "ntex-net 4.15.3",
  "ntex-router 2.3.0",
  "ntex-rt 4.12.1",
  "ntex-server 4.10.0",
@@ -2402,13 +2402,13 @@ dependencies = [
 
 [[package]]
 name = "ntex-dispatcher"
-version = "4.6.0"
+version = "4.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab4a0be6b1d82b8ccdc35e066be6146f08cf85ba0b3c48dd269d7dbed04d0da"
+checksum = "6dc4ae99ba0d7e015b72256273347eea05d77cc123c50571c93c233e48ad53bc"
 dependencies = [
  "log",
  "ntex-codec 2.0.0",
- "ntex-io 4.10.5",
+ "ntex-io 4.11.0",
  "ntex-service 5.10.3",
  "ntex-util 4.12.1",
 ]
@@ -2462,8 +2462,8 @@ dependencies = [
  "ntex-dispatcher",
  "ntex-error",
  "ntex-http 2.2.2",
- "ntex-io 4.10.5",
- "ntex-net 4.15.2",
+ "ntex-io 4.11.0",
+ "ntex-net 4.15.3",
  "ntex-service 5.10.3",
  "ntex-util 4.12.1",
  "pin-project-lite",
@@ -2528,9 +2528,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-io"
-version = "4.10.5"
+version = "4.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab897ba03f63793a9306975c014bcf175e70b996edffb8ca70bea6e5cabcca2c"
+checksum = "78afc6913230b11e5d0700e073841f60ff1f9f5c828cd25336b8abfd424bd9cd"
 dependencies = [
  "bitflags",
  "log",
@@ -2600,9 +2600,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-net"
-version = "4.15.2"
+version = "4.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd2ac05056fbf8839e41e5b97b2938a7d9de11bd0c7df595b1d6faff78ae1d14"
+checksum = "a7273aceb677b0ddbb7cb0ec9bb4d9a9ce48835bd49c9d6399f6d9722f75e5b7"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -2610,7 +2610,7 @@ dependencies = [
  "log",
  "ntex-bytes 1.18.1",
  "ntex-error",
- "ntex-io 4.10.5",
+ "ntex-io 4.11.0",
  "ntex-io-uring",
  "ntex-polling",
  "ntex-rt 4.12.1",
@@ -2739,8 +2739,8 @@ dependencies = [
  "libc",
  "log",
  "ntex-bytes 1.18.1",
- "ntex-io 4.10.5",
- "ntex-net 4.15.2",
+ "ntex-io 4.11.0",
+ "ntex-net 4.15.3",
  "ntex-polling",
  "ntex-rt 4.12.1",
  "ntex-service 5.10.3",
@@ -2802,8 +2802,8 @@ dependencies = [
  "log",
  "ntex-bytes 1.18.1",
  "ntex-error",
- "ntex-io 4.10.5",
- "ntex-net 4.15.2",
+ "ntex-io 4.11.0",
+ "ntex-net 4.15.3",
  "ntex-service 5.10.3",
  "ntex-util 4.12.1",
  "openssl",
