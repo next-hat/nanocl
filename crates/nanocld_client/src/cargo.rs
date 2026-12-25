@@ -421,7 +421,7 @@ mod tests {
     req: web::HttpRequest,
     body: web::types::Json<Value>,
   ) -> web::HttpResponse {
-    let recorder = req.app_state::<RequestRecorder>().unwrap();
+    let recorder = req.app_value::<RequestRecorder>().unwrap();
     let body = body.into_inner();
     recorder.record("POST", body.clone());
     web::HttpResponse::Created().json(&json!({
@@ -443,7 +443,7 @@ mod tests {
     req: web::HttpRequest,
     body: web::types::Json<Value>,
   ) -> web::HttpResponse {
-    let recorder = req.app_state::<RequestRecorder>().unwrap();
+    let recorder = req.app_value::<RequestRecorder>().unwrap();
     recorder.record("PUT", body.into_inner());
     web::HttpResponse::Ok().into()
   }
@@ -452,7 +452,7 @@ mod tests {
     req: web::HttpRequest,
     body: web::types::Json<Value>,
   ) -> web::HttpResponse {
-    let recorder = req.app_state::<RequestRecorder>().unwrap();
+    let recorder = req.app_value::<RequestRecorder>().unwrap();
     recorder.record("PATCH", body.into_inner());
     web::HttpResponse::Ok().into()
   }
@@ -469,7 +469,7 @@ mod tests {
     let server = web::test::server(async move |_| {
       web::App::new()
         .with_config(
-          web::WebAppConfig::new().set_state(server_recorder.clone()),
+          web::WebAppConfig::new().set_value(server_recorder.clone()),
         )
         .service(
           web::resource(format!("/v{NANOCLD_DEFAULT_VERSION}/cargoes"))

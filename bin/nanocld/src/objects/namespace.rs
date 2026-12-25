@@ -22,7 +22,7 @@ impl ObjCreate for NamespaceDb {
     {
       return Err(HttpError::conflict(format!(
         "Namespace {}: already exist",
-        &obj.name
+        obj.name
       )));
     }
     let item = NamespaceDb::create_from(obj, &state.inner.pool)

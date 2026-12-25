@@ -4,7 +4,7 @@ use serde::Serialize;
 use tabled::Tabled;
 
 use nanocl_error::io::IoError;
-use nanocld_client::stubs::secret::{Secret, SecretPartial, SecretUpdate};
+use nanocl_stubs::secret::{Secret, SecretPartial, SecretUpdate};
 
 use super::{GenericInspectOpts, GenericListOpts, GenericRemoveOpts};
 
@@ -78,6 +78,28 @@ pub struct TlsCreateOpts {
   pub verify_client: bool,
 }
 
+impl TlsCreateOpts {
+  fn into_data(mut self) -> Result<serde_json::Value, IoError> {
+    if self.certificate.is_none() && self.certificate_path.is_none() {
+      return Err(IoError::interrupted("Certificate", "is required"));
+    }
+    if self.certificate_key.is_none() && self.certificate_key_path.is_none() {
+      return Err(IoError::interrupted("Certificate key", "is required"));
+    }
+    // A file takes precedence over inline data. Never send local paths.
+    if let Some(path) = self.certificate_path.take() {
+      self.certificate = Some(std::fs::read_to_string(path)?);
+    }
+    if let Some(path) = self.certificate_key_path.take() {
+      self.certificate_key = Some(std::fs::read_to_string(path)?);
+    }
+    if let Some(path) = self.certificate_client_path.take() {
+      self.certificate_client = Some(std::fs::read_to_string(path)?);
+    }
+    Ok(serde_json::to_value(self)?)
+  }
+}
+
 /// Create a new nanocl.io/container-registry secret
 #[derive(Clone, Parser, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -95,40 +117,11 @@ impl TryFrom<SecretCreateOpts> for SecretPartial {
   type Error = IoError;
 
   fn try_from(opts: SecretCreateOpts) -> Result<Self, Self::Error> {
-    let (kind, data) = match &opts.kind {
+    let (kind, data) = match opts.kind {
       SecretKindCreateCommand::Env(env) => {
-        ("nanocl.io/env", serde_json::to_value(&env.values)?)
+        ("nanocl.io/env", serde_json::to_value(env.values)?)
       }
-      SecretKindCreateCommand::Tls(tls) => {
-        let mut cert = tls.certificate.clone();
-        let mut cert_key = tls.certificate_key.clone();
-        let mut cert_client = tls.certificate_client.clone();
-        if cert.is_none() && tls.certificate_path.is_none() {
-          return Err(IoError::interrupted("Certificate", "is required"));
-        }
-        if cert_key.is_none() && tls.certificate_key_path.is_none() {
-          return Err(IoError::interrupted("Certificate key", "is required"));
-        }
-        if let Some(certificate_path) = &tls.certificate_path {
-          cert = Some(std::fs::read_to_string(certificate_path)?);
-        }
-        if let Some(certificate_key_path) = &tls.certificate_key_path {
-          cert_key = Some(std::fs::read_to_string(certificate_key_path)?);
-        }
-        if let Some(certificate_client_path) = &tls.certificate_client_path {
-          cert_client = Some(std::fs::read_to_string(certificate_client_path)?);
-        }
-        let tls = TlsCreateOpts {
-          certificate: cert,
-          certificate_key: cert_key,
-          certificate_client: cert_client,
-          certificate_path: None,
-          certificate_key_path: None,
-          certificate_client_path: None,
-          ..tls.clone()
-        };
-        ("nanocl.io/tls", serde_json::to_value(tls)?)
-      }
+      SecretKindCreateCommand::Tls(tls) => ("nanocl.io/tls", tls.into_data()?),
       SecretKindCreateCommand::ContainerRegistry(container_registry) => (
         "nanocl.io/container-registry",
         serde_json::to_value(container_registry)?,
@@ -186,38 +179,9 @@ impl TryFrom<SecretPatchOpts> for SecretUpdate {
   type Error = IoError;
 
   fn try_from(opts: SecretPatchOpts) -> Result<Self, Self::Error> {
-    let data = match &opts.kind {
-      SecretKindPatchCommand::Env(env) => serde_json::to_value(&env.values)?,
-      SecretKindPatchCommand::Tls(tls) => {
-        let mut cert = tls.certificate.clone();
-        let mut cert_key = tls.certificate_key.clone();
-        let mut cert_client = tls.certificate_client.clone();
-        if cert.is_none() && tls.certificate_path.is_none() {
-          return Err(IoError::interrupted("Certificate", "is required"));
-        }
-        if cert_key.is_none() && tls.certificate_key_path.is_none() {
-          return Err(IoError::interrupted("Certificate key", "is required"));
-        }
-        if let Some(certificate_path) = &tls.certificate_path {
-          cert = Some(std::fs::read_to_string(certificate_path)?);
-        }
-        if let Some(certificate_key_path) = &tls.certificate_key_path {
-          cert_key = Some(std::fs::read_to_string(certificate_key_path)?);
-        }
-        if let Some(certificate_client_path) = &tls.certificate_client_path {
-          cert_client = Some(std::fs::read_to_string(certificate_client_path)?);
-        }
-        let tls = TlsCreateOpts {
-          certificate: cert,
-          certificate_key: cert_key,
-          certificate_client: cert_client,
-          certificate_path: None,
-          certificate_key_path: None,
-          certificate_client_path: None,
-          ..tls.clone()
-        };
-        serde_json::to_value(tls)?
-      }
+    let data = match opts.kind {
+      SecretKindPatchCommand::Env(env) => serde_json::to_value(env.values)?,
+      SecretKindPatchCommand::Tls(tls) => tls.into_data()?,
       SecretKindPatchCommand::ContainerRegistry(container_registry) => {
         serde_json::to_value(container_registry)?
       }
@@ -296,6 +260,79 @@ impl From<Secret> for SecretRow {
 mod tests {
   use super::*;
   use crate::commands::GenericCommandLs;
+
+  #[test]
+  fn registry_create_and_patch_share_the_same_payload() {
+    let args = [
+      "secret",
+      "images",
+      "container-registry",
+      "user",
+      "password",
+      "auth",
+      "user@example.test",
+      "registry.example.test",
+    ];
+    let create = SecretCreateOpts::try_parse_from(args).unwrap();
+    let patch = SecretPatchOpts::try_parse_from(args).unwrap();
+    let created = SecretPartial::try_from(create).unwrap();
+    let updated = SecretUpdate::try_from(patch).unwrap();
+    assert_eq!(created.kind, "nanocl.io/container-registry");
+    assert_eq!(
+      created.data,
+      serde_json::json!({
+        "Username": "user",
+        "Password": "password",
+        "Auth": "auth",
+        "Email": "user@example.test",
+        "Serveraddress": "registry.example.test",
+        "Identitytoken": null,
+        "Registrytoken": null,
+      })
+    );
+    assert_eq!(updated.data, created.data);
+  }
+
+  #[test]
+  fn inline_tls_create_and_patch_share_the_same_payload() {
+    let args = [
+      "secret",
+      "web",
+      "tls",
+      "--certificate",
+      "leaf",
+      "--certificate-key",
+      "key",
+      "--certificate-client",
+      "ca",
+      "--verify-client",
+    ];
+    let create = SecretCreateOpts::try_parse_from(args).unwrap();
+    let patch = SecretPatchOpts::try_parse_from(args).unwrap();
+    let created = SecretPartial::try_from(create).unwrap();
+    let updated = SecretUpdate::try_from(patch).unwrap();
+    assert_eq!(created.kind, "nanocl.io/tls");
+    assert_eq!(
+      created.data,
+      serde_json::json!({
+        "Certificate": "leaf",
+        "CertificateKey": "key",
+        "CertificateClient": "ca",
+        "VerifyClient": true,
+      })
+    );
+    assert_eq!(updated.data, created.data);
+
+    for (input, field) in
+      [(&args[..3], "Certificate"), (&args[..5], "Certificate key")]
+    {
+      let patch = SecretPatchOpts::try_parse_from(input).unwrap();
+      assert_eq!(
+        SecretUpdate::try_from(patch).unwrap_err().context(),
+        Some(field)
+      );
+    }
+  }
 
   #[test]
   fn secret_list_compact_wide_and_quiet() {

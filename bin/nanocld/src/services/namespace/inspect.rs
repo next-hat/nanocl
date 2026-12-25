@@ -25,6 +25,6 @@ pub async fn inspect_namespace(
   _request_state: (),
   path: web::types::Path<(String, String)>,
 ) -> HttpResult<web::HttpResponse> {
-  let namespace = NamespaceDb::inspect_obj_by_pk(&path.1, &state).await?;
+  let namespace = NamespaceDb::inspect_obj_by_pk(&path.1, state).await?;
   Ok(web::HttpResponse::Ok().json(&namespace))
 }

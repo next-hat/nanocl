@@ -1109,7 +1109,7 @@ mod tests {
     req: web::HttpRequest,
     body: Bytes,
   ) -> web::HttpResponse {
-    let requests = req.app_state::<Arc<Mutex<VmApplyRequests>>>().unwrap();
+    let requests = req.app_value::<Arc<Mutex<VmApplyRequests>>>().unwrap();
     let events = {
       let mut requests = requests.lock().unwrap();
       requests.paths.push(req.path().to_owned());
@@ -1121,7 +1121,7 @@ mod tests {
   }
 
   async fn start_matching_vm(req: web::HttpRequest) -> web::HttpResponse {
-    let requests = req.app_state::<Arc<Mutex<VmApplyRequests>>>().unwrap();
+    let requests = req.app_value::<Arc<Mutex<VmApplyRequests>>>().unwrap();
     let mut requests = requests.lock().unwrap();
     requests.paths.push(req.path().to_owned());
     let _ = requests.started.take().unwrap().send(());
@@ -1152,7 +1152,7 @@ mod tests {
     let server = web::test::server(async move |_| {
       web::App::new()
         .with_config(
-          web::WebAppConfig::new().set_state(server_requests.clone()),
+          web::WebAppConfig::new().set_value(server_requests.clone()),
         )
         .service(
           web::resource(format!("/v{NANOCLD_DEFAULT_VERSION}/events/watch"))

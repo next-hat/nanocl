@@ -1,4 +1,4 @@
-FROM alpine:3.22.1
+FROM alpine:3.25
 
 RUN apk --update add dnsmasq && \
   rm -rf /var/cache/apk/* && \

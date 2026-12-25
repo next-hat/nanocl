@@ -66,12 +66,12 @@ pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
         output,
         None,
         |pg| async move {
-          let key = format!("system.{}.c", &cargo.name);
+          let key = format!("system.{}.c", cargo.name);
           if !super::install::docker_resource_exists(
             docker
               .inspect_container(&key, None::<InspectContainerOptions>)
               .await,
-            &format!("Unable to inspect container {}", &cargo.name),
+            &format!("Unable to inspect container {}", cargo.name),
           )? {
             return Ok("Unchanged");
           }
@@ -87,7 +87,7 @@ pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
             .await
             .map_err(|err| {
               err.map_err_context(|| {
-                format!("Unable to remove container {}", &cargo.name)
+                format!("Unable to remove container {}", cargo.name)
               })
             })?;
           Ok("Destroyed")

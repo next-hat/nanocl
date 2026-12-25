@@ -28,8 +28,8 @@ pub async fn unhandled() -> HttpResult<web::HttpResponse> {
 pub fn app_config() -> web::WebAppConfig {
   #[allow(unused_mut)]
   let mut config = web::WebAppConfig::new()
-    .set_state(web::types::PayloadConfig::new(20_000_000_000))
-    .set_state(web::types::JsonConfig::default().limit(20_000_000_000));
+    .set_value(web::types::PayloadConfig::new(20_000_000_000))
+    .set_value(web::types::JsonConfig::default().limit(20_000_000_000));
   #[cfg(feature = "dev")]
   {
     use nanocl_utils::ntex::swagger;
@@ -43,7 +43,7 @@ pub fn app_config() -> web::WebAppConfig {
     .expect("Unable to write swagger.yaml");
     let swagger_conf =
       swagger::SwaggerConfig::new(api_doc, "/explorer/swagger.json");
-    config = config.set_state(swagger_conf);
+    config = config.set_value(swagger_conf);
   }
   config
 }

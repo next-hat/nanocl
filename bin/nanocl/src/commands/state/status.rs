@@ -404,11 +404,10 @@ fn recent_failure(
         && let Some(code) = state.exit_code.filter(|code| *code != 0)
       {
         format!("exited with code {code}")
-      } else if let Some(health) = state
-        .health
-        .as_ref()
-        .filter(|health| health.status == Some(HealthStatusEnum::UNHEALTHY))
-      {
+      } else {
+        let health = state.health.as_ref().filter(|health| {
+          health.status == Some(HealthStatusEnum::UNHEALTHY)
+        })?;
         let code = health.log.as_ref().and_then(|entries| {
           entries
             .iter()
@@ -421,8 +420,6 @@ fn recent_failure(
           }
           None => "unhealthy".to_owned(),
         }
-      } else {
-        return None;
       };
       Some((process.updated_at, format!("{}: {reason}", process.name)))
     })

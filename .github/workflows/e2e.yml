@@ -33,30 +33,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       # NanoCL mounts the runner socket, so upgrade that daemon before Buildx.
       - name: Set up Docker Engine
-        env:
-          DOCKER_ENGINE_VERSION: "29.9.2"
-        run: |
-          # Configure the signed apt source explicitly on hosted runners.
-          sudo install -m 0755 -d /etc/apt/keyrings
-          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-          sudo chmod a+r /etc/apt/keyrings/docker.asc
-          . /etc/os-release
-          sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
-          Types: deb
-          URIs: https://download.docker.com/linux/ubuntu
-          Suites: ${UBUNTU_CODENAME:-$VERSION_CODENAME}
-          Components: stable
-          Architectures: $(dpkg --print-architecture)
-          Signed-By: /etc/apt/keyrings/docker.asc
-          EOF
-          sudo apt-get update
-          package_version="$(apt-cache madison docker-ce | awk -v version="$DOCKER_ENGINE_VERSION" 'index($3, "5:" version "-") == 1 && !found {print $3; found = 1}')"
-          test -n "$package_version" || { echo "Docker Engine $DOCKER_ENGINE_VERSION is unavailable in the runner's apt repository" >&2; exit 1; }
-          sudo apt-get install --yes --no-install-recommends \
-            "docker-ce=$package_version" "docker-ce-cli=$package_version" containerd.io
-          sudo systemctl restart docker
-          test "$(docker --host unix:///var/run/docker.sock version --format '{{.Server.Version}}')" = "$DOCKER_ENGINE_VERSION"
-          curl --fail --silent --show-error --output /dev/null --unix-socket /var/run/docker.sock http://localhost/v1.53/info
+        run: ./scripts/setup_docker_ci.sh
       # Install buildx
       - name: Set up Docker Buildx
         id: buildx
@@ -70,18 +47,30 @@ jobs:
           docker buildx version
           docker compose version
           ls -ld /run/nanocl /dev/kvm 2>/dev/null || true
-      # Set buildx cache
-      - name: Cache register
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-key: ${{ inputs.runner || 'ubuntu-24.04' }}-cli
+          cache-bin: false
+          build-warnings: ""
+      # The image builds share the same Cargo registry and musl target mounts.
+      # A layer cache alone does not export the contents of BuildKit mounts.
+      # Only restore the exact dependency set so obsolete release artifacts
+      # do not accumulate across lockfile changes.
+      - name: Cache image dependencies
+        id: image-cache
         uses: actions/cache@v6
         with:
-          path: ~/buildx-cache
-          key: buildx-${{ inputs.runner || 'ubuntu-24.04' }}-e2e-${{ hashFiles('scripts/dev.Dockerfile', 'bin/**/Dockerfile') }}
-      # Install cargo make
-      - uses: davidB/rust-cargo-make@v1
+          path: .buildx-cache
+          key: musl-${{ inputs.runner || 'ubuntu-24.04' }}-${{ hashFiles('rust-toolchain.toml', 'bin/*/Dockerfile') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+      - name: Restore shared BuildKit cache mounts
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          dockerfile: bin/nanocld/Dockerfile
+          cache-dir: .buildx-cache
+          skip-extraction: ${{ steps.image-cache.outputs.cache-hit == 'true' }}
       - name: Install bats
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bats
+        run: sudo apt-get install -y bats
       # Build nightly image and install nanocl
       - name: Prepare CI
         run: |

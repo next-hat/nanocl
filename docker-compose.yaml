@@ -96,7 +96,7 @@ services:
       - -w
       - /project/bin/ncproxy/src
       - -x
-      - run --no-default-features --features dev --bin ncproxy -- --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}/proxy
+      - run --no-default-features --features dev -p ncproxy -- --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}/proxy
     labels:
       - io.nanocl=enabled
       - io.nanocl.kind=cargo
@@ -135,7 +135,7 @@ services:
       - -w
       - /project/bin/ncdns/src
       - -x
-      - run --no-default-features --features dev --bin ncdns -- --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}/dns
+      - run --no-default-features --features dev -p ncdns -- --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}/dns
     labels:
       - io.nanocl=enabled
       - io.nanocl.kind=cargo
@@ -201,7 +201,7 @@ services:
       - |
         run --no-default-features \
           --features dev \
-          --bin nanocld \
+          -p nanocld \
           -- \
           --hosts unix:///run/nanocl/nanocl.sock \
           --gid 1001 \
@@ -281,4 +281,4 @@ services:
       - -w
       - /project/bin/ncvpnkit/src
       - -x
-      - run --no-default-features --features dev --bin ncvpnkit
+      - run --no-default-features --features dev -p ncvpnkit

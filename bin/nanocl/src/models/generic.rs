@@ -1,6 +1,6 @@
 use clap::{Args, Parser};
 
-use nanocld_client::stubs::generic::GenericFilter;
+use nanocl_stubs::generic::GenericFilter;
 
 use super::DisplayFormat;
 

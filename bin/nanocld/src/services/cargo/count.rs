@@ -27,6 +27,6 @@ pub async fn count_cargo(
   qs: web::types::Query<GenericListQueryNsp>,
 ) -> HttpResult<web::HttpResponse> {
   let query = utils::query_string::parse_qs_nsp_filter(&qs)?;
-  let count = CargoDb::count(&query, &state).await?;
+  let count = CargoDb::count(&query, state).await?;
   Ok(web::HttpResponse::Ok().json(&GenericCount { count }))
 }

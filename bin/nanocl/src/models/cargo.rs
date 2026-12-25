@@ -2,7 +2,7 @@ use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
-use nanocld_client::stubs::{
+use nanocl_stubs::{
   cargo::CargoSummary,
   cargo_spec::{CargoSpec, Config, ContainerSpec, HostConfig},
 };
@@ -286,9 +286,7 @@ mod tests {
   use std::path::{Path, PathBuf};
 
   use clap::Parser;
-  use nanocld_client::stubs::{
-    cargo_spec::CargoSpecRevision, system::ObjPsStatus,
-  };
+  use nanocl_stubs::{cargo_spec::CargoSpecRevision, system::ObjPsStatus};
   use regex::Regex;
 
   use crate::utils::cargo::build_cargo_patch;

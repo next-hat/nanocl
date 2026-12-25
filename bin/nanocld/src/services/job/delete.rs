@@ -40,7 +40,7 @@ pub async fn delete_job(
     )
     .await?;
   } else {
-    JobDb::del_obj_by_pk(&path.1, &(), &state).await?;
+    JobDb::del_obj_by_pk(&path.1, &(), state).await?;
   }
   Ok(web::HttpResponse::Accepted().build())
 }
