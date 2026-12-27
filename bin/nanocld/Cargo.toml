@@ -29,13 +29,11 @@ test = ["nanocl_utils/ntex_test_client", "nanocl_stubs/test"]
 release = []
 
 [build-dependencies]
-clap = { version = "4.6.7", features = ["derive"] }
-clap_mangen = { version = "0.3.3" }
-nanocl_utils = { version = "0.9", features = ["build_tools"] }
-nanocl_stubs = { version = "0.19", features = ["clap"] }
+nanocl_utils = { version = "0.9", features = ["build_metadata"] }
 
 [dev-dependencies]
-serde_yaml = "0.9.34"
+nanocl_stubs = { version = "0.19", features = ["test"] }
+nanocl_utils = { version = "0.9", features = ["ntex_test_client"] }
 
 [dependencies]
 nanocl_error = { version = "0.7", features = [
@@ -49,18 +47,17 @@ nanocl_error = { version = "0.7", features = [
   "tokio",
 ] }
 bollard-next = { version = "0.22.1" }
-log = "0.4.34"
+log = "0.4.35"
 futures = "0.3.34"
 serde_yaml = "0.9.34"
-env_logger = { version = "0.11.11" }
-serde_json = "1.0.154"
-diesel_migrations = "2.3.2"
-clap = { version = "4.6.7", features = ["derive"] }
-url = { version = "2.5.8", features = ["serde"] }
-serde = { version = "1.0.229", features = ["derive"] }
-uuid = { version = "1.28.0", features = ["serde", "v4"] }
-ntex = { version = "4.2.0", features = ["tokio", "openssl"] }
-diesel = { version = "2.3.14", features = [
+serde_json = "1.0.157"
+diesel_migrations = "2.4.0"
+clap = { version = "4.6.10", features = ["derive"] }
+url = { version = "2.5.9", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+uuid = { version = "1.30.0", features = ["serde", "v4"] }
+ntex = { version = "4.13.4", features = ["tokio", "openssl"] }
+diesel = { version = "2.4.1", features = [
   "postgres",
   "r2d2",
   "chrono",
@@ -69,24 +66,21 @@ diesel = { version = "2.3.14", features = [
   "ipnet-address",
   "i-implement-a-third-party-backend-and-opt-into-breaking-changes",
 ] }
-tokio = { version = "1.53.3", features = ["fs", "process", "io-std"] }
-tokio-util = "0.7.20"
+tokio = { version = "1.55.0", features = ["fs", "process", "io-std", "rt", "time"] }
 futures-util = "0.3.34"
-libc = "0.2.191"
-chrono = { version = "0.4.45", default-features = false, features = [
+libc = "0.2.192"
+chrono = { version = "0.4.46", default-features = false, features = [
   "std",
   "clock",
   "serde",
 ] }
-jsonschema = { version = "0.60.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 nanocld_client = { version = "0.19", features = ["tokio"] }
 metrsd_client = "0.6.0"
 nanocl_stubs = { version = "0.19", features = ["serde", "clap"] }
 nanocl_utils = { version = "0.9", features = ["unix", "ntex", "logger"] }
 utoipa = { version = "6.0.0", features = ["yaml"], optional = true }
-notify = "8.2.0"
-ntex-cors = "4.1.1"
-rand = "0.10.3"
-openssl = { version = "0.10.81" }
-ipnet = { version = "2.12.2", features = ["serde"] }
-num_cpus = "1.17.0"
+ntex-cors = "4.3.0"
+rand = "0.10.5"
+openssl = { version = "0.10.83" }
+ipnet = { version = "2.12.3", features = ["serde"] }

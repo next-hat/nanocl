@@ -1,5 +1,6 @@
 #!/bin/sh
 ## name: build_images.sh
+set -eu
 
 # Buildx local command
 # BUILDER=buildx-multi-arch
@@ -25,8 +26,8 @@ for project in ./bin/*; do
     continue
   fi
   ## Extract version from Cargo.toml
-  version=$(grep -m1 version $project/Cargo.toml | sed -e 's/version = //g' | sed -e 's/"//g')
+  version=$(grep -m1 version "$project/Cargo.toml" | sed -e 's/version = //g' | sed -e 's/"//g')
   TAG="$REPO/$name:$version-nightly"
-  echo $TAG
-  docker buildx build --load --build-arg channel=$CHANNEL -t "ghcr.io/next-hat/$name:$version-nightly" -f $project/Dockerfile .
+  echo "$TAG"
+  docker buildx build --load --build-arg channel="$CHANNEL" -t "$TAG" -f "$project/Dockerfile" .
 done

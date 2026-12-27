@@ -34,7 +34,7 @@ struct Docker {
 }
 
 async fn inspect(request: web::HttpRequest) -> web::HttpResponse {
-  let docker = request.app_state::<Arc<Mutex<Docker>>>().unwrap();
+  let docker = request.app_value::<Arc<Mutex<Docker>>>().unwrap();
   let path = request.path();
   let id = path
     .strip_suffix("/json")
@@ -119,7 +119,7 @@ impl Fixture {
     let handler = docker.clone();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(handler.clone()))
+        .with_config(web::WebAppConfig::new().set_value(handler.clone()))
         .default_service(web::route().to(inspect))
     });
     let mut config = system.state.inner.config.clone();

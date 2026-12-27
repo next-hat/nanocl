@@ -2,7 +2,7 @@ use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
-use nanocld_client::stubs::metric::Metric;
+use nanocl_stubs::metric::Metric;
 
 use super::{GenericInspectOpts, GenericListOpts, format_age};
 

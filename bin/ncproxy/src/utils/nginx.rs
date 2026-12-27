@@ -835,7 +835,7 @@ async fn wait_for_worker(
       {
         return Ok(());
       }
-      ntex::time::sleep(Duration::from_millis(100)).await;
+      tokio::time::sleep(Duration::from_millis(100)).await;
     }
   })
   .await
@@ -1059,7 +1059,7 @@ async fn start_with_fences(
       if let Ok(Some(master)) = nginx_master(store) {
         break master;
       }
-      ntex::time::sleep(Duration::from_millis(100)).await;
+      tokio::time::sleep(Duration::from_millis(100)).await;
     };
     observed_master = Some(master);
     if !master_holds_fence(master, &fences.0)?
@@ -1143,7 +1143,7 @@ pub fn spawn(state: &SystemStateRef) {
           log::warn!("nginx::monitor: {err}");
         }
       }
-      ntex::time::sleep(Duration::from_secs(2)).await;
+      tokio::time::sleep(Duration::from_secs(2)).await;
     }
   });
 }
@@ -1821,8 +1821,7 @@ async fn render_rule(
           .ssl
           .as_ref()
           .and_then(|ssl| resolved_ssl(ssl, secrets, &mut files));
-        let hsts_config =
-          super::rule::gen_hsts_config(http_rule.hsts.clone()).await;
+        let hsts_config = super::rule::gen_hsts_config(http_rule.hsts.clone());
         let hide_upstream = http_rule.ssl.is_some() && ssl.is_none();
         for location in &http_rule.locations {
           match &location.target {

@@ -31,41 +31,15 @@ jobs:
     steps:
       # Clone project
       - uses: actions/checkout@v7.0.1
-      - name: Install repository Rust toolchain
-        run: rustup toolchain install
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          # The explicit rust-cache step below separates host images.
-          cache: false
+          cache-key: ${{ inputs.runner || 'ubuntu-24.04' }}-musl-${{ hashFiles('scripts/dev.Dockerfile') }}
+          cache-bin: false
       # NanoCL mounts the runner socket, so upgrade that daemon before Buildx.
       - name: Set up Docker Engine
-        env:
-          DOCKER_ENGINE_VERSION: "29.9.2"
-        run: |
-          # Configure the signed apt source explicitly on hosted runners.
-          sudo install -m 0755 -d /etc/apt/keyrings
-          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-          sudo chmod a+r /etc/apt/keyrings/docker.asc
-          . /etc/os-release
-          sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
-          Types: deb
-          URIs: https://download.docker.com/linux/ubuntu
-          Suites: ${UBUNTU_CODENAME:-$VERSION_CODENAME}
-          Components: stable
-          Architectures: $(dpkg --print-architecture)
-          Signed-By: /etc/apt/keyrings/docker.asc
-          EOF
-          sudo apt-get update
-          package_version="$(apt-cache madison docker-ce | awk -v version="$DOCKER_ENGINE_VERSION" 'index($3, "5:" version "-") == 1 && !found {print $3; found = 1}')"
-          test -n "$package_version" || { echo "Docker Engine $DOCKER_ENGINE_VERSION is unavailable in the runner's apt repository" >&2; exit 1; }
-          sudo apt-get install --yes --no-install-recommends \
-            "docker-ce=$package_version" "docker-ce-cli=$package_version" containerd.io
-          sudo systemctl restart docker
-          test "$(docker --host unix:///var/run/docker.sock version --format '{{.Server.Version}}')" = "$DOCKER_ENGINE_VERSION"
-          curl --fail --silent --show-error --output /dev/null --unix-socket /var/run/docker.sock http://localhost/v1.53/info
+        run: ./scripts/setup_docker_ci.sh
       # Install buildx
       - name: Set up Docker Buildx
-        id: buildx
         uses: docker/setup-buildx-action@v4
       - name: Runner diagnostics
         run: |
@@ -76,51 +50,23 @@ jobs:
           docker buildx version
           docker compose version
           ls -ld /run/nanocl /dev/kvm 2>/dev/null || true
-      # Set buildx cache
-      - name: Cache register
-        uses: actions/cache@v6
-        with:
-          path: ~/buildx-cache
-          key: buildx-${{ inputs.runner || 'ubuntu-24.04' }}-tests-${{ hashFiles('scripts/dev.Dockerfile', 'bin/**/Dockerfile') }}
       # Install cargo make
       - uses: davidB/rust-cargo-make@v1
-      # Debug ci with ngrok and ssh
-      # - name: Download ngrok
-      #   run: curl -sO https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
-      #   shell: bash
-      # - name: Unzip ngrok
-      #   run: tar -xf ngrok-v3-stable-linux-amd64.tgz
-      #   shell: bash
-      # - name: Add ~/.ssh directory
-      #   run: mkdir -p ~/.ssh
-      #   shell: bash
-      # - name: Add SSH public key to authorized_keys
-      #   run: echo "${{ secrets.WORKFLOW_SSH_PUB_KEY }}" >> ~/.ssh/authorized_keys
-      #   shell: bash
-      # - name: Fix home directory permissions
-      #   run: chmod 755 ~
-      #   shell: bash
-      # - run: chmod 600 ~/.ssh/authorized_keys
-      #   shell: bash
-      # - name: Set ngrok auth token
-      #   run: ./ngrok authtoken ${{ secrets.NGROK_TOKEN }}
-      #   shell: bash
-      # - name: Debug message
-      #   run: echo "Starting ngrok tunnel..."
-      #   shell: bash
-      # - name: Setup ngrok tunnel
-      #   run: timeout 1h ./ngrok tcp 22 &
-      #   shell: bash
-      # Cache Rust
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ inputs.runner || 'ubuntu-24.04' }}-ncproxy-tls-v1-${{ hashFiles('./Cargo.lock') }}
       - name: Build development image
-        run: docker buildx build --load --cache-from type=local,src=~/buildx-cache --cache-to type=local,dest=~/buildx-cache -t ghcr.io/next-hat/nanocl-dev:dev -f ./scripts/dev.Dockerfile .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: scripts/dev.Dockerfile
+          target: ci
+          load: true
+          tags: ghcr.io/next-hat/nanocl-dev:dev
+          cache-from: type=gha,scope=nanocl-dev-${{ inputs.runner || 'ubuntu-24.04' }}
+          cache-to: type=gha,mode=max,scope=nanocl-dev-${{ inputs.runner || 'ubuntu-24.04' }}
       - name: Test ncproxy TLS reconciliation
         run: |
           docker run --rm --cpus=2 \
             -e CARGO_BUILD_JOBS=2 -e CARGO_TARGET_DIR=/project/target \
+            -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
             -v "$PWD:/project" \
             -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
             ghcr.io/next-hat/nanocl-dev:dev \
@@ -130,9 +76,9 @@ jobs:
         run: |
           wget https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img
           mv ubuntu-24.04-minimal-cloudimg-amd64.img tests/ubuntu-24.04-minimal-cloudimg-amd64.img
-          mkdir -p $HOME/.nanocl_dev/state/vms/images
-          mkdir -p $HOME/.nanocl_dev/state/proxy/sites-enabled
-          mkdir -p $HOME/.nanocl_dev/state/proxy/sites-available
+          mkdir -p "$HOME/.nanocl_dev/state/vms/images"
+          mkdir -p "$HOME/.nanocl_dev/state/proxy/sites-enabled"
+          mkdir -p "$HOME/.nanocl_dev/state/proxy/sites-available"
           sudo sh -c "echo '\n127.0.0.1 store.nanocl.internal\n127.0.0.1 nanocl.internal' >> /etc/hosts"
           docker pull cockroachdb/cockroach:v24.3.8
           docker pull ghcr.io/next-hat/metrsd:0.5.4
@@ -141,11 +87,11 @@ jobs:
           docker compose -f ./tests/docker-compose.yaml up -d
           sleep 4
           sh scripts/prepare_test_ci.sh
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.cargo/registry"
           sleep 4
           docker ps -a
-          sudo chmod -R 777 $HOME/.cargo/registry
-          ls -la $HOME/.nanocl_dev/state
-          ls -la $HOME/.nanocl_dev/state/proxy
+          ls -la "$HOME/.nanocl_dev/state"
+          ls -la "$HOME/.nanocl_dev/state/proxy"
           ls -la /run/nanocl
       # Run coverage
       - name: Run tests
@@ -153,13 +99,10 @@ jobs:
       # Upload it to codecov
       - name: Codecov
         if: ${{ inputs.runner != 'ubuntu-26.04' }}
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           token: ${{ secrets.CODECOV }}
           files: ./lcov.info
           flags: unittests # optional
-      # Fix permissions to upload artifacts
-      - name: Fix perms
-        run: |
-          sudo chmod -R 777 target
-          sudo chmod -R 777 $HOME/.cargo/registry
+      - name: Return Cargo caches to the runner
+        run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo/registry"

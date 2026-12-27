@@ -228,7 +228,7 @@ pub(crate) async fn logs_process_stream(
       Ok(s) => s,
       Err(e) => return Err(e.map_err_context(|| "Stream").into()),
     };
-    let output = format!("[{}] {}", &s.name, &s.log.data);
+    let output = format!("[{}] {}", s.name, s.log.data);
     match s.log.kind {
       OutputKind::StdOut => {
         print!("{output}");
@@ -254,7 +254,7 @@ pub(crate) async fn logs_process_streams(
       Ok(s) => s,
       Err(e) => return Err(e.map_err_context(|| "Stream").into()),
     };
-    let output = format!("[{}] {}", &s.name, &s.log.data);
+    let output = format!("[{}] {}", s.name, s.log.data);
     match s.log.kind {
       OutputKind::StdOut => print!("{output}"),
       OutputKind::StdErr => eprint!("{output}"),

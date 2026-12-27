@@ -27,6 +27,6 @@ pub async fn inspect_vm(
   path: web::types::Path<(String, String)>,
 ) -> HttpResult<web::HttpResponse> {
   let key = utils::key::parse_resource_key(&path.1)?;
-  let vm = VmDb::inspect_obj_by_pk(key.as_str(), &state).await?;
+  let vm = VmDb::inspect_obj_by_pk(key.as_str(), state).await?;
   Ok(web::HttpResponse::Ok().json(&vm))
 }
