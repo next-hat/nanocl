@@ -128,7 +128,7 @@ mod tests {
     req: web::HttpRequest,
     body: web::types::Json<Value>,
   ) -> web::HttpResponse {
-    let recorder = req.app_state::<Arc<Mutex<Option<Value>>>>().unwrap();
+    let recorder = req.app_value::<Arc<Mutex<Option<Value>>>>().unwrap();
     *recorder.lock().unwrap() = Some(body.into_inner());
     web::HttpResponse::Ok().into()
   }
@@ -140,7 +140,7 @@ mod tests {
     let server = web::test::server(async move |_| {
       web::App::new()
         .with_config(
-          web::WebAppConfig::new().set_state(server_recorded.clone()),
+          web::WebAppConfig::new().set_value(server_recorded.clone()),
         )
         .service(
           web::resource(format!(

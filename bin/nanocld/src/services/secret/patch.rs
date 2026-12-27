@@ -28,6 +28,6 @@ pub async fn patch_secret(
   path: web::types::Path<(String, String)>,
   payload: web::types::Json<SecretUpdate>,
 ) -> HttpResult<web::HttpResponse> {
-  let item = SecretDb::patch_obj_by_pk(&path.1, &payload, &state).await?;
+  let item = SecretDb::patch_obj_by_pk(&path.1, &payload, state).await?;
   Ok(web::HttpResponse::Ok().json(&item))
 }

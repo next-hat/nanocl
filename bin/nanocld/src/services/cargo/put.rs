@@ -48,7 +48,7 @@ pub async fn put_cargo(
     version: path.0.clone(),
   };
   let (cargo, operation) =
-    CargoDb::put_with_operation(key.as_str(), obj, &state).await?;
+    CargoDb::put_with_operation(key.as_str(), obj, state).await?;
   Ok(
     web::HttpResponse::Ok()
       .set_header("X-Nanocl-Operation", operation.to_string())

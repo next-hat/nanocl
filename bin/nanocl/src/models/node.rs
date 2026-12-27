@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use nanocld_client::stubs::node::Node;
+use nanocl_stubs::node::Node;
 use tabled::Tabled;
 
 use super::GenericListOpts;

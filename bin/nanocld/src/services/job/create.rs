@@ -29,6 +29,6 @@ pub async fn create_job(
     spec: payload.into_inner(),
     version: version.into_inner(),
   };
-  let job = JobDb::create_obj(&obj, &state).await?;
+  let job = JobDb::create_obj(&obj, state).await?;
   Ok(web::HttpResponse::Created().json(&job))
 }

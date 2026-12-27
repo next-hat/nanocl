@@ -24,7 +24,7 @@ fn format_cron_job_command(job: &Job, hosts: &[String]) -> String {
   format!(
     "curl -X POST --unix {host} http://localhost/v{}/processes/job/{}/start?incarnation={}",
     vars::VERSION,
-    &job.spec.name,
+    job.spec.name,
     job.incarnation_key,
   )
 }

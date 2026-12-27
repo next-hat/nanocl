@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Migrate the networking stack to ntex 4.2 and require Rust 1.99.0 for builds.
+- Migrate the networking stack to ntex 4.13 and require Rust 1.101.0 for builds.
 - Refresh Rust dependencies to their latest compatible stable releases.
 - Upgrade `metrsd_client` to 0.6.0 for ntex 4 runtime compatibility.
 - Newly created Cargo processes use readable, sanitized application and init
@@ -39,6 +39,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore group access to the default Unix socket on every daemon restart.
+- Refresh aggregate Cargo readiness and VM status after missed Docker events.
+  An interrupted VM stop now settles once the daemon confirms the runtime
+  has stopped or been removed.
+- Coalesce Docker events for a busy Cargo into one waiting readiness check.
+  Preserve all candidate IDs and removals across failed database lookups.
+  Let a Cargo lifecycle request wait for an in-flight check.
+  Local and delegated requests return HTTP 504 if the wait expires.
+  Competing mutations still return HTTP 409.
+- Retry busy installer adoption without blocking other startup recovery.
+- Recheck Cargo readiness on container removal even if deleting the Process
+  row fails. Retry mapped recovery events when removal is uncertain.
+- Notify controllers when Docker networks change or disappear so DNS rules
+  can pick up new gateways and ncproxy can withdraw obsolete listeners
+  even when no Process changed.
+- Include Secret writes in the next inventory notification so ncproxy can
+  recover missed certificate changes. Skip notifications when another
+  handler already removed the stale Job records.
+- After a daemon restart, mark an abandoned Cargo update as interrupted when
+  the previous generation is intact and serving. Recovery leaves those containers
+  running and preserves the requested specification for an explicit retry.
 - Stop old Cargo init containers before replacement and settle failed updates
   only after confirming cleanup and the previous runtime's state.
 - Restore persisted Job schedules at startup after listeners are ready, and

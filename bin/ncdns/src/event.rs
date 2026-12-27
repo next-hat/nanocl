@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use futures::{
   Stream, StreamExt,
-  future::{Either, LocalBoxFuture, pending, select},
+  future::{Either, LocalBoxFuture, select},
 };
-use ntex::rt;
+use ntex::{rt, time::timeout};
 
 use nanocl_error::io::{FromIo, IoError, IoResult};
 use nanocl_utils::versioning;
@@ -22,6 +22,8 @@ use crate::{models::SystemState, utils, vars};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(30);
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(300);
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) async fn ensure_self_config(client: &NanocldClient) -> IoResult<()> {
   let formatted_version = versioning::format_version(vars::VERSION);
@@ -150,38 +152,71 @@ fn resolution_needs_retry(error: &IoError) -> bool {
 
 /// Retry operational failures without abandoning the subscribed event stream.
 /// The timer remains local to this subscription and is cancelled on EOF/error.
-async fn consume_events<S, E, R, RF>(
+async fn consume_events<S, E, R, RF, LF>(
   mut stream: S,
   mut recover: R,
+  mut latest: impl FnMut() -> LF,
   retry_delay: Duration,
   max_retry_delay: Duration,
+  inventory_interval: Duration,
 ) where
   S: Stream<Item = Result<Event, E>> + Unpin,
   E: std::fmt::Display,
   R: FnMut() -> RF,
   RF: Future<Output = IoResult<()>>,
+  LF: Future<Output = IoResult<Option<Event>>>,
 {
   // An already-ready timer performs the first recovery immediately on every
   // subscription, before waiting for any daemon event (including reconnects).
   let mut retry: LocalBoxFuture<'static, ()> = Box::pin(async {});
+  let mut retry_scheduled = true;
+  let mut last_seen = None;
   let mut next_delay = retry_delay;
   loop {
     // Retain the timer when ordinary events arrive and poll it first, so a busy
     // stream cannot postpone recovery indefinitely.
-    match select(&mut retry, stream.next()).await {
-      Either::Left(_) => {}
+    let marker = match select(&mut retry, stream.next()).await {
+      // Read before rebuilding so a concurrent change remains observable.
+      // Only the read has this deadline. Let the rebuild finish before
+      // handling queued events to avoid interrupting a DNS update.
+      Either::Left(_) => match timeout(HISTORY_TIMEOUT, latest()).await {
+        Ok(Ok(event)) => {
+          let key = event.map(|event| event.key);
+          if !retry_scheduled && (key.is_none() || key == last_seen) {
+            retry = Box::pin(ntex::time::sleep(inventory_interval));
+            continue;
+          }
+          key
+        }
+        Ok(Err(err)) => {
+          log::warn!("event::loop: inventory lookup failed: {err}");
+          last_seen
+        }
+        Err(()) => {
+          log::warn!("event::loop: inventory lookup timed out");
+          last_seen
+        }
+      },
       Either::Right((Some(Ok(event)), _))
-        if event.is_process_inventory_sync() => {}
+        if event.is_process_inventory_sync() =>
+      {
+        if !retry_scheduled && last_seen == Some(event.key) {
+          continue;
+        }
+        Some(event.key)
+      }
       Either::Right((Some(Ok(_)), _)) => continue,
       Either::Right((Some(Err(error)), _)) => {
         log::warn!("event::loop: {error}");
         break;
       }
       Either::Right((None, _)) => break,
-    }
+    };
     match recover().await {
       Ok(()) => {
-        retry = Box::pin(pending());
+        last_seen = marker;
+        retry = Box::pin(ntex::time::sleep(inventory_interval));
+        retry_scheduled = false;
         next_delay = retry_delay;
       }
       Err(error) => {
@@ -189,6 +224,7 @@ async fn consume_events<S, E, R, RF>(
           "event::loop: DNS recovery failed: {error}; retrying in {} seconds",
           next_delay.as_secs()
         );
+        retry_scheduled = true;
         retry = Box::pin(ntex::time::sleep(next_delay));
         next_delay = next_delay.saturating_mul(2).min(max_retry_delay);
       }
@@ -214,8 +250,15 @@ async fn ensure_loop(state: &SystemState) {
         consume_events(
           stream,
           || recover_rules(state),
+          || async {
+            client
+              .latest_process_inventory_sync()
+              .await
+              .map_err(Into::into)
+          },
           RETRY_DELAY,
           MAX_RECOVERY_RETRY_DELAY,
+          INVENTORY_INTERVAL,
         )
         .await;
       }
@@ -332,16 +375,18 @@ mod tests {
         recoveries.set(recoveries.get() + 1);
         futures::future::ready(Err(IoError::other("Recovery", "unavailable")))
       },
+      || futures::future::ready(Ok(None)),
       Duration::from_secs(3600),
       Duration::from_secs(3600),
+      INVENTORY_INTERVAL,
     )
     .await;
     assert_eq!(recoveries.get(), 2);
     assert_eq!(consumed.get(), 4);
   }
 
-  #[test]
-  fn subscription_recovers_immediately_without_stream_events() {
+  #[ntex::test]
+  async fn subscription_recovers_immediately_without_stream_events() {
     use futures::FutureExt;
 
     let recoveries = std::cell::Cell::new(0);
@@ -352,13 +397,84 @@ mod tests {
           recoveries.set(recoveries.get() + 1);
           futures::future::ready(Ok(()))
         },
+        || futures::future::ready(Ok(None)),
         RETRY_DELAY,
         MAX_RECOVERY_RETRY_DELAY,
+        INVENTORY_INTERVAL,
       );
       // One poll performs recovery and then waits on the eventless stream.
       assert!(consuming.now_or_never().is_none());
       assert_eq!(recoveries.get(), subscription);
     }
+  }
+
+  #[ntex::test]
+  async fn stalled_inventory_lookup_allows_startup_and_live_sync() {
+    let order = std::cell::RefCell::new(Vec::new());
+    let stream = futures::stream::iter([Ok::<_, IoError>(state_sync_event())]);
+    timeout(
+      Duration::from_secs(5),
+      consume_events(
+        stream.inspect(|_| order.borrow_mut().push("event")),
+        || {
+          order.borrow_mut().push("recover");
+          futures::future::ready(Ok(()))
+        },
+        || async {
+          order.borrow_mut().push("lookup");
+          futures::future::pending().await
+        },
+        RETRY_DELAY,
+        MAX_RECOVERY_RETRY_DELAY,
+        INVENTORY_INTERVAL,
+      ),
+    )
+    .await
+    .expect("a stalled lookup blocked DNS recovery");
+    assert_eq!(
+      order.into_inner(),
+      ["lookup", "recover", "event", "recover"]
+    );
+  }
+
+  #[ntex::test]
+  async fn quiet_stream_checks_inventory_without_rebuilding_unchanged_rules() {
+    let (end, stream) =
+      futures::channel::mpsc::unbounded::<Result<Event, IoError>>();
+    let mut attempts = Vec::new();
+    let reads = std::cell::Cell::new(0);
+    ntex::time::timeout(
+      Duration::from_secs(2),
+      consume_events(
+        stream,
+        || {
+          attempts.push(reads.get());
+          futures::future::ready(Ok(()))
+        },
+        || {
+          let read = reads.get() + 1;
+          reads.set(read);
+          // Replay the last known marker after the failed read.
+          if read == 6 {
+            end.close_channel();
+          }
+          let result = match read {
+            1 | 2 => Ok(None),
+            3 | 4 | 6 => Ok(Some(state_sync_event())),
+            5 => Err(IoError::other("Inventory", "temporarily unavailable")),
+            _ => Ok(None),
+          };
+          futures::future::ready(result)
+        },
+        RETRY_DELAY,
+        MAX_RECOVERY_RETRY_DELAY,
+        Duration::from_millis(1),
+      ),
+    )
+    .await
+    .unwrap();
+    // Bootstrap, missed notification and fallback on a failed lookup.
+    assert_eq!(attempts, [1, 3, 5]);
   }
 
   #[ntex::test]
@@ -385,8 +501,10 @@ mod tests {
             Ok(())
           })
         },
+        || futures::future::ready(Ok(None)),
         Duration::from_millis(1),
         Duration::from_millis(4),
+        INVENTORY_INTERVAL,
       ),
     )
     .await

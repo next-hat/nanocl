@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Migrate the networking stack to ntex 4.2 and require Rust 1.99.0 for builds.
+- Migrate the networking stack to ntex 4.13 and require Rust 1.101.0 for builds.
 - Refresh Rust dependencies to their latest compatible stable releases.
 - Leave request bodies, query strings, and Referer URLs empty in HTTP metrics
   and omit them from access logs. Nginx HTTP error logging remains enabled
@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Refresh routes and listeners after a missed inventory notification or
+  Secret rotation even if the event stream stays open. Recheck concurrent
+  rule updates before they can restore older credentials.
 - Render UDP proxy rules correctly, reject unsupported UDP with TLS, and
   attempt to restore changed credentials if a proxy configuration is rejected,
   reporting rollback failures.

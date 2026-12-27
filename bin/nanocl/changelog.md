@@ -55,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group, object and image summary with `state apply -y`. Add plain-log phase
   and waiting updates, passive Cargo rollout observations, and best-effort
   post-apply revision, health and image-ID snapshots, including JSON records.
-- Migrate the networking stack to ntex 4.2 and require Rust 1.99.0 for builds.
+- Migrate the networking stack to ntex 4.13 and require Rust 1.101.0 for builds.
 - Refresh Rust dependencies to their latest compatible stable releases.
 - Align `nanocl install` and `nanocl uninstall` with Statefile apply/remove
   output, including per-item progress, elapsed times, operation summaries,
@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report incomplete or invalid client TLS credentials without panicking.
 - Start stopped VMs when applying a matching Statefile and correlate lifecycle
   completion and errors with the accepted operation.
 - Export all pages of backup collections and prevent conflicting backup paths.
