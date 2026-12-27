@@ -31,6 +31,6 @@ pub async fn delete_namespace(
       "Deletion of this namespace is forbidden",
     ));
   }
-  NamespaceDb::del_obj_by_pk(&path.1, &(), &state).await?;
+  NamespaceDb::del_obj_by_pk(&path.1, &(), state).await?;
   Ok(web::HttpResponse::Accepted().into())
 }

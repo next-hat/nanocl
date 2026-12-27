@@ -2,7 +2,7 @@ use diesel::prelude::*;
 use nanocl_error::io::IoResult;
 use nanocl_stubs::{
   cargo::Cargo,
-  system::{ObjPsHealthStatusKind, ObjPsStatusKind},
+  system::{EventPartial, ObjPsHealthStatusKind},
 };
 
 use super::{
@@ -13,8 +13,9 @@ use super::{
 };
 use crate::{
   models::{
-    AcceptedCargoOperation, CargoDb, DistributedMutexDb, ObjPsStatusDb,
-    ObjPsStatusUpdate, OperationDb, Pool, SpecDb,
+    AcceptedCargoOperation, CargoDb, CargoReadinessObservation, CargoReplicaDb,
+    DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, Pool,
+    SpecDb, SystemState,
   },
   schema::{
     cargoes, distributed_mutexes, object_process_statuses, operations,
@@ -60,6 +61,8 @@ pub(crate) fn lock_bootstrap_cargo(
     || identity.current_operation_key.is_some()
     || cargo.incarnation_key != incarnation
     || cargo.spec_key != expected.spec.key
+    || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
+      != expected.status
     || pending_phase(&status.actual)
   {
     return Err(conflict(
@@ -385,70 +388,89 @@ impl CargoDb {
   }
 
   pub(crate) async fn observe_runtime_status<G: Send + 'static>(
-    expected: &Cargo,
+    expected: Cargo,
     expected_incarnation: uuid::Uuid,
     expected_operation: Option<uuid::Uuid>,
-    actual: ObjPsStatusKind,
-    health: ObjPsHealthStatusKind,
+    observed: CargoReadinessObservation,
+    events: Vec<EventPartial>,
     keepalive: G,
-    pool: &Pool,
+    state: &SystemState,
   ) -> IoResult<bool> {
-    let expected = expected.clone();
+    let (actual, health) = observed.status();
     let actual = actual.to_string();
     let health = health.to_string();
-    run_query_owned(pool, keepalive, move |conn| {
-      transaction(conn, |conn| {
-        let identity = operation::lock_incarnation(conn, expected_incarnation)?;
-        if identity.deleted_at.is_some()
-          || identity.resource_kind != "Cargo"
-          || identity.resource_key != expected.spec.cargo_key
-          || identity.current_operation_key != expected_operation
-        {
-          return Ok(false);
-        }
-        let Some(cargo) = cargoes::table
-          .find(&expected.spec.cargo_key)
+    super::event::run_observation_owned(state, keepalive, events, move |conn| {
+      let identity = operation::lock_incarnation(conn, expected_incarnation)?;
+      if identity.deleted_at.is_some()
+        || identity.resource_kind != "Cargo"
+        || identity.resource_key != expected.spec.cargo_key
+        || identity.current_operation_key != expected_operation
+      {
+        return Ok(false);
+      }
+      let Some(cargo) = cargoes::table
+        .find(&expected.spec.cargo_key)
+        .for_update()
+        .first::<CargoDb>(conn)
+        .optional()?
+      else {
+        return Ok(false);
+      };
+      let status = object_process_statuses::table
+        .find(&cargo.status_key)
+        .for_update()
+        .first::<ObjPsStatusDb>(conn)?;
+      if let Some(key) = identity.current_operation_key
+        && operations::table
+          .find(key)
           .for_update()
-          .first::<CargoDb>(conn)
-          .optional()?
-        else {
-          return Ok(false);
-        };
-        let status = object_process_statuses::table
-          .find(&cargo.status_key)
-          .for_update()
-          .first::<ObjPsStatusDb>(conn)?;
-        if let Some(key) = identity.current_operation_key
-          && operations::table
-            .find(key)
-            .for_update()
-            .first::<OperationDb>(conn)?
-            .outcome
-            .is_none()
+          .first::<OperationDb>(conn)?
+          .outcome
+          .is_none()
+      {
+        return Ok(false);
+      }
+      if cargo.incarnation_key != expected_incarnation
+        || cargo.spec_key != expected.spec.key
+        || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
+          != expected.status
+        || pending_phase(&status.actual)
+        || pending_phase(&actual)
+        || (status.actual == actual && status.health == health)
+        || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn, true)?
+          != observed.slots
+      {
+        return Ok(false);
+      }
+      // Unchanged slots can retain an earlier creation revision. Check the
+      // exact accepted operation/spec pairs, not just UUID syntax or equality
+      // with today's desired spec.
+      if !observed.creation_specs.is_empty() {
+        let generations = operations::table
+          .filter(operations::key.eq_any(observed.creation_specs.keys()))
+          .filter(operations::resource_kind.eq("Cargo"))
+          .filter(operations::resource_key.eq(&cargo.key))
+          .filter(operations::incarnation_key.eq(expected_incarnation))
+          .select((operations::key, operations::spec_key))
+          .load::<(uuid::Uuid, uuid::Uuid)>(conn)?;
+        if generations.len() != observed.creation_specs.len()
+          || generations
+            .iter()
+            .any(|(op, spec)| observed.creation_specs.get(op) != Some(spec))
         {
           return Ok(false);
         }
-        if cargo.incarnation_key != expected_incarnation
-          || cargo.spec_key != expected.spec.key
-          || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
-            != expected.status
-          || pending_phase(&status.actual)
-          || pending_phase(&actual)
-          || (status.actual == actual && status.health == health)
-        {
-          return Ok(false);
-        }
-        write_status(
-          conn,
-          &status,
-          ObjPsStatusUpdate {
-            actual: Some(actual.clone()),
-            health: Some(health.clone()),
-            ..Default::default()
-          },
-        )?;
-        Ok(true)
-      })
+      }
+      write_status(
+        conn,
+        &status,
+        ObjPsStatusUpdate {
+          actual: Some(actual.clone()),
+          health: Some(health.clone()),
+          ..Default::default()
+        },
+      )?;
+      Ok(true)
     })
     .await
   }
@@ -538,6 +560,7 @@ mod tests {
     utils::tests::{TestSystem, gen_test_system},
     vars,
   };
+  use nanocl_stubs::system::ObjPsStatusKind;
   use nanocl_stubs::{
     cargo_spec::CargoSpec,
     process::{ProcessKind, ProcessPartial},
@@ -823,6 +846,131 @@ mod tests {
   }
 
   #[ntex::test]
+  async fn queued_secret_refresh_observes_completed_explicit_stop() {
+    let fixture = Fixture::new().await;
+    let key = &fixture.cargo.spec.cargo_key;
+    let state = &fixture.system.state;
+    let start = fixture.operation(fixture.cargo.spec.key, "start").await;
+    CargoDb::accept_operation(
+      &fixture.cargo,
+      None,
+      start.clone(),
+      (),
+      fixture.pool(),
+    )
+    .await
+    .unwrap();
+    fixture.finish(&start).await;
+    let captured = CargoDb::transform_read_by_pk(key, fixture.pool())
+      .await
+      .unwrap();
+    assert_eq!(captured.status.wanted, ObjPsStatusKind::Start);
+    let observed = OperationDb::current("Cargo", key, fixture.pool())
+      .await
+      .unwrap()
+      .map(|operation| operation.key);
+    assert_eq!(observed, Some(start.key));
+
+    // Poll admission on this thread before its spawned worker can run. Stop
+    // owns the lifecycle lock and the refresh has already queued behind it.
+    let mut stop = Box::pin(crate::tasks::cargo::stop_operation(key, state));
+    assert!(futures_util::poll!(stop.as_mut()).is_pending());
+    let mut refresh = Box::pin(crate::tasks::cargo::refresh_after(
+      &captured, observed, state,
+    ));
+    assert!(futures_util::poll!(refresh.as_mut()).is_pending());
+    let stop = stop.await.unwrap().unwrap();
+    assert!(refresh.await.unwrap().is_none());
+
+    let current = OperationDb::current("Cargo", key, fixture.pool())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(current.key, stop);
+    assert_eq!(current.outcome.as_deref(), Some("completed"));
+    let cargo = CargoDb::transform_read_by_pk(key, fixture.pool())
+      .await
+      .unwrap();
+    assert_eq!(cargo.status.wanted, ObjPsStatusKind::Stop);
+    assert_eq!(cargo.status.actual, ObjPsStatusKind::Stop);
+    let missing = DistributedMutexDb::get_lock("Cargo", key, fixture.pool())
+      .await
+      .unwrap_err();
+    assert_eq!(missing.inner.kind(), std::io::ErrorKind::NotFound);
+    fixture.cleanup().await;
+  }
+
+  #[ntex::test]
+  async fn queued_rotations_are_covered_only_by_a_later_completed_update() {
+    use crate::tasks::cargo::refresh_after;
+
+    let fixture = Fixture::new().await;
+    let key = &fixture.cargo.spec.cargo_key;
+    let state = &fixture.system.state;
+    let accept_update = async || {
+      let update = fixture.operation(fixture.cargo.spec.key, "update").await;
+      CargoDb::accept_operation(
+        &fixture.cargo,
+        None,
+        update,
+        (),
+        fixture.pool(),
+      )
+      .await
+      .unwrap()
+    };
+    let observe = async || {
+      OperationDb::current("Cargo", key, fixture.pool())
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let first = accept_update().await;
+    let before = Some(observe().await.key);
+    fixture.finish(&first.operation).await;
+
+    // Both events were observed before the next rollout's admission. Queue
+    // them behind its lifecycle lock, then commit that rollout successfully.
+    let guard = crate::utils::container::cargo::lifecycle_lock(key)
+      .lock_owned()
+      .await;
+    let mut older = Box::pin(refresh_after(&first.cargo, before, state));
+    let mut another = Box::pin(refresh_after(&first.cargo, before, state));
+    assert!(futures_util::poll!(older.as_mut()).is_pending());
+    assert!(futures_util::poll!(another.as_mut()).is_pending());
+    let next = accept_update().await;
+    let during = Some(observe().await.key);
+    assert_eq!(during, Some(next.operation.key));
+    fixture.finish(&next.operation).await;
+    drop(guard);
+    let (older, another) = futures::join!(older, another);
+    assert_eq!(older.unwrap(), during);
+    assert_eq!(another.unwrap(), during);
+    assert_eq!(observe().await.key, next.operation.key);
+
+    // A rotation observed during that rollout still needs its own admission.
+    // With no assigned replica the real executor fails, so its completion
+    // cannot cover a delayed rotation either.
+    let task = format!("Cargo@{key}");
+    let fresh = refresh_after(&next.cargo, during, state)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_ne!(fresh, next.operation.key);
+    state.inner.task_manager.wait_task(&task).await;
+    let failed = observe().await;
+    assert_eq!(failed.key, fresh);
+    assert_eq!(failed.outcome.as_deref(), Some("failed"));
+    let retry = refresh_after(&next.cargo, during, state)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_ne!(retry, failed.key);
+    state.inner.task_manager.wait_task(&task).await;
+    fixture.cleanup().await;
+  }
+
+  #[ntex::test]
   async fn cargo_stale_operations_cannot_mutate_successor_or_recreated_identity()
    {
     let mut fixture = Fixture::new().await;
@@ -842,6 +990,7 @@ mod tests {
         .await
         .unwrap();
     let replacement = fixture.replacement();
+    let captured = fixture.cargo.clone();
     let second = fixture.operation(replacement.key, "update").await;
     let accepted = CargoDb::accept_operation(
       &fixture.cargo,
@@ -908,6 +1057,18 @@ mod tests {
     assert_eq!(fixture.cargo.status.wanted, ObjPsStatusKind::Start);
     assert_eq!(fixture.cargo.status.actual, ObjPsStatusKind::Fail);
     assert_eq!(fixture.cargo.status.prev_actual, ObjPsStatusKind::Updating);
+    let stale = crate::tasks::cargo::refresh(&captured, &fixture.system.state)
+      .await
+      .unwrap_err();
+    assert_eq!(stale.status, ntex::http::StatusCode::CONFLICT);
+    assert_eq!(
+      OperationDb::current("Cargo", &second.resource_key, fixture.pool())
+        .await
+        .unwrap()
+        .unwrap()
+        .key,
+      second.key
+    );
     let deletion = fixture.operation(accepted.cargo.spec.key, "delete").await;
     CargoDb::accept_operation(
       &fixture.cargo,
@@ -957,6 +1118,17 @@ mod tests {
     assert_ne!(
       CargoDb::incarnation(&key, fixture.pool()).await.unwrap(),
       second.incarnation_key
+    );
+    let stale =
+      crate::tasks::cargo::refresh(&accepted.cargo, &fixture.system.state)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.status, ntex::http::StatusCode::CONFLICT);
+    assert!(
+      OperationDb::current("Cargo", &key, fixture.pool())
+        .await
+        .unwrap()
+        .is_none()
     );
     fixture.cleanup().await;
   }

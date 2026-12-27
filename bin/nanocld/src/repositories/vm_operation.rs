@@ -1,7 +1,7 @@
 use diesel::prelude::*;
 use nanocl_error::io::IoResult;
 use nanocl_stubs::{
-  system::{ObjPsHealthStatusKind, ObjPsStatusKind},
+  system::{EventPartial, ObjPsHealthStatusKind, ObjPsStatusKind},
   vm::Vm,
 };
 
@@ -14,10 +14,11 @@ use super::{
 use crate::{
   models::{
     AcceptedVmOperation, DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate,
-    OperationDb, Pool, SpecDb, VmDb,
+    OperationDb, Pool, SpecDb, SystemState, VmDb, VmObservationTarget,
+    VmRuntimeIdentity, VmRuntimeWatch,
   },
   schema::{
-    distributed_mutexes, object_process_statuses, operations,
+    distributed_mutexes, nodes, object_process_statuses, operations, processes,
     resource_incarnations, specs, vms,
   },
 };
@@ -133,6 +134,64 @@ where
   })
 }
 
+/// Lock the canonical name and every inspected ID. A present run needs a
+/// matching Process. Only a confirmed absence can survive deletion of a row.
+fn runtime_is_current(
+  conn: &mut PgConnection,
+  vm: &VmDb,
+  node: &str,
+  actual: &str,
+  runtime: &VmRuntimeIdentity,
+  watch: &VmRuntimeWatch,
+) -> TransactionResult<bool> {
+  // Health probes can change updated_at without changing the Docker run.
+  let (ids, expected_run) = match runtime {
+    VmRuntimeIdentity::Present { id, started_at } => (
+      vec![id],
+      serde_json::json!({"State": {"StartedAt": started_at, "Running": actual == "start"}}),
+    ),
+    VmRuntimeIdentity::Absent(missing) => {
+      (missing.keys().collect(), serde_json::json!({}))
+    }
+  };
+  let name = format!("{}.v", vm.key);
+  let owners = processes::table
+    .filter(processes::kind_key.eq(&vm.key))
+    .filter(processes::name.eq(&name))
+    .or_filter(processes::key.eq_any(ids))
+    .select((
+      processes::key,
+      processes::created_at,
+      processes::updated_at,
+      processes::node_name
+        .eq(node)
+        .and(processes::kind.eq("vm"))
+        .and(processes::kind_key.eq(&vm.key))
+        .and(processes::name.eq(&name))
+        .and(processes::data.contains(expected_run)),
+    ))
+    .for_update()
+    .load::<(String, chrono::NaiveDateTime, chrono::NaiveDateTime, bool)>(
+      conn,
+    )?;
+  if matches!(runtime, VmRuntimeIdentity::Present { .. }) && owners.is_empty() {
+    return Ok(false);
+  }
+  for (id, created, updated, owned) in owners {
+    let matches = match runtime {
+      VmRuntimeIdentity::Present { id: expected, .. } => &id == expected,
+      VmRuntimeIdentity::Absent(missing) => {
+        missing.get(&id) == Some(&(created, updated))
+      }
+    };
+    if !owned || !matches {
+      return Ok(false);
+    }
+  }
+  // The event consumer marks a new run before refreshing its Process.
+  Ok(watch.is_current(&vm.key))
+}
+
 impl VmDb {
   pub(crate) async fn accept_operation<G: Send + 'static>(
     expected: &Vm,
@@ -190,73 +249,131 @@ impl VmDb {
   }
 
   pub(crate) async fn observe_runtime_status<G: Send + 'static>(
-    expected: &Vm,
-    expected_incarnation: uuid::Uuid,
-    expected_operation: Option<uuid::Uuid>,
+    target: VmObservationTarget,
     actual: ObjPsStatusKind,
+    runtime: VmRuntimeIdentity,
+    events: Vec<EventPartial>,
     keepalive: G,
-    pool: &Pool,
+    state: &SystemState,
   ) -> IoResult<bool> {
-    let expected = expected.clone();
+    let VmObservationTarget {
+      vm: expected,
+      incarnation: expected_incarnation,
+      operation: expected_operation,
+      watch,
+    } = target;
     let actual = actual.to_string();
-    run_query_owned(pool, keepalive, move |conn| {
-      transaction(conn, |conn| {
-        let identity = operation::lock_incarnation(conn, expected_incarnation)?;
-        if identity.deleted_at.is_some()
-          || identity.resource_kind != "Vm"
-          || identity.resource_key != expected.spec.vm_key
-          || identity.current_operation_key != expected_operation
-        {
-          return Ok(false);
-        }
-        let Some(vm) = vms::table
-          .find(&expected.spec.vm_key)
+    let node = state.inner.config.hostname.clone();
+    super::event::run_observation_owned(state, keepalive, events, move |conn| {
+      let identity = operation::lock_incarnation(conn, expected_incarnation)?;
+      if identity.deleted_at.is_some()
+        || identity.resource_kind != "Vm"
+        || identity.resource_key != expected.spec.vm_key
+        || identity.current_operation_key != expected_operation
+      {
+        return Ok(false);
+      }
+      let Some(vm) = vms::table
+        .find(&expected.spec.vm_key)
+        .for_update()
+        .first::<VmDb>(conn)
+        .optional()?
+      else {
+        return Ok(false);
+      };
+      let status = object_process_statuses::table
+        .find(&vm.status_key)
+        .for_update()
+        .first::<ObjPsStatusDb>(conn)?;
+      if let Some(key) = identity.current_operation_key
+        && operations::table
+          .find(key)
           .for_update()
-          .first::<VmDb>(conn)
-          .optional()?
-        else {
-          return Ok(false);
-        };
-        let status = object_process_statuses::table
-          .find(&vm.status_key)
-          .for_update()
-          .first::<ObjPsStatusDb>(conn)?;
-        if let Some(key) = identity.current_operation_key
-          && operations::table
-            .find(key)
-            .for_update()
-            .first::<OperationDb>(conn)?
-            .outcome
-            .is_none()
-        {
+          .first::<OperationDb>(conn)?
+          .outcome
+          .is_none()
+      {
+        return Ok(false);
+      }
+      if vm.incarnation_key != expected_incarnation
+        || vm.spec_key != expected.spec.key
+        || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
+          != expected.status
+        || status.actual == actual
+      {
+        return Ok(false);
+      }
+      // A VM predating operation tracking has no durable placement. If the
+      // runtime disappeared during observation, only the sole registered node
+      // can establish absence. Recheck that assumption at commit.
+      if expected_operation.is_none()
+        && matches!(runtime, VmRuntimeIdentity::Absent(_))
+      {
+        let registered = nodes::table
+          .select(nodes::name)
+          .limit(2)
+          .load::<String>(conn)?;
+        if registered.as_slice() != std::slice::from_ref(&node) {
           return Ok(false);
         }
-        if vm.incarnation_key != expected_incarnation
-          || vm.spec_key != expected.spec.key
-          || nanocl_stubs::system::ObjPsStatus::try_from(status.clone())?
-            != expected.status
-          || status.actual == actual
-        {
-          return Ok(false);
-        }
-        diesel::update(object_process_statuses::table.find(&vm.status_key))
-          .set(ObjPsStatusUpdate {
-            actual: Some(actual.clone()),
-            prev_actual: Some(status.actual),
-            ..Default::default()
-          })
-          .execute(conn)?;
-        Ok(true)
-      })
+      }
+      if !runtime_is_current(conn, &vm, &node, &actual, &runtime, &watch)? {
+        return Ok(false);
+      }
+      diesel::update(object_process_statuses::table.find(&vm.status_key))
+        .set(ObjPsStatusUpdate {
+          actual: Some(actual.clone()),
+          prev_actual: Some(status.actual),
+          ..Default::default()
+        })
+        .execute(conn)?;
+      Ok(true)
     })
     .await
   }
 
+  #[cfg(test)]
   pub(crate) async fn finish_operation<G: Send + 'static>(
     operation: &OperationDb,
     actual: ObjPsStatusKind,
     outcome: &str,
     diagnostic: serde_json::Value,
+    keepalive: G,
+    pool: &Pool,
+  ) -> IoResult<bool> {
+    Self::finish_on_current(
+      operation, actual, outcome, diagnostic, None, keepalive, pool,
+    )
+    .await
+  }
+
+  pub(crate) async fn finish_recovery<G: Send + 'static>(
+    operation: &OperationDb,
+    actual: ObjPsStatusKind,
+    diagnostic: serde_json::Value,
+    runtime: VmRuntimeIdentity,
+    watch: VmRuntimeWatch,
+    keepalive: G,
+    pool: &Pool,
+  ) -> IoResult<bool> {
+    Self::finish_on_current(
+      operation,
+      actual,
+      "interrupted",
+      diagnostic,
+      Some((runtime, watch)),
+      keepalive,
+      pool,
+    )
+    .await
+  }
+
+  async fn finish_on_current<G: Send + 'static>(
+    operation: &OperationDb,
+    actual: ObjPsStatusKind,
+    outcome: &str,
+    diagnostic: serde_json::Value,
+    observed: Option<(VmRuntimeIdentity, VmRuntimeWatch)>,
     keepalive: G,
     pool: &Pool,
   ) -> IoResult<bool> {
@@ -293,6 +410,18 @@ impl VmDb {
           .find(&vm.status_key)
           .for_update()
           .first::<ObjPsStatusDb>(conn)?;
+        if let Some((runtime, watch)) = &observed
+          && !runtime_is_current(
+            conn,
+            &vm,
+            &operation.node_name,
+            &actual,
+            runtime,
+            watch,
+          )?
+        {
+          return Ok(false);
+        }
         diesel::update(object_process_statuses::table.find(&vm.status_key))
           .set(ObjPsStatusUpdate {
             wanted: Some(actual.clone()),
@@ -937,12 +1066,18 @@ mod tests {
     .unwrap();
     assert!(
       !VmDb::observe_runtime_status(
-        &snapshot,
-        fixture.incarnation,
-        Some(first.key),
+        VmObservationTarget {
+          vm: snapshot.clone(),
+          incarnation: fixture.incarnation,
+          operation: Some(first.key),
+          watch: utils::container::vm::lifecycle_lock(&snapshot.spec.vm_key)
+            .watch_runtime(),
+        },
         ObjPsStatusKind::Fail,
+        VmRuntimeIdentity::Absent(Default::default()),
+        Vec::new(),
         (),
-        fixture.pool()
+        &fixture.system.state
       )
       .await
       .unwrap()
@@ -959,24 +1094,39 @@ mod tests {
     );
     assert!(
       !VmDb::observe_runtime_status(
-        &snapshot,
-        fixture.incarnation,
-        Some(first.key),
+        VmObservationTarget {
+          vm: snapshot.clone(),
+          incarnation: fixture.incarnation,
+          operation: Some(first.key),
+          watch: utils::container::vm::lifecycle_lock(&snapshot.spec.vm_key)
+            .watch_runtime(),
+        },
         ObjPsStatusKind::Fail,
+        VmRuntimeIdentity::Absent(Default::default()),
+        Vec::new(),
         (),
-        fixture.pool()
+        &fixture.system.state
       )
       .await
       .unwrap()
     );
     assert!(
-      VmDb::observe_runtime_status(
-        &current,
-        fixture.incarnation,
-        Some(successor.key),
+      !VmDb::observe_runtime_status(
+        VmObservationTarget {
+          vm: current.clone(),
+          incarnation: fixture.incarnation,
+          operation: Some(successor.key),
+          watch: utils::container::vm::lifecycle_lock(&current.spec.vm_key)
+            .watch_runtime(),
+        },
         ObjPsStatusKind::Start,
+        VmRuntimeIdentity::Present {
+          id: "running-without-process-row".into(),
+          started_at: "2026-01-01T00:00:01Z".into(),
+        },
+        Vec::new(),
         (),
-        fixture.pool()
+        &fixture.system.state
       )
       .await
       .unwrap()
@@ -1209,12 +1359,20 @@ mod tests {
     );
     assert!(
       !VmDb::observe_runtime_status(
-        &before_delete,
-        fixture.incarnation,
-        Some(deletion.key),
+        VmObservationTarget {
+          vm: before_delete.clone(),
+          incarnation: fixture.incarnation,
+          operation: Some(deletion.key),
+          watch: utils::container::vm::lifecycle_lock(
+            &before_delete.spec.vm_key
+          )
+          .watch_runtime(),
+        },
         ObjPsStatusKind::Fail,
+        VmRuntimeIdentity::Absent(Default::default()),
+        Vec::new(),
         (),
-        fixture.pool()
+        &fixture.system.state
       )
       .await
       .unwrap()

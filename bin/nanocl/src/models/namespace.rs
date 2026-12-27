@@ -2,7 +2,7 @@ use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
-use nanocld_client::stubs::namespace::NamespaceSummary;
+use nanocl_stubs::namespace::NamespaceSummary;
 
 use super::{GenericInspectOpts, GenericListOpts, GenericRemoveOpts};
 

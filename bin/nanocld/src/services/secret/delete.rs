@@ -25,6 +25,6 @@ pub async fn delete_secret(
   _request_state: (),
   path: web::types::Path<(String, String)>,
 ) -> HttpResult<web::HttpResponse> {
-  SecretDb::del_obj_by_pk(&path.1, &(), &state).await?;
+  SecretDb::del_obj_by_pk(&path.1, &(), state).await?;
   Ok(web::HttpResponse::Accepted().into())
 }

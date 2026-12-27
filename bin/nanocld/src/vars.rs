@@ -13,6 +13,8 @@ pub const COMMIT_ID: &str = env!("GIT_HASH");
 /// * stable
 /// * nightly
 pub const CHANNEL: &str = env!("CHANNEL");
+/// Daemon socket shared with members of the nanocl group.
+pub const DEFAULT_SOCKET: &str = "/run/nanocl/nanocl.sock";
 /// Controller
 pub const CONTROLLER_NAME: &str = "nanocl.io/core";
 /// Select the VM runtime from the daemon's existing release channel.

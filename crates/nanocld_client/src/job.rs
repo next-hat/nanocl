@@ -349,7 +349,7 @@ mod tests {
     query: web::types::Query<JobDeleteQuery>,
   ) -> web::HttpResponse {
     request
-      .app_state::<Arc<Mutex<Vec<String>>>>()
+      .app_value::<Arc<Mutex<Vec<String>>>>()
       .unwrap()
       .lock()
       .unwrap()
@@ -371,7 +371,7 @@ mod tests {
     let server = web::test::server(async move |_| {
       web::App::new()
         .with_config(
-          web::WebAppConfig::new().set_state(server_requests.clone()),
+          web::WebAppConfig::new().set_value(server_requests.clone()),
         )
         .service(
           web::resource(format!(

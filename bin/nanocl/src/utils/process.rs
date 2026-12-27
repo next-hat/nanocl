@@ -583,7 +583,7 @@ mod tests {
     );
     web::HttpResponse::Ok()
       .content_type("application/vdn.nanocl.raw-stream")
-      .body(request.app_state::<String>().unwrap().clone())
+      .body(request.app_value::<String>().unwrap().clone())
   }
 
   async fn deletion_wait(
@@ -596,7 +596,7 @@ mod tests {
       .collect::<String>();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(body.clone()))
+        .with_config(web::WebAppConfig::new().set_value(body.clone()))
         .service(
           web::resource(format!("/v{NANOCLD_DEFAULT_VERSION}/events/watch"))
             .route(web::post().to(serve_deletion_events)),

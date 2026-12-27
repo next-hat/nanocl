@@ -159,6 +159,24 @@ impl Store {
     }
   }
 
+  pub(crate) async fn has_rule(&self, name: &str) -> IoResult<bool> {
+    for kind in [NginxRuleKind::Site, NginxRuleKind::Stream] {
+      if tokio::fs::try_exists(self.gen_path(name, &kind).0).await? {
+        return Ok(true);
+      }
+    }
+    Ok(false)
+  }
+
+  pub(crate) async fn read_site(&self, name: &str) -> IoResult<Option<String>> {
+    let (path, _) = self.gen_path(name, &NginxRuleKind::Site);
+    match tokio::fs::read_to_string(path).await {
+      Ok(site) => Ok(Some(site)),
+      Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+      Err(err) => Err(err.into()),
+    }
+  }
+
   pub async fn replace_rule(
     &self,
     name: &str,

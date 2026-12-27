@@ -1,8 +1,5 @@
-use std::{
-  os::unix::prelude::PermissionsExt, path::Path, process::Stdio, time::Duration,
-};
+use std::{process::Stdio, time::Duration};
 
-use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use ntex::rt;
 use tokio::{
   fs,
@@ -19,90 +16,6 @@ use crate::{
   repositories::generic::RepositoryDelBy,
   utils,
 };
-
-async fn maybe_set_uds_perm() -> bool {
-  let mut perms = match fs::metadata("/run/nanocl/nanocl.sock").await {
-    Ok(metadata) => metadata.permissions(),
-    Err(err) => {
-      // The watcher can receive events before the daemon creates the socket.
-      if err.kind() != std::io::ErrorKind::NotFound {
-        log::warn!("boot::set_uds_perm: /run/nanocl/nanocl.sock {err}");
-      }
-      return false;
-    }
-  };
-  let perms_mode = perms.mode();
-  log::debug!(
-    "boot::set_uds_perm: /run/nanocl/nanocl.sock current permissions: {:o}",
-    perms_mode
-  );
-  perms.set_mode(0o770);
-  if let Err(err) =
-    fs::set_permissions("/run/nanocl/nanocl.sock", perms.clone()).await
-  {
-    log::warn!("boot::set_uds_perm: /run/nanocl/nanocl.sock {err}");
-    return false;
-  }
-  log::debug!(
-    "boot::set_uds_perm: /run/nanocl/nanocl.sock permission set: {:o}",
-    perms.mode()
-  );
-  true
-}
-
-/// Create a new thread and watch for change in the run directory
-/// and set the permission of the unix socket
-/// Then close the thread
-///
-fn set_uds_perm() {
-  log::debug!("boot::set_uds_perm: start thread");
-  rt::Arbiter::new().handle().spawn(async move {
-    let path = Path::new("/run/nanocl");
-    if !path.exists() {
-      log::warn!("boot::set_uds_perm: /run/nanocl not found");
-      return;
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    // Automatically select the best implementation for your platform.
-    // You can also access each implementation directly e.g. INotifyWatcher.
-    let mut watcher = match RecommendedWatcher::new(tx, Config::default()) {
-      Ok(watcher) => watcher,
-      Err(e) => {
-        log::warn!("boot::set_uds_perm: {e}");
-        return;
-      }
-    };
-    // Add a path to be watched. All files and directories at that path and
-    // below will be monitored for changes.
-    if let Err(err) = watcher.watch(path, RecursiveMode::Recursive) {
-      log::warn!("boot::set_uds_perm: watcher {err}");
-      return;
-    }
-    log::debug!("boot::set_uds_perm: watching /run/nanocl");
-
-    for res in rx {
-      match res {
-        Ok(event) => {
-          if event.kind.is_modify()
-            || event.kind.is_create()
-            || event.kind.is_access()
-            || event.kind.is_other()
-          {
-            log::debug!("boot::set_uds_perm: /run/nanocl change detected",);
-            if maybe_set_uds_perm().await {
-              break;
-            }
-          }
-        }
-        Err(err) => {
-          log::warn!("boot::set_uds_perm: watcher {err}");
-          break;
-        }
-      }
-    }
-    log::debug!("boot::set_uds_perm: stop thread");
-  });
-}
 
 /// Create a new thread and spawn and manage a crond instance to run cron jobs
 ///
@@ -184,7 +97,7 @@ fn spawn_distributed_mutexes_gc(state: &SystemState) {
       if let Err(err) = DistributedMutexDb::del_by(&filter, &pool).await {
         log::warn!("boot::spawn_distributed_mutexes_gc: {err}");
       }
-      ntex::time::sleep(Duration::from_secs(1)).await;
+      tokio::time::sleep(Duration::from_secs(1)).await;
     }
   });
 }
@@ -214,7 +127,7 @@ pub fn docker_healthcheck(state: &SystemState) {
         );
         error.print_and_exit();
       }
-      ntex::time::sleep(std::time::Duration::from_secs(5)).await;
+      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
   });
 }
@@ -247,7 +160,6 @@ fn deferred_crond_start(
 pub async fn init(
   conf: &DaemonConfig,
 ) -> IoResult<(SystemState, impl FnOnce())> {
-  set_uds_perm();
   ensure_state_dir(&conf.state_dir).await?;
   let system_state = SystemState::new(conf).await?;
   let start_crond = deferred_crond_start(
@@ -260,23 +172,17 @@ pub async fn init(
   utils::container::network::reconcile_networks(&system_state).await?;
   utils::system::register_namespace("global", &system_state).await?;
   utils::system::register_namespace("system", &system_state).await?;
-  let system_ptr = system_state.clone();
   let recovery_state = system_state.clone();
+  let (initial, inventory) = tokio::sync::oneshot::channel();
   rt::spawn(async move {
-    let fut = async move {
-      utils::system::sync_processes(&system_ptr).await?;
-      Ok::<_, IoError>(())
-    };
-    if let Err(err) = fut.await {
-      log::warn!("boot::init: {err}");
-    }
+    let result = utils::system::sync_processes(&recovery_state).await;
     // Recovery also retries when the initial runtime inventory was unavailable.
     utils::container::vm::recovery::spawn(&recovery_state);
     utils::container::cargo::recovery::spawn(&recovery_state);
     utils::container::job::spawn_reconciliation(&recovery_state);
-    Ok::<_, IoError>(())
+    let _ = initial.send(result);
   });
-  super::docker_event::analyze(&system_state);
+  super::docker_event::analyze(&system_state, inventory);
   super::metric::spawn(&system_state);
   Ok((system_state, start_crond))
 }

@@ -287,6 +287,38 @@ where
 }
 
 impl CargoReplicaDb {
+  pub(super) fn runtime_slots_on_conn(
+    key: &str,
+    conn: &mut PgConnection,
+    for_update: bool,
+  ) -> QueryResult<Vec<(Self, CargoReplicaProcessDb)>> {
+    let slots = cargo_replicas::table
+      .inner_join(cargo_replica_processes::table)
+      .filter(cargo_replicas::cargo_key.eq(key))
+      .order((cargo_replicas::ordinal, cargo_replica_processes::key));
+    if for_update {
+      // Hold assignments and attachments through the status write. A
+      // Process delete must serialize its ON DELETE SET NULL with this check.
+      slots.for_update().load(conn)
+    } else {
+      slots.load(conn)
+    }
+  }
+
+  pub(crate) async fn runtime_slots(
+    key: &str,
+    pool: &Pool,
+  ) -> IoResult<Vec<(Self, CargoReplicaProcessDb)>> {
+    let key = key.to_owned();
+    super::operation::run_query_owned(pool, (), move |conn| {
+      Ok(
+        Self::runtime_slots_on_conn(&key, conn, false)
+          .map_err(Self::map_err)?,
+      )
+    })
+    .await
+  }
+
   pub(crate) async fn reconcile_assignments_owned<G: Send + 'static>(
     cargo_key: &str,
     selection: &SelectionPlan,
