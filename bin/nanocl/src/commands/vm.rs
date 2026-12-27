@@ -133,7 +133,7 @@ pub async fn exec_vm_create(
     load_cloud_init_user_data(options.cloud_init_user_data.as_deref())?
       .map(VmCloudInitUserData::Raw);
   let vm = client.create_vm(&vm, options.namespace.as_deref()).await?;
-  println!("{}", &vm.spec.vm_key);
+  println!("{}", vm.spec.vm_key);
   Ok(())
 }
 

@@ -130,7 +130,7 @@ impl ObjCreate for ResourceDb {
       Ok(_) => {
         return Err(HttpError::conflict(format!(
           "Resource {} already exists",
-          &obj.name
+          obj.name
         )));
       }
       Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => (),

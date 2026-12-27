@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use nanocld_client::stubs::process::ProcessLogQuery;
+use nanocl_stubs::process::ProcessLogQuery;
 use serde::{Deserialize, Serialize};
 
 mod backup;

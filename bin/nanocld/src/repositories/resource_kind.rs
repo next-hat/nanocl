@@ -122,7 +122,7 @@ impl ResourceKindDb {
     {
       return Err(HttpError::conflict(format!(
         "Version {} of {} already exists",
-        &item.version, &item.name
+        item.version, item.name
       )));
     }
     let kind_version: SpecDb = item.try_into()?;

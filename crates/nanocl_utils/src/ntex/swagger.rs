@@ -27,7 +27,7 @@ impl<'a> SwaggerConfig<'a> {
 
 async fn get_specs(req: web::HttpRequest) -> HttpResult<web::HttpResponse> {
   let openapi_conf =
-    req.app_state::<SwaggerConfig<'static>>().ok_or_else(|| {
+    req.app_value::<SwaggerConfig<'static>>().ok_or_else(|| {
       HttpError::internal_server_error("Swagger is not configured")
     })?;
   let spec = openapi_conf.definition.to_json().map_err(|err| {
@@ -47,7 +47,7 @@ async fn get_swagger(
   req: web::HttpRequest,
 ) -> HttpResult<web::HttpResponse> {
   let openapi_conf =
-    req.app_state::<SwaggerConfig<'static>>().ok_or_else(|| {
+    req.app_value::<SwaggerConfig<'static>>().ok_or_else(|| {
       HttpError::internal_server_error("Swagger is not configured")
     })?;
   match utoipa_swagger_ui::serve(&tail, openapi_conf.config.clone())

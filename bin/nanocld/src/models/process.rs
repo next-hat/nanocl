@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -6,9 +8,39 @@ use nanocl_stubs::process::{Process, ProcessKind, ProcessPartial};
 
 use crate::schema::processes;
 
+/// A conditional write may lose to a different snapshot of the same ID.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProcessObservationUpdate {
+  /// VM events can still request guarded verification without a row.
+  Missing,
+  /// No material difference from the snapshot taken before inspection.
+  MatchesSnapshot,
+  Stored,
+  Superseded,
+}
+
+/// Hints for one local scan. A mismatch schedules a guarded recheck. These
+/// observations alone never authorize a workload status write.
+#[derive(Default)]
+pub(crate) struct RuntimeInventory {
+  /// Check unwritten snapshots together after Docker inspection.
+  pub(crate) unwritten: HashMap<String, ProcessDb>,
+  pub(crate) cargo_ready: HashMap<String, bool>,
+  pub(crate) vm_running: HashMap<String, Option<bool>>,
+  pub(crate) changed: bool,
+  pub(crate) failure: Option<IoError>,
+}
+
 /// Represents a process (job, cargo, vm) in the database
 #[derive(
-  Clone, Queryable, Identifiable, Insertable, Selectable, Serialize, Deserialize,
+  Clone,
+  PartialEq,
+  Queryable,
+  Identifiable,
+  Insertable,
+  Selectable,
+  Serialize,
+  Deserialize,
 )]
 #[diesel(primary_key(key))]
 #[diesel(table_name = processes)]

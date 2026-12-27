@@ -87,7 +87,7 @@ async fn exec_cargo_create(
   let item = client
     .create_cargo(&cargo, opts.namespace.as_deref())
     .await?;
-  println!("{}", &item.spec.cargo_key);
+  println!("{}", item.spec.cargo_key);
   Ok(())
 }
 

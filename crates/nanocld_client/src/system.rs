@@ -3,7 +3,10 @@ use ntex::channel::mpsc::Receiver;
 use nanocl_error::http::HttpResult;
 use nanocl_error::http_client::HttpClientResult;
 
-use nanocl_stubs::system::{BinaryInfo, Event, EventCondition, HostInfo};
+use nanocl_stubs::{
+  generic::{GenericClause, GenericFilter},
+  system::{BinaryInfo, Event, EventCondition, HostInfo},
+};
 
 use super::http_client::NanocldClient;
 
@@ -21,6 +24,27 @@ impl NanocldClient {
   pub async fn get_version(&self) -> HttpClientResult<BinaryInfo> {
     let res = self.send_get("/version", None::<String>).await?;
     Self::res_json(res).await
+  }
+
+  /// Read the latest completed inventory notification. A container-specific
+  /// Docker update has a related workload and must not hide this marker.
+  pub async fn latest_process_inventory_sync(
+    &self,
+  ) -> HttpClientResult<Option<Event>> {
+    let filter = GenericFilter::new()
+      .r#where("kind", GenericClause::Eq("normal".into()))
+      .r#where("action", GenericClause::Eq("update".into()))
+      .r#where("reason", GenericClause::Eq("state_sync".into()))
+      .r#where(
+        "actor",
+        GenericClause::Contains(serde_json::json!({"Kind":"Process"})),
+      )
+      .r#where("related", GenericClause::IsNull)
+      .limit(1);
+    let query = Self::convert_query(Some(&filter))?;
+    let res = self.send_get("/events", Some(query)).await?;
+    let events = Self::res_json::<Vec<Event>>(res).await?;
+    Ok(events.into_iter().find(Event::is_process_inventory_sync))
   }
 
   /// Stream daemon events until all requested stop conditions have matched.
@@ -93,6 +117,50 @@ mod tests {
     .expect("Failed to create a nanocl client");
     let version = client.get_version().await;
     assert!(version.is_ok());
+  }
+
+  #[ntex::test]
+  async fn inventory_lookup_excludes_container_specific_updates() {
+    use nanocl_stubs::generic::GenericListQuery;
+    use ntex::{http::StatusCode, web::types::Query};
+    use serde_json::json;
+
+    let (client, requests, _server) =
+      crate::process::receipt_test::client_with_body(
+        StatusCode::OK,
+        None,
+        None,
+        Some(json!([])),
+      );
+    assert!(
+      client
+        .latest_process_inventory_sync()
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "GET");
+    assert!(request.path.ends_with("/events"));
+    let query = Query::<GenericListQuery>::from_query(&request.query)
+      .unwrap()
+      .into_inner();
+    let filter = GenericFilter::try_from(query).unwrap();
+    assert_eq!(
+      serde_json::to_value(filter).unwrap(),
+      json!({
+        "limit": 1,
+        "where": {
+          "kind": {"eq": "normal"},
+          "action": {"eq": "update"},
+          "reason": {"eq": "state_sync"},
+          "actor": {"contains": {"Kind": "Process"}},
+          "related": "is-null"
+        }
+      })
+    );
   }
 
   #[ntex::test]

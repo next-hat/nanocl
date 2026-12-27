@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tabled::Tabled;
 
-use nanocld_client::stubs::system::SslConfig;
+use nanocl_stubs::system::SslConfig;
 
 /// `nanocl context` available arguments
 #[derive(Parser)]

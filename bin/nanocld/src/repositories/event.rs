@@ -2,16 +2,68 @@ use std::collections::HashMap;
 
 use diesel::prelude::*;
 
-use nanocl_error::io::IoResult;
-use nanocl_stubs::system::Event;
+use nanocl_error::io::{IoError, IoResult};
+use nanocl_stubs::system::{Event, EventPartial};
 
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
-  models::{ColumnType, EventDb},
+  models::{ColumnType, EventDb, SystemState},
   schema::events,
 };
 
-use super::generic::*;
+use super::{
+  generic::*,
+  operation::{TransactionResult, run_query_owned, transaction},
+};
+
+/// Record the observed transition and its lifecycle events together. A failed
+/// insert leaves the old status eligible for the next scan. Publish to the
+/// local event loop only once, outside the retryable transaction, while the
+/// database worker still owns the lifecycle guard.
+pub(super) async fn run_observation_owned<G, F>(
+  state: &SystemState,
+  keepalive: G,
+  events: Vec<EventPartial>,
+  mut write: F,
+) -> IoResult<bool>
+where
+  G: Send + 'static,
+  F: FnMut(&mut PgConnection) -> TransactionResult<bool> + Send + 'static,
+{
+  let sender = state.inner.event_emitter.clone();
+  let rows = events
+    .into_iter()
+    .map(EventDb::try_from)
+    .collect::<IoResult<Vec<_>>>()?;
+  run_query_owned(&state.inner.pool, keepalive, move |conn| {
+    let changed = transaction(conn, |conn| {
+      if !write(conn)? {
+        return Ok(false);
+      }
+      if !rows.is_empty() {
+        if sender.is_closed() {
+          return Err(
+            IoError::interrupted("Runtime observation", "Event emitter closed")
+              .into(),
+          );
+        }
+        diesel::insert_into(events::table)
+          .values(&rows)
+          .execute(conn)?;
+      }
+      Ok(true)
+    })?;
+    if changed {
+      for row in rows {
+        sender.unbounded_send(row.try_into()?).map_err(|err| {
+          IoError::interrupted("Event Emitter", &err.to_string())
+        })?;
+      }
+    }
+    Ok(changed)
+  })
+  .await
+}
 
 impl RepositoryBase for EventDb {
   fn get_columns<'a>() -> HashMap<&'a str, (ColumnType, &'a str)> {
