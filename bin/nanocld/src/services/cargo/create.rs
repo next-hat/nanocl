@@ -48,7 +48,7 @@ pub async fn create_cargo(
   let namespace = utils::key::resolve_nsp(&qs.namespace);
   let obj =
     prepare_create_input(namespace, path.into_inner(), payload.into_inner())?;
-  let cargo = CargoDb::create_obj(&obj, &state).await?;
+  let cargo = CargoDb::create_obj(&obj, state).await?;
   Ok(web::HttpResponse::Created().json(&cargo))
 }
 

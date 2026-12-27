@@ -298,8 +298,8 @@ A desired replica is ready only when:
 
 - its exact essential application set is present and running;
 - every essential application with an enabled Docker healthcheck is healthy;
-- it has exactly one running sandbox when the Cargo is not in host mode; and
-- it has no sandbox when the Cargo is in host mode.
+- it has exactly one running sandbox for multiple applications outside host
+  mode, and no sandbox for a single application or host mode.
 
 A Docker healthcheck with `Test: ["NONE"]` is disabled. Applications without
 an enabled healthcheck are ready when running. Nonessential applications do
@@ -317,6 +317,152 @@ owns promotion and rollback so out-of-order Docker events cannot promote an
 incomplete candidate. Aggregate observations are fenced by the current
 incarnation, revision, operation pointer, and exact mapped container IDs.
 
+Startup, Docker event stream reconnection, and the five-minute inventory
+refresh also check aggregate readiness. The daemon checks even unchanged
+Process rows because a previous scan may have recorded the exit or health
+change without updating the Cargo. A possible mismatch triggers a fresh
+check of the required serving slots under the Cargo lifecycle lock. A
+confirmed exit, unhealthy application, or missing required slot changes a
+Cargo that still wants `Start` to `Fail`/`Unhealthy`, even if the previous
+observation was `Stop`. An explicit stop remains stopped.
+Docker can report `Running=true` between automatic restart attempts.
+A required container with matching `restarting` status and restart flags
+is unavailable during that interval. Contradictory flags leave readiness
+unconfirmed. When all required slots recover, the
+aggregate returns to `Start`/`Healthy`. A confirmed local failure disproves
+readiness even if a sibling's health sample is missing or its inspection
+fails. A cached failure tells the daemon which slot to inspect first. Once
+a guarded inspection confirms that failure, the daemon can skip the remaining
+inspections. It still checks the generation and all slot assignments before
+writing. Unknown readiness alone never establishes failure or recovery.
+Inventory only confirms recovery when it can inspect the entire serving set
+locally. A Docker event for a mapped container can still use persisted
+observations for siblings assigned elsewhere. A detached sibling cannot
+prove recovery or mask a confirmed local failure. The daemon checks all
+Process rows for this Cargo, including rows beyond the default API page.
+
+A lifecycle request can reserve mutation admission while a readiness
+check finishes. Local requests wait up to 15 seconds. Delegated requests
+include the operation lookup in those 15 seconds so the node can return
+HTTP 504 before the client's 20-second deadline. An admission timeout
+releases the reservation without starting a worker. An admitted worker
+continues if the client disconnects. A competing mutation still gets
+HTTP 409. Secret refresh queues behind earlier mutations so it can observe
+an explicit stop. Once it holds admission, it waits up to 30 seconds for
+the observation and reports a refresh error if the wait expires.
+Inventory skips busy Cargoes and checks again on a later pass.
+
+Docker events for a busy Cargo share one waiting readiness check. The
+daemon keeps distinct container IDs and records whether a removal needs
+checking. Once it acquires the guard, it validates those IDs against the
+current serving slots and checks live readiness. A removal still gets a
+check if every queued ID has detached. Events that arrive during that check
+share one follow-up, so a burst cannot queue a task per event ahead of the
+next mutation.
+
+If the daemon cannot read the operation, Cargo or slot assignments, it
+keeps the whole batch for the next event or inventory pass. Each retry
+checks the operation and any known incarnation, specification and status
+timestamp before reusing the IDs. A lookup failure never selects one
+candidate at the expense of another. Only a current local attachment can
+serve as a recovery trigger.
+
+If Process cleanup fails, the removed container can remain attached to
+its slot. A failed or inconclusive removal check keeps a request to check
+again even if inventory has no sample for that ID. A change to a known
+operation or status version invalidates the saved request. If the first
+operation lookup failed, the request has no owner to compare. It can
+trigger a fresh check of a completed successor even without an inventory
+mismatch. If the operation is still pending when the lookup succeeds, the
+daemon saves the request against that operation. Completion or recovery
+tries the check after releasing the lifecycle lock. A busy lock leaves it
+for the next event or scan. No retry reuses an earlier readiness result.
+
+A duplicate healthy event or a repeated failure of the triggering container
+can skip extra sibling inspections. If the Process changes while Docker is
+answering, the handler reads the row and inspects the container again.
+After a second conflict a mapped event uses the same guarded check as a
+queued event, including fresh local inspections.
+If Docker missed a sibling exit, that shortcut can leave readiness stale
+until the next successful startup, reconnect or five-minute scan. Inventory
+uses the current scan even when no Process row changed.
+
+The daemon records the aggregate change and its lifecycle events in one
+transaction. If the event insert fails, the next scan can retry the change.
+After a successful slot lookup, the daemon can keep one mapped trigger ID
+per Cargo in memory across incomplete assignments, inconclusive removal
+evidence, unknown readiness or a persistence error. While the aggregate
+remains unhealthy, the daemon keeps the trigger if a sibling is unready or
+the triggering container is waiting for its first successful health check.
+Either can recover without another event. A retry requires the same
+incarnation, specification, operation and status timestamp. The ID must be
+attached to a required local slot. The daemon validates the complete mapping
+and checks readiness again.
+The local event loop receives the events only after commit.
+
+An unchanged scan leaves Process rows and timestamps alone. Probe timestamps
+and repeated copies of the same result in Docker's health log alone do not
+trigger a write or an inventory notification. A first result, a changed exit
+code or output, and changes to health or network settings still refresh the
+Process. Docker can also report a temporary change to the active exec IDs
+while a probe runs. This is a separate change to the Process snapshot.
+
+Before reconciling status, inventory checks the Cargo and VM rows it did
+not write in one batch. A concurrent change can leave a stored row out of
+date even when Docker matches the original snapshot. Inventory inspects
+that ID once more if the assignment is still the same. A conflict on
+the retry leaves the competing write intact for a later scan.
+
+A Docker event can also record a changed address without changing workload
+readiness. The daemon coalesces material Cargo and VM Process changes, including
+removals, into one inventory notification at the next scan. This lets ncproxy
+and ncdns pick up changes that are already present in the database. Adding,
+changing or deleting a Docker network snapshot also requests this notification.
+Even when no Process changes, ncdns can resolve a new gateway and ncproxy
+can withdraw listeners for a deleted network. Identical inspections and
+repeated deletions stay silent, including a stale Job cleanup that finds
+no remaining rows. If the notification fails, the pending flag stays set
+for the next scan.
+
+Secret creates, updates and deletions request the same notification before
+publishing their live events. The proxy resolves credentials by name, so
+this includes custom Secret kinds. Several writes before a scan share one
+notification. Both controllers can refresh once even when a Secret has no
+consumers. No additional polling of Secret data is needed. A proxy rebuild
+invalidates in-flight rule preparations and checks the rendered configuration
+and credential bytes before committing or reloading. If a failed Secret
+deletion left a withdrawal pending, the proxy first applies that withdrawal.
+It then resolves the rules once more in case it missed a recreation.
+
+Each controller still rebuilds on subscription and retries failed rebuilds.
+After success, its existing timer checks the latest stored inventory event
+every five minutes. An unseen event triggers a refresh even if the live
+stream missed it. An unchanged or empty result skips the rebuild. If the
+history lookup fails or takes longer than one second, the controller
+refreshes directly and remembers the last event it processed. Seeing that
+event again skips a redundant rebuild. The deadline covers only the lookup.
+Queued events wait for any DNS update or nginx reload to finish. The
+history check writes no inventory events or acknowledgements.
+
+Removing a Process clears its slot attachment. A destroy event for a
+required container triggers a guarded recheck even if deleting the Process
+row fails. In that case the daemon reports the error and checks the still
+attached ID directly. A failed deletion alone cannot establish runtime loss.
+Before declaring a slot missing, the daemon lists Docker containers for
+the Cargo. The list must account for every other required local
+attachment, including any sibling whose inspection failed. For a detached
+slot the daemon checks this list before waiting on siblings. If the list
+proves removal, the daemon can skip their inspections. If a local exit
+is also suspected and the list is still outstanding halfway through the
+remaining observation time, the daemon rechecks that container while the
+list continues. Either request can establish failure within the same
+five-second deadline. A cached exit alone is insufficient. The daemon locks
+the mappings for the final status comparison and write.
+Ambiguous identities, incomplete observations, pending operations,
+and failed updates remain for a later scan or explicit recovery.
+Debug logs identify deferred checks and the evidence that was missing.
+Observation never changes the desired specification or starts containers.
+
 ## 10. Startup recovery
 
 Startup inventory rebuilds concrete process observations from Docker. Once a
@@ -333,6 +479,24 @@ error rather than a reason to guess. Adoption requires an initial incarnation
 with no accepted operation; an absent Cargo with retained identity history must
 not be reconstructed. Retired or foreign operation labels cannot resurrect a
 deleted Cargo or attach its containers to a replacement.
+
+If a readiness check or lifecycle request holds the local lock at startup,
+adoption defers immediately so other workloads can recover. The inventory
+worker retries on its existing backoff. It retains the original container IDs
+in memory and uses fresh inspections and a filtered Docker list to check
+the complete set again. If a Process row is missing, the worker inspects
+that immutable ID. A live container can restore the row for the next scan.
+A confirmed removal or a new generation cancels adoption. An unavailable
+inspection or a five-second list timeout leaves it pending. The same lifecycle
+and database ownership checks apply on every attempt. Stop or delete intent,
+a transitional status, or an accepted operation prevents adoption and ends
+the retry. Completing an operation leaves its identity on the incarnation,
+so even a subsequent startup cannot adopt that runtime from labels.
+
+If an installer container was replaced while the daemon was offline, startup
+can reattach its existing slot after Docker confirms the old ID is gone and
+the cached row is removed. A failed inspection, a concurrent change, or a
+conflicting replica UUID prevents that reattachment.
 
 Recovery first establishes whether the local execution owner is abandoned,
 then inspects the captured incarnation and exact runtime. A safely observed

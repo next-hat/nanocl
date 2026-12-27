@@ -23,8 +23,8 @@ use crate::{
   models::{
     ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, OperationOwner, ProcessDb,
     QmpClient, SystemState, VmDb, VmLifecycleGuard, VmLifecycleLock,
-    VmLifecycleLocks, VmLifecycleObservationGuard, VmOperationLease,
-    VmRestartTask,
+    VmLifecycleLocks, VmLifecycleObservationGuard, VmObservationTarget,
+    VmOperationLease, VmRestartTask, VmRuntimeWatch,
   },
   repositories::generic::*,
 };
@@ -47,7 +47,27 @@ pub(crate) fn lifecycle_lock(key: &str) -> Arc<VmLifecycleLock> {
   lock
 }
 
+impl VmRuntimeWatch {
+  pub(crate) fn is_current(&self, key: &str) -> bool {
+    self.lock.key == key
+      && self
+        .lock
+        .runtime_events
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == self.version
+  }
+}
+
 impl VmLifecycleLock {
+  pub(crate) fn watch_runtime(self: &Arc<Self>) -> VmRuntimeWatch {
+    VmRuntimeWatch {
+      lock: self.clone(),
+      version: self
+        .runtime_events
+        .load(std::sync::atomic::Ordering::Relaxed),
+    }
+  }
+
   /// Already accepted tasks wait for the preceding mutation and observation.
   pub(crate) async fn lock_owned(self: Arc<Self>) -> VmLifecycleGuard {
     let mutation = self.mutation.clone().lock_owned().await;
@@ -118,7 +138,7 @@ impl VmLifecycleLock {
     let observation = self.observation.clone().try_lock_owned().ok()?;
     Some(VmLifecycleObservationGuard {
       _observation: observation,
-      _lock: self,
+      lock: self,
     })
   }
 
@@ -128,8 +148,50 @@ impl VmLifecycleLock {
     let observation = self.observation.clone().lock_owned().await;
     VmLifecycleObservationGuard {
       _observation: observation,
-      _lock: self,
+      lock: self,
     }
+  }
+}
+
+impl VmLifecycleObservationGuard {
+  /// Read after admission. The queued Docker event or inventory hint may
+  /// predate a replacement, a new operation, or even a new VM incarnation.
+  pub(crate) async fn target(
+    &self,
+    state: &SystemState,
+  ) -> IoResult<Option<VmObservationTarget>> {
+    let watch = self.lock.watch_runtime();
+    let key = &self.lock.key;
+    let pool = &state.inner.pool;
+    let operation = OperationDb::current("Vm", key, pool).await?;
+    if operation.as_ref().is_some_and(|op| {
+      op.outcome.is_none() || op.node_name != state.inner.config.hostname
+    }) {
+      return Ok(None);
+    }
+    let (live, spec, status) = match VmDb::read_by_pk(key, pool).await {
+      Ok(current) => current,
+      Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
+        return Ok(None);
+      }
+      Err(error) => return Err(error),
+    };
+    let incarnation = live.incarnation_key;
+    let vm = VmDb::transform((live, spec, status))?;
+    use ObjPsStatusKind::{Fail, Start, Stop, Stopping, Updating};
+    if !matches!(
+      (&vm.status.wanted, &vm.status.actual),
+      (Stop, Stopping) | (Start, Start | Fail | Stop)
+    ) || (vm.status.actual == Fail && vm.status.prev_actual == Updating)
+    {
+      return Ok(None);
+    }
+    Ok(Some(VmObservationTarget {
+      vm,
+      incarnation,
+      operation: operation.map(|op| op.key),
+      watch,
+    }))
   }
 }
 
@@ -186,6 +248,89 @@ pub(crate) async fn inspect_runtime(
   vm: &Vm,
   state: &SystemState,
 ) -> IoResult<Option<ContainerInspectResponse>> {
+  Ok(inspect_local(vm, state).await?.map(|(runtime, _)| runtime))
+}
+
+/// A conditional status write needs a stored run to compare. Recovery can
+/// find a stale or missing Process even before inventory has refreshed it.
+pub(crate) async fn inspect_status_runtime(
+  vm: &Vm,
+  state: &SystemState,
+) -> IoResult<Option<ContainerInspectResponse>> {
+  use crate::models::ProcessObservationUpdate;
+
+  let Some((runtime, current)) = inspect_local(vm, state).await? else {
+    return Ok(None);
+  };
+  if current {
+    return Ok(Some(runtime));
+  }
+  let id = super::owned_runtime_id(vm, &runtime)?;
+  let pending = &state.inner.pending_observations.process_sync;
+  let mut row = match ProcessDb::read_by_pk(&id, &state.inner.pool).await {
+    Ok(row) => row,
+    Err(error) if error.inner.kind() == std::io::ErrorKind::NotFound => {
+      if crate::utils::system::insert_process_observation(
+        &vm.spec.vm_key,
+        "vm",
+        &runtime,
+        state,
+      )
+      .await?
+      {
+        pending.store(true, std::sync::atomic::Ordering::Relaxed);
+      }
+      // Take the stored snapshot before confirming Docker, even if an
+      // event or another scan won the insert.
+      ProcessDb::read_by_pk(&id, &state.inner.pool).await?
+    }
+    Err(error) => return Err(error),
+  };
+  let created_at = row.created_at;
+  for attempt in 0..2 {
+    if attempt == 1 {
+      // Reinspect after the competing write. Never replay a rejected
+      // sample or reinsert a row that was deleted during confirmation.
+      row = ProcessDb::read_by_pk(&id, &state.inner.pool).await?;
+    }
+    if row.node_name != state.inner.config.hostname
+      || row.kind != "vm"
+      || row.kind_key != vm.spec.vm_key
+      || row.name != format!("{}.v", vm.spec.vm_key)
+      || row.created_at != created_at
+    {
+      return Err(conflict("Conflicting VM Process owner"));
+    }
+    let Some((confirmed, current)) = inspect_local(vm, state).await? else {
+      return Err(conflict(
+        "VM runtime disappeared while refreshing its Process",
+      ));
+    };
+    if confirmed.id != runtime.id {
+      return Err(conflict("VM runtime changed while restoring its Process"));
+    }
+    match crate::utils::system::update_process_observation(
+      &row, &row.name, &confirmed, state,
+    )
+    .await?
+    {
+      ProcessObservationUpdate::Stored => {
+        pending.store(true, std::sync::atomic::Ordering::Relaxed);
+      }
+      // Even a sample matching the original snapshot needs the same
+      // run in the Process read after the Docker response.
+      ProcessObservationUpdate::MatchesSnapshot if current => {}
+      _ => continue,
+    }
+    return Ok(Some(confirmed));
+  }
+  Err(conflict("VM Process changed again during restoration"))
+}
+
+async fn inspect_local(
+  vm: &Vm,
+  state: &SystemState,
+) -> IoResult<Option<(ContainerInspectResponse, bool)>> {
   let runtime = match state
     .inner
     .docker_api
@@ -200,8 +345,7 @@ pub(crate) async fn inspect_runtime(
     Err(err) => return Err(*err.map_err_context(|| "VM runtime")),
   };
   let processes =
-    ProcessDb::read_by_kind_key(&vm.spec.vm_key, None, &state.inner.pool)
-      .await?;
+    ProcessDb::runtime_observations(&vm.spec.vm_key, &state.inner.pool).await?;
   validate_process_owner(
     vm,
     &runtime,
@@ -209,7 +353,12 @@ pub(crate) async fn inspect_runtime(
     &state.inner.config.hostname,
   )?;
   super::validate_runtime_generation(vm, &runtime, state).await?;
-  Ok(Some(runtime))
+  let current = processes.iter().any(|row| {
+    runtime.id.as_ref() == Some(&row.key)
+      && matches!((&runtime.state, &row.data.state), (Some(run), Some(saved))
+        if run.started_at == saved.started_at && run.running == saved.running)
+  });
+  Ok(Some((runtime, current)))
 }
 
 pub(crate) fn socket_directory(

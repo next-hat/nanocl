@@ -23,8 +23,10 @@ pub const HTTP_TEMPLATE: &Template = &Template {
   data: include_str!("templates/http.conf"),
 };
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LocationTemplate {
+  #[serde(default)]
+  pub unavailable: bool,
   pub path: String,
   pub enable_logging: bool,
   pub upstream_key: String,
@@ -210,6 +212,7 @@ mod tests {
   #[test]
   fn renders_location_proxy_options_and_preserves_omissions() {
     let location = LocationTemplate {
+      unavailable: false,
       path: "/v2/".into(),
       enable_logging: false,
       upstream_key: "http://registry".into(),
@@ -269,6 +272,7 @@ mod tests {
         "listen": "127.0.0.1:80",
         "listen_https": "127.0.0.1:443",
         "locations": vec![LocationTemplate {
+          unavailable: false,
           path: "/".into(),
           enable_logging: false,
           upstream_key: "http://upstream".into(),

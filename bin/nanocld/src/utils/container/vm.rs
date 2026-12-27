@@ -32,10 +32,12 @@ use crate::{
 mod lifecycle;
 pub(crate) mod recovery;
 mod resize;
+#[cfg(test)]
+pub(crate) use lifecycle::inspect_runtime;
 pub(crate) use lifecycle::{
-  enqueue_lifecycle, inspect_runtime, lifecycle_lock, restart_with_options,
-  run_restart_owned, runtime_status, socket_directory, state_is_unchanged,
-  stop_with_options, stop_with_outcome,
+  enqueue_lifecycle, inspect_status_runtime, lifecycle_lock,
+  restart_with_options, run_restart_owned, runtime_status, socket_directory,
+  state_is_unchanged, stop_with_options, stop_with_outcome,
 };
 pub(crate) use resize::{resize, runtime_resources};
 
@@ -342,8 +344,8 @@ fn validate_host_config(
       ));
     }
   }
-  if let Some(servers) = &config.dns {
-    if servers.is_empty()
+  if let Some(servers) = &config.dns
+    && (servers.is_empty()
       || servers.iter().any(|server| {
         server
           .parse::<std::net::Ipv4Addr>()
@@ -353,13 +355,12 @@ fn validate_host_config(
               || ip == std::net::Ipv4Addr::new(169, 254, 254, 1)
           })
           .unwrap_or(true)
-      })
-    {
-      return Err(IoError::invalid_input(
-        "VM DNS",
-        "Dns must contain IPv4 resolvers other than the private DHCP helper 169.254.254.1",
-      ));
-    }
+      }))
+  {
+    return Err(IoError::invalid_input(
+      "VM DNS",
+      "Dns must contain IPv4 resolvers other than the private DHCP helper 169.254.254.1",
+    ));
   }
   Ok(())
 }
@@ -853,23 +854,28 @@ pub(crate) async fn validate_generation(
   Ok(spec)
 }
 
-async fn validate_runtime_generation(
-  vm: &Vm,
+pub(crate) fn runtime_generation(
   runtime: &bollard_next::models::ContainerInspectResponse,
-  state: &SystemState,
-) -> IoResult<()> {
-  let generation = runtime
+) -> Option<uuid::Uuid> {
+  runtime
     .config
     .as_ref()
     .and_then(|config| config.labels.as_ref())
     .and_then(|labels| labels.get("io.nanocl.vm-spec"))
     .and_then(|value| uuid::Uuid::parse_str(value).ok())
-    .ok_or_else(|| {
-      IoError::invalid_data(
-        "VM runtime",
-        "Runtime specification generation is missing or invalid",
-      )
-    })?;
+}
+
+async fn validate_runtime_generation(
+  vm: &Vm,
+  runtime: &bollard_next::models::ContainerInspectResponse,
+  state: &SystemState,
+) -> IoResult<()> {
+  let generation = runtime_generation(runtime).ok_or_else(|| {
+    IoError::invalid_data(
+      "VM runtime",
+      "Runtime specification generation is missing or invalid",
+    )
+  })?;
   validate_generation(vm, generation, state).await?;
   Ok(())
 }
@@ -1183,7 +1189,7 @@ async fn create_instance_owned<G: Clone + Send + 'static>(
     }),
     ..Default::default()
   };
-  let name = format!("{}.v", &vm.spec.vm_key);
+  let name = format!("{}.v", vm.spec.vm_key);
   let result = super::process::create_owned(
     &ProcessKind::Vm,
     &name,
@@ -1408,10 +1414,10 @@ async fn delete_unlocked<G: Clone + Send + 'static>(
   let mut targets = processes.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
   // A Docker runtime can survive a failed process-row write or reconciliation.
   // Verify its owner and use its immutable ID before releasing the VM identity.
-  if let Some((id, _)) = inspect_owned_runtime(&vm, state).await? {
-    if !targets.contains(&id) {
-      targets.push(id);
-    }
+  if let Some((id, _)) = inspect_owned_runtime(&vm, state).await?
+    && !targets.contains(&id)
+  {
+    targets.push(id);
   }
   lifecycle::stop_runtime(&vm, &Default::default(), state).await?;
   super::process::delete_instances_owned(
@@ -1467,7 +1473,7 @@ async fn update_unlocked_owned<G: Clone + Send + 'static>(
   validate_spec(&vm.spec.clone().into())?;
   ensure_runtime_image(&vm, state).await?;
   prepare_console_directory(&vm, &state.inner.config.state_dir).await?;
-  let runtime_name = format!("{}.v", &vm.spec.vm_key);
+  let runtime_name = format!("{}.v", vm.spec.vm_key);
   let old_processes = ProcessDb::read_by_kind_key(
     &vm.spec.vm_key,
     Some(vm_process_filter()),
@@ -1561,7 +1567,7 @@ mod tests {
     }
 
     async fn docker_request(request: web::HttpRequest) -> web::HttpResponse {
-      let fixture = request.app_state::<DockerFixture>().unwrap();
+      let fixture = request.app_value::<DockerFixture>().unwrap();
       let path = request.path();
       fixture
         .requests
@@ -1647,7 +1653,7 @@ mod tests {
     let server_fixture = fixture.clone();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(server_fixture.clone()))
+        .with_config(web::WebAppConfig::new().set_value(server_fixture.clone()))
         .default_service(web::route().to(docker_request))
     });
     let mut config = system.state.inner.config.clone();
@@ -1665,6 +1671,7 @@ mod tests {
         task_manager: Default::default(),
         event_emitter: system.state.inner.event_emitter.clone(),
         event_emitter_raw: Default::default(),
+        pending_observations: Default::default(),
         arbiter: ntex::rt::Arbiter::current(),
       }),
     };

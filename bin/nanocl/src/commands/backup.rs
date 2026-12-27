@@ -507,7 +507,7 @@ mod export_tests {
       )])
     );
     let offset = filter.offset.unwrap();
-    let fixture = request.app_state::<Arc<ExportFixture>>().unwrap();
+    let fixture = request.app_value::<Arc<ExportFixture>>().unwrap();
     fixture
       .requests
       .lock()
@@ -642,7 +642,7 @@ mod export_tests {
     let server_fixture = fixture.clone();
     let server = web::test::server(async move |_| {
       web::App::new()
-        .with_config(web::WebAppConfig::new().set_state(server_fixture.clone()))
+        .with_config(web::WebAppConfig::new().set_value(server_fixture.clone()))
         .service(
           web::resource("/{version}/{collection}")
             .route(web::get().to(serve_collection)),

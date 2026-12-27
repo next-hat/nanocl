@@ -839,7 +839,7 @@ impl Dnsmasq {
         if let Err(err) = dnsmasq.start().await {
           log::warn!("dnsmasq::monitor: {err}");
         }
-        ntex::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
       }
     });
   }

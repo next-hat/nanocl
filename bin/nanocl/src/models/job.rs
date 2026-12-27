@@ -2,7 +2,7 @@ use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
-use nanocld_client::stubs::{
+use nanocl_stubs::{
   job::{JobRun, JobSummary},
   process::WaitCondition,
 };
@@ -211,7 +211,7 @@ impl From<JobSummary> for JobRow {
 
 #[cfg(test)]
 mod tests {
-  use nanocld_client::stubs::{job::JobSpec, system::ObjPsStatus};
+  use nanocl_stubs::{job::JobSpec, system::ObjPsStatus};
 
   use super::*;
 
@@ -363,7 +363,7 @@ mod tests {
       accepted_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
       started_at: None,
       finished_at: None,
-      state: nanocld_client::stubs::job::JobRunState::Unknown,
+      state: nanocl_stubs::job::JobRunState::Unknown,
       reason: Some("Runtime observation unavailable".into()),
     };
     let row = JobRunRow::from(run.clone());

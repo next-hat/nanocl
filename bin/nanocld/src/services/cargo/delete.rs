@@ -32,7 +32,7 @@ pub async fn delete_cargo(
 ) -> HttpResult<web::HttpResponse> {
   let key = utils::key::parse_resource_key(&path.1)?;
   let (_, operation) =
-    CargoDb::delete_with_operation(key.as_str(), &qs, &state).await?;
+    CargoDb::delete_with_operation(key.as_str(), &qs, state).await?;
   Ok(
     web::HttpResponse::Accepted()
       .set_header("X-Nanocl-Operation", operation.to_string())

@@ -24,6 +24,6 @@ pub async fn inspect_job(
   _request_state: (),
   path: web::types::Path<(String, String)>,
 ) -> HttpResult<web::HttpResponse> {
-  let job = JobDb::inspect_obj_by_pk(&path.1, &state).await?;
+  let job = JobDb::inspect_obj_by_pk(&path.1, state).await?;
   Ok(web::HttpResponse::Ok().json(&job))
 }
