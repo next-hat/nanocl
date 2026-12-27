@@ -2,7 +2,7 @@ use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
-use nanocld_client::stubs::resource::Resource;
+use nanocl_stubs::resource::Resource;
 
 use super::{
   GenericHistoryOpts, GenericInspectOpts, GenericListOpts, GenericRemoveOpts,
@@ -110,7 +110,7 @@ pub struct ResourceRevertOpts {
 mod tests {
   use super::*;
   use crate::commands::GenericCommandLs;
-  use nanocld_client::stubs::resource::ResourceSpec;
+  use nanocl_stubs::resource::ResourceSpec;
 
   #[test]
   fn resource_list_compact_wide_and_quiet() {

@@ -9,6 +9,7 @@ on:
       - .github/workflows/e2e.yml
       - .github/workflows/ubuntu-26.04.yml
       - .github/ubuntu-26.04.md
+      - scripts/setup_docker_ci.sh
 
 permissions:
   contents: read

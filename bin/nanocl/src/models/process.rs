@@ -5,7 +5,7 @@ use tabled::Tabled;
 
 use bollard_next::models::ContainerStateStatusEnum;
 
-use nanocld_client::stubs::{
+use nanocl_stubs::{
   generic::{GenericClause, GenericFilter},
   process::{Process, ProcessStats},
 };

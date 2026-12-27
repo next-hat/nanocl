@@ -79,6 +79,29 @@ pub(crate) fn pull_failure_diagnostic(error: &IoError) -> Option<String> {
   }
 }
 
+fn decode_pull_credentials(
+  mut data: serde_json::Value,
+) -> serde_json::Result<DockerCredentials> {
+  // The CLI stores PascalCase fields. Keep Docker's native lowercase fields
+  // authoritative for existing API-authored secrets that contain both forms.
+  if let Some(fields) = data.as_object_mut() {
+    for key in [
+      "Username",
+      "Password",
+      "Auth",
+      "Email",
+      "Serveraddress",
+      "Identitytoken",
+      "Registrytoken",
+    ] {
+      if let Some(value) = fields.remove(key) {
+        fields.entry(key.to_ascii_lowercase()).or_insert(value);
+      }
+    }
+  }
+  serde_json::from_value(data)
+}
+
 /// Get the docker credentials to authenticate with the registry from the secret
 ///
 async fn get_credentials(
@@ -90,7 +113,7 @@ async fn get_credentials(
       let secret = SecretDb::read_by_pk(&secret, &state.inner.pool)
         .await
         .map_err(|error| map_pull_secret_error(&secret, error))?;
-      serde_json::from_value::<DockerCredentials>(secret.data)
+      decode_pull_credentials(secret.data)
         .map(Some)
         .map_err(|err| err.map_err_context(|| "GetCredentials"))?
     }
@@ -104,6 +127,29 @@ mod tests {
   use crate::utils::secret::{
     missing_reference_diagnostic, missing_reference_name,
   };
+
+  #[test]
+  fn image_pull_credentials_accept_rotated_cli_and_docker_secret_fields() {
+    let cli = serde_json::json!({
+      "Username": "rotated-user", "Password": "rotated-password",
+      "Auth": "auth", "Email": "test@example.org",
+      "Serveraddress": "registry.example.org",
+      "Identitytoken": "identity", "Registrytoken": "token",
+    });
+    let docker = serde_json::json!({
+      "username": "rotated-user", "password": "rotated-password",
+      "auth": "auth", "email": "test@example.org",
+      "serveraddress": "registry.example.org",
+      "identitytoken": "identity", "registrytoken": "token",
+    });
+    for data in [cli, docker.clone()] {
+      let credentials = decode_pull_credentials(data).unwrap();
+      assert_eq!(serde_json::to_value(credentials).unwrap(), docker);
+    }
+    let mixed = serde_json::json!({"Username": "old", "username": "current"});
+    let credentials = decode_pull_credentials(mixed).unwrap();
+    assert_eq!(credentials.username.as_deref(), Some("current"));
+  }
 
   #[test]
   fn pull_secret_lookup_maps_only_missing_database_rows() {

@@ -9,8 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Migrate the networking stack to ntex 4.2 and require Rust 1.99.0 for builds.
+- Migrate the networking stack to ntex 4.13 and require Rust 1.101.0 for builds.
 - Refresh Rust dependencies to their latest compatible stable releases.
+
+### Fixed
+
+- Refresh DNS rules after a missed inventory notification even if the
+  event stream stays open.
 
 ## [0.10.0] - 2026-09-05
 

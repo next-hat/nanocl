@@ -80,6 +80,51 @@ Before acceptance, the owner holds VM lifecycle admission and an exclusive kerne
 
 Shared code in `repositories/operation.rs` and `utils/operation.rs` handles retained identity, currentness, queries, owned database work, and file locks/cleanup. VM transactions remain in `repositories/vm_operation.rs`; tasks, QEMU, provisioning, runtime observation, and recovery policy remain VM-specific. Cargo and Job execution are unchanged.
 
+### Missed runtime events
+
+Startup inventory, Docker event stream reconnection, and the five-minute
+refresh check observed VM status even if the Process row is missing. An
+ordinary stop can lose its local owner after the guest stops but before the
+final status write. When the VM still wants `Stop` and shows `Stopping`, the
+daemon records `Stop` only after confirming a stopped or absent runtime.
+An unexpected exit of a started VM records `Fail` and preserves wanted
+`Start`. Reconciliation can restore `Start` only when the running VM
+matches the accepted specification.
+
+These observations use the VM lifecycle guard and the same runtime identity
+checks as recovery. A failed auxiliary inspection during inventory preserves
+the canonical observation for this check. If an auxiliary is still running
+or unavailable, or a generation conflicts, the daemon defers the change.
+For older VMs without an operation record, only the sole registered node
+can infer runtime absence.
+
+Docker can restart a VM under the same container ID. A start event refreshes
+an existing Process even when the VM still shows `Start`. If inventory wins a
+concurrent update, the event handler rereads the row and inspects Docker
+again once. A guarded check can restore a missing Process after verifying
+the local owner and generation. It takes the stored row as its new
+snapshot and checks Docker again so a restart during restoration can
+update the row without overwriting a concurrent observation. If a
+concurrent update wins, restoration retries once with a fresh row and
+Docker inspection. A second conflict preserves the competing write and
+leaves the aggregate status for a later check.
+
+For a present runtime, the status transaction requires a canonical row
+with the confirmed Docker `StartedAt` and `Running` values. A probe update
+alone does not invalidate the observation. Each check also tracks start,
+exit and removal events on the local VM lock. An event received during
+inspection can invalidate the result before its Process write completes.
+An interrupted operation then remains pending for the recovery scanner.
+An ordinary stop retains its stop request until a later check confirms exit.
+
+If Process cleanup fails, the daemon still checks the canonical name and
+every recorded canonical ID. Each retained ID must return Docker 404 before
+the daemon can confirm absence. The final transaction rejects a new
+attachment, a change in ownership or a newer version of a retained row.
+It records the status change and its lifecycle event together. The daemon
+leaves pending operations to recovery and never replays a guest command
+to repair status.
+
 ### Interrupted operations and automatic recovery
 
 After startup inventory, the daemon recovery loop scans up to 32 pending VM operations per page every ten seconds. Its cursor advances past unclassifiable owners. Recovery takes the ordinary VM mutation/observation guards, verifies the same node, opens the exact regular owner file without following symlinks, verifies its serialized accepted token, and acquires its exclusive lock nonblockingly. Same-boot recovery also requires the recorded device/inode. A live operation's lock prevents takeover even if its database mutex has expired. Missing tasks or elapsed time alone never establish abandonment.
