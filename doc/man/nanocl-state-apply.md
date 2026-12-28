@@ -32,7 +32,9 @@ running VM, apply uses [live resize](nanocl-vm-resize.md). Reserve capacity
 at boot with **MaxCpu** and **MaxMemory**. Without the corresponding limit,
 the resource cannot grow live. Shrinking, exceeding a limit or increasing
 memory by anything other than a multiple of 128 MiB fails apply without
-replacing the VM. After a partial resize, inspect **nanocl vm resources**
+replacing the VM. If the VM specification changes after inspection, the
+daemon rejects the resize. Review the new specification before reapplying.
+After a partial resize, inspect **nanocl vm resources**
 before retrying. For a planned replacement, use **--reload** with a valid
 configuration. Other configuration changes and updates to stopped VMs also
 use the usual runtime replacement path.

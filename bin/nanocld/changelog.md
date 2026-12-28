@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket without stopping the guest. Set `HostConfig.MaxCpu` and
   `HostConfig.MaxMemory` above the initial allocation to reserve room for
   growth. RAM increases use 128 MiB increments. Live shrinking is unsupported.
+  Supply `ExpectedSpecKey` to reject a stale resize with HTTP 409 before
+  modifying the VM.
 - CPU and RAM changes update the restart configuration and create a database
   revision with the observed totals. `GET /vms/{key}/resources` sets
   `Persistent` to true when both match QEMU. After a partial failure, inspect the

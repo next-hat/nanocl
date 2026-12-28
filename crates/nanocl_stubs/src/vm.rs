@@ -90,6 +90,12 @@ pub struct VmResizeOptions {
   )]
   #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
   pub disk_size: Option<u64>,
+  /// Reject the resize if the current VM specification key differs.
+  #[cfg_attr(
+    feature = "serde",
+    serde(skip_serializing_if = "Option::is_none")
+  )]
+  pub expected_spec_key: Option<uuid::Uuid>,
 }
 
 impl VmResizeOptions {

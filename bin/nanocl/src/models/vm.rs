@@ -113,6 +113,7 @@ impl From<&VmResizeOpts> for nanocl_stubs::vm::VmResizeOptions {
       cpu: value.cpu,
       memory: value.memory,
       disk_size: value.disk_size,
+      expected_spec_key: None,
     }
   }
 }

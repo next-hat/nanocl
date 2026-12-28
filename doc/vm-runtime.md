@@ -213,6 +213,9 @@ changes are to `HostConfig.Cpu`, `HostConfig.Memory` or both. For example,
 changing the allocation above to 4 vCPUs and 2048 MiB leaves the guest
 running. During comparison, `Cpu: 0` means 1 vCPU and `Memory: 0` means
 512 MiB. Reapplying the same file after a resize recognizes those defaults.
+Apply sends both effective totals and the inspected specification key.
+It reports success only when QEMU and the persisted configuration match
+both requested totals.
 
 A rejected or partial resize fails the apply without attempting replacement.
 Inspect `nanocl vm resources` before retrying. If the VM started without
@@ -229,6 +232,12 @@ to stopped VMs and `vm patch` also replace the runtime.
 NanoCL does not execute guest commands or install a guest agent for resizing. A successful API response confirms QEMU capacity, not guest CPU/memory online state or usable filesystem space. Host memory and storage capacity must still support the requested allocation.
 
 The API exposes `POST /v0.19.0/vms/{key}/resize` with a JSON body such as `{"Cpu":4,"Memory":2048,"DiskSize":34359738368}`, and `GET /v0.19.0/vms/{key}/resources`. Both use the daemon's configured operator access controls. At least one resource must be supplied. The response contains `Cpu`, `Memory`, `DiskSize`, `MaxCpu`, `MaxMemory`, and `Persistent`.
+
+To resize only the inspected revision, pass its `Spec.Key` UUID as
+`ExpectedSpecKey`. The daemon checks it under the VM lifecycle lock and
+returns HTTP 409 before modifying QEMU if the revision changed. Inspect
+the new specification before retrying. `nanocl vm resize` omits this
+optional condition.
 
 `Persistent: true` means observed CPU and memory match both the saved VM specification and the runtime's restart configuration. Successful growth survives a same-container restart; CPU and memory changes also create specification history without replacing the running VM. Disk growth is stored in the disk image itself. Keep desired Statefiles consistent with the new allocation before applying them again.
 

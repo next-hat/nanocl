@@ -15,7 +15,7 @@ use nanocld_client::stubs::{
   secret::{SecretPartial, SecretUpdate},
   statefile::Statefile,
   system::{EventActorKind, NativeEventAction, ObjPsStatusKind},
-  vm::VmResizeOptions,
+  vm::{VmResizeOptions, VmResources},
   vm_spec::{VmHostConfig, VmSpecPartial, VmSpecUpdate},
 };
 
@@ -168,18 +168,47 @@ fn vm_apply_action(
     && let (Some(from), Some(to)) =
       (&mut current.host_config, &desired.host_config)
   {
-    let options = VmResizeOptions {
-      cpu: (from.cpu != to.cpu).then_some(to.cpu),
-      memory: (from.memory != to.memory).then_some(to.memory),
-      disk_size: None,
-    };
     from.cpu = to.cpu;
     from.memory = to.memory;
     if current == desired {
-      return Ok(VmApplyAction::Resize(options));
+      // QEMU may have diverged from the saved spec after a partial resize.
+      // Preflight both totals even if only one changed in the Statefile.
+      return Ok(VmApplyAction::Resize(VmResizeOptions {
+        cpu: Some(to.cpu),
+        memory: Some(to.memory),
+        ..Default::default()
+      }));
     }
   }
   Ok(VmApplyAction::Replace)
+}
+
+fn check_vm_resize(
+  key: &str,
+  options: &VmResizeOptions,
+  resources: &VmResources,
+) -> IoResult<()> {
+  if !resources.persistent {
+    return Err(IoError::other(
+      "StateApply",
+      &format!(
+        "VM {key} resize was not persisted. Check \
+         nanocl vm resources {key} before restarting",
+      ),
+    ));
+  }
+  if options.cpu != Some(resources.cpu)
+    || options.memory != Some(resources.memory)
+  {
+    return Err(IoError::other(
+      "StateApply",
+      &format!(
+        "VM {key} has {} vCPUs and {} MiB after resize, which differs from the Statefile",
+        resources.cpu, resources.memory
+      ),
+    ));
+  }
+  Ok(())
 }
 
 async fn apply_matching_vm(
@@ -525,6 +554,7 @@ async fn state_apply(
               }
               Some(inspect) => {
                 let actual = &inspect.status.actual;
+                let spec_key = inspect.spec.key;
                 match vm_apply_action(
                   inspect.spec.into(),
                   &vm,
@@ -537,22 +567,15 @@ async fn state_apply(
                     )
                     .await;
                   }
-                  VmApplyAction::Resize(options) => {
+                  VmApplyAction::Resize(mut options) => {
+                    options.expected_spec_key = Some(spec_key);
                     utils::progress::set_state_message(
                       &pg, summary, "Resizing", output,
                     )?;
                     // A failed resize may already have changed QEMU. Never
                     // fall back to a destructive PATCH after an error.
                     let resources = client.resize_vm(key, &options).await?;
-                    if !resources.persistent {
-                      return Err(IoError::other(
-                        "StateApply",
-                        &format!(
-                          "VM {key} resize was not persisted. Check \
-                           nanocl vm resources {key} before restarting",
-                        ),
-                      ));
-                    }
+                    check_vm_resize(key, &options, &resources)?;
                     return Ok("Resized");
                   }
                   VmApplyAction::Replace => {
@@ -887,23 +910,23 @@ mod tests {
     desired.console = None;
     assert_eq!(plan(&desired, Start, false), Unchanged);
     for (cpu, memory) in [
-      (Some(4), None),
-      (None, Some(2048)),
-      (Some(4), Some(2048)),
+      (4, 1024),
+      (2, 2048),
+      (4, 2048),
       // Unsupported requests go through resize validation, never PATCH.
-      (Some(1), None),
-      (None, Some(1025)),
-      (Some(9), None),
+      (1, 1024),
+      (2, 1025),
+      (9, 1024),
     ] {
       let config = desired.host_config.as_mut().unwrap();
-      config.cpu = cpu.unwrap_or(2);
-      config.memory = memory.unwrap_or(1024);
+      config.cpu = cpu;
+      config.memory = memory;
       assert_eq!(
         plan(&desired, Start, false),
         Resize(VmResizeOptions {
-          cpu,
-          memory,
-          disk_size: None
+          cpu: Some(cpu),
+          memory: Some(memory),
+          ..Default::default()
         })
       );
       assert_eq!(plan(&desired, Stop, false), Replace);
@@ -925,8 +948,8 @@ mod tests {
     use VmApplyAction::{Replace, Resize, Unchanged};
 
     for (cpu, memory, expected) in [
-      (4, 0, serde_json::json!({"Cpu": 4})),
-      (0, 2048, serde_json::json!({"Memory": 2048})),
+      (4, 0, serde_json::json!({"Cpu": 4, "Memory": 512})),
+      (0, 2048, serde_json::json!({"Cpu": 1, "Memory": 2048})),
     ] {
       let mut current = VmSpecPartial {
         name: "guest".into(),
@@ -954,8 +977,8 @@ mod tests {
       options.validate().unwrap();
       assert_eq!(serde_json::to_value(&options).unwrap(), expected);
       let stored = current.host_config.as_mut().unwrap();
-      stored.cpu = options.cpu.unwrap_or(1);
-      stored.memory = options.memory.unwrap_or(512);
+      stored.cpu = options.cpu.unwrap();
+      stored.memory = options.memory.unwrap();
       assert_eq!(
         vm_apply_action(current.clone(), &desired, &Start, false).unwrap(),
         Unchanged
@@ -965,6 +988,32 @@ mod tests {
         Replace
       );
       assert_eq!(desired, original);
+    }
+  }
+
+  #[test]
+  fn vm_apply_requires_persisted_statefile_totals() {
+    let options = VmResizeOptions {
+      cpu: Some(4),
+      memory: Some(512),
+      ..Default::default()
+    };
+    let mut resources = VmResources {
+      cpu: 4,
+      memory: 512,
+      disk_size: 1073741824,
+      max_cpu: 8,
+      max_memory: 2048,
+      persistent: true,
+    };
+    check_vm_resize("global.guest", &options, &resources).unwrap();
+    for (cpu, memory, persistent) in
+      [(4, 1024, true), (2, 512, true), (4, 512, false)]
+    {
+      resources.cpu = cpu;
+      resources.memory = memory;
+      resources.persistent = persistent;
+      assert!(check_vm_resize("global.guest", &options, &resources).is_err());
     }
   }
 
@@ -1329,6 +1378,7 @@ mod tests {
     vm.status.actual = ObjPsStatusKind::Start;
     vm.status.wanted = ObjPsStatusKind::Start;
     vm.spec.name = "guest".into();
+    vm.spec.key = uuid::Uuid::from_u128(42);
     vm.spec.vm_key = "global.guest".into();
     vm.spec.image = "/vm.qcow2".into();
     vm.spec.mac_address = Some("02:ab:cd:ef:00:01".into());
@@ -1492,7 +1542,12 @@ mod tests {
           requests.paths,
           [format!("{vm}/inspect"), format!("{vm}/resize")]
         );
-        assert_eq!(requests.mutations, [serde_json::json!({"Cpu": 4})]);
+        assert_eq!(
+          requests.mutations,
+          [serde_json::json!({
+            "Cpu": 4, "Memory": 512, "ExpectedSpecKey": uuid::Uuid::from_u128(42)
+          })]
+        );
         match persistent {
           Some(true) => {
             result.unwrap();

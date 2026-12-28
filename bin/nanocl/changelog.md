@@ -57,8 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nanocl state apply` uses live resize when changes to a running VM are
   limited to `HostConfig.Cpu`, `HostConfig.Memory` or both.
   An omitted `MaxCpu` or `MaxMemory` leaves no room to grow that resource.
-  Unsupported changes fail without replacing the VM. Use `--reload` for a
-  planned replacement. Changing the boot limits also replaces the runtime.
+  A rejected resize or a change to the inspected revision fails the apply
+  without replacing the VM. Use `--reload` for a planned replacement.
+  Changing any other setting, including a boot limit, alongside CPU or
+  memory still follows the usual replacement path.
   Reapplying a Statefile with zero values recognizes the effective defaults
   of 1 vCPU and 512 MiB after a resize.
 - `vm patch` preserves omitted host settings and still replaces the runtime.
