@@ -27,6 +27,13 @@ and declared health-check policy. Environment values, secret data, resource
 payloads and health-check commands are omitted from this summary. URL
 credentials, query strings and fragments are omitted from summary sources.
 
+When only **HostConfig.Cpu**, **HostConfig.Memory** or both change on a
+running VM, apply uses [live resize](nanocl-vm-resize.md). Reserve capacity
+at boot with **MaxCpu** and **MaxMemory**. A rejected or partially completed
+resize fails apply without replacing the VM. Inspect **nanocl vm resources**
+before retrying. Other configuration changes, updates to stopped VMs and
+**--reload** use the usual runtime replacement path.
+
 Progress includes elapsed time and resource names, including when output is
 redirected. Long-running steps print a waiting update every 30 seconds in plain
 logs. Cargo rollout observations are labelled **pending** and describe phases
@@ -61,7 +68,8 @@ Follow logs of the deployed cargo
 Skip confirmation and show a concise Statefile summary
 
 **-r**, **--reload**  
-Perform an apply even if state didnt changed
+Force an update even if the configuration is unchanged. For VMs this
+replaces the runtime, including for CPU-only or memory-only changes.
 
 **--remove-orphans**  
 Remove orphaned elements

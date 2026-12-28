@@ -208,6 +208,14 @@ nanocl vm resize global.desktop --disk-size 34359738368
 
 Each value is the requested total, not an increment. `--disk-size` is bytes (the example requests 32 GiB). The VM must be running. Live resize only grows resources; requests below current QEMU capacity are rejected. A request equal to current capacity is accepted so that a previous persistence failure can be repaired.
 
+`nanocl state apply` uses the same resize endpoint when a running VM's only
+changes are to `HostConfig.Cpu`, `HostConfig.Memory` or both. For example,
+changing the allocation above to 4 vCPUs and 2048 MiB leaves the guest
+running. A rejected or partial resize fails the apply without attempting
+replacement. Inspect `nanocl vm resources` before retrying. Changing other
+settings (including the ceilings), updating a stopped VM, using `--reload`
+or running `vm patch` still uses runtime replacement.
+
 | Resource | Requirements and effect |
 | --- | --- |
 | CPU | At most the boot-time `MaxCpu`, up to 255 vCPUs. QEMU adds CPU devices; the guest must support and online them. |
@@ -333,7 +341,7 @@ CLI create/run/patch accepts `--cloud-init true|false`, `--cloud-init-user-data 
    docker pull ghcr.io/next-hat/nanocl-qemu:8.0.5.0-nightly
    ```
 
-   Nightly NanoCL builds default to this tag. Stable builds retain `ghcr.io/next-hat/nanocl-qemu:8.0.5.0`, which requires stable release publication. `HostConfig.Runtime` can select the nightly or an explicitly built local candidate. Pull updated nightly images explicitly because NanoCL uses `IfNotPresent`; an existing cached image is not refreshed automatically. NanoCL requires the image labels `io.nanocl.vm-runtime-api=0.19` and `io.nanocl.vm-qmp=1`; an older runtime without those contracts is rejected before replacement.
+   Nightly NanoCL builds default to this tag. Stable builds retain `ghcr.io/next-hat/nanocl-qemu:8.0.5.0`, which requires stable release publication. `HostConfig.Runtime` can select the nightly or an explicitly built local candidate. Pull updated nightly images explicitly because NanoCL uses `IfNotPresent` and keeps cached images. NanoCL checks for `io.nanocl.vm-runtime-api=0.19`, `io.nanocl.vm-qmp=1` and `io.nanocl.vm-resize=1` before replacing a runtime.
 
 2. Recreate the cluster and its database/state, then apply current NanoCL Statefiles. Use `HostConfig.NetworkMode` with a named Docker bridge and DHCP-capable guest images.
 3. VM creation assigns and persists a MAC when the Statefile omits it; an explicit `MacAddress` must be valid and unique. Existing definitions are not backfilled or adopted.

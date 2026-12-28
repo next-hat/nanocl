@@ -15,6 +15,7 @@ use nanocld_client::stubs::{
   secret::{SecretPartial, SecretUpdate},
   statefile::Statefile,
   system::{EventActorKind, NativeEventAction, ObjPsStatusKind},
+  vm::VmResizeOptions,
   vm_spec::{VmSpecPartial, VmSpecUpdate},
 };
 
@@ -22,7 +23,7 @@ use crate::{
   config::CliConfig,
   models::{
     StateApplyOpts, StateCargoReceipt, StateLogsOpts, StateOutput,
-    StateOutputEvent, StateRef,
+    StateOutputEvent, StateRef, VmApplyAction,
   },
   utils::{self, cargo::cargo_spec_from_revision},
 };
@@ -128,19 +129,43 @@ fn vm_spec_for_comparison(
   Ok(desired)
 }
 
-fn vm_specs_match(
-  current: &VmSpecPartial,
+fn vm_apply_action(
+  mut current: VmSpecPartial,
   desired: &VmSpecPartial,
-) -> IoResult<bool> {
-  let mut desired = vm_spec_for_comparison(desired, current)?;
-  let mut current = current.clone();
+  actual: &ObjPsStatusKind,
+  reload: bool,
+) -> IoResult<VmApplyAction> {
+  let mut desired = vm_spec_for_comparison(desired, &current)?;
+  if reload {
+    return Ok(VmApplyAction::Replace);
+  }
   for config in [&mut current.init_container, &mut desired.init_container]
     .into_iter()
     .flatten()
   {
     normalize_container_map_keys(config);
   }
-  Ok(current == desired)
+  if current == desired {
+    return Ok(VmApplyAction::Unchanged);
+  }
+  // Compare the entire normalized declaration except for the two live
+  // resources. A change to either boot limit still requires replacement.
+  if *actual == ObjPsStatusKind::Start
+    && let (Some(from), Some(to)) =
+      (&mut current.host_config, &desired.host_config)
+  {
+    let options = VmResizeOptions {
+      cpu: (from.cpu != to.cpu).then_some(to.cpu),
+      memory: (from.memory != to.memory).then_some(to.memory),
+      disk_size: None,
+    };
+    from.cpu = to.cpu;
+    from.memory = to.memory;
+    if current == desired {
+      return Ok(VmApplyAction::Resize(options));
+    }
+  }
+  Ok(VmApplyAction::Replace)
 }
 
 async fn apply_matching_vm(
@@ -485,33 +510,54 @@ async fn state_apply(
                 .await?;
               }
               Some(inspect) => {
-                let cmp: VmSpecPartial = inspect.spec.into();
-                if !vm_specs_match(&cmp, &vm)? || opts.reload {
-                  let update: VmSpecUpdate = vm.clone().into();
-                  utils::progress::set_state_message(
-                    &pg, summary, "Updating", output,
-                  )?;
-                  utils::process::wait_process_operation(
-                    key,
-                    EventActorKind::Vm,
-                    NativeEventAction::Update,
-                    client,
-                    client.patch_vm_operation(key, &update),
-                  )
-                  .await?;
-                  utils::progress::set_state_message(
-                    &pg, summary, "Updated", output,
-                  )?;
-                } else {
-                  return apply_matching_vm(
-                    client,
-                    key,
-                    &inspect.status.actual,
-                    &pg,
-                    summary,
-                    output,
-                  )
-                  .await;
+                let actual = &inspect.status.actual;
+                match vm_apply_action(
+                  inspect.spec.into(),
+                  &vm,
+                  actual,
+                  opts.reload,
+                )? {
+                  VmApplyAction::Unchanged => {
+                    return apply_matching_vm(
+                      client, key, actual, &pg, summary, output,
+                    )
+                    .await;
+                  }
+                  VmApplyAction::Resize(options) => {
+                    utils::progress::set_state_message(
+                      &pg, summary, "Resizing", output,
+                    )?;
+                    // A failed resize may already have changed QEMU. Never
+                    // fall back to a destructive PATCH after an error.
+                    let resources = client.resize_vm(key, &options).await?;
+                    if !resources.persistent {
+                      return Err(IoError::other(
+                        "StateApply",
+                        &format!(
+                          "VM {key} resize was not persisted. Check \
+                           nanocl vm resources {key} before restarting",
+                        ),
+                      ));
+                    }
+                    return Ok("Resized");
+                  }
+                  VmApplyAction::Replace => {
+                    let update: VmSpecUpdate = vm.into();
+                    utils::progress::set_state_message(
+                      &pg, summary, "Updating", output,
+                    )?;
+                    utils::process::wait_process_operation(
+                      key,
+                      EventActorKind::Vm,
+                      NativeEventAction::Update,
+                      client,
+                      client.patch_vm_operation(key, &update),
+                    )
+                    .await?;
+                    utils::progress::set_state_message(
+                      &pg, summary, "Updated", output,
+                    )?;
+                  }
                 }
               }
             }
@@ -785,6 +831,80 @@ mod tests {
   use ntex::{util::Bytes, web};
 
   use super::*;
+
+  fn vm_specs_match(
+    current: &VmSpecPartial,
+    desired: &VmSpecPartial,
+  ) -> IoResult<bool> {
+    Ok(
+      vm_apply_action(
+        current.clone(),
+        desired,
+        &ObjPsStatusKind::Start,
+        false,
+      )? == VmApplyAction::Unchanged,
+    )
+  }
+
+  #[test]
+  fn vm_apply_selects_live_resize_only_for_running_resource_changes() {
+    use ObjPsStatusKind::{Start, Stop};
+    use VmApplyAction::{Replace, Resize, Unchanged};
+    use nanocld_client::stubs::vm_spec::VmHostConfig;
+
+    let current = VmSpecPartial {
+      name: "guest".into(),
+      image: "/vm.qcow2".into(),
+      mac_address: Some("02:ab:cd:ef:00:01".into()),
+      console: Some(true),
+      host_config: Some(VmHostConfig {
+        cpu: 2,
+        memory: 1024,
+        max_cpu: Some(8),
+        max_memory: Some(4096),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    let plan = |desired: &VmSpecPartial, actual, reload| {
+      vm_apply_action(current.clone(), desired, &actual, reload).unwrap()
+    };
+    let mut desired = current.clone();
+    desired.mac_address = None;
+    desired.console = None;
+    assert_eq!(plan(&desired, Start, false), Unchanged);
+    for (cpu, memory) in [
+      (Some(4), None),
+      (None, Some(2048)),
+      (Some(4), Some(2048)),
+      // Unsupported requests go through resize validation, never PATCH.
+      (Some(1), None),
+      (None, Some(1025)),
+      (Some(9), None),
+    ] {
+      let config = desired.host_config.as_mut().unwrap();
+      config.cpu = cpu.unwrap_or(2);
+      config.memory = memory.unwrap_or(1024);
+      assert_eq!(
+        plan(&desired, Start, false),
+        Resize(VmResizeOptions {
+          cpu,
+          memory,
+          disk_size: None
+        })
+      );
+      assert_eq!(plan(&desired, Stop, false), Replace);
+      assert_eq!(plan(&desired, Start, true), Replace);
+    }
+    desired.host_config.as_mut().unwrap().cpu = 4;
+    desired.console = Some(false);
+    assert_eq!(plan(&desired, Start, false), Replace);
+    desired.console = None;
+    desired.host_config.as_mut().unwrap().max_cpu = Some(6);
+    assert_eq!(plan(&desired, Start, false), Replace);
+    desired.image = "/another.qcow2".into();
+    assert!(vm_apply_action(current, &desired, &Start, true).is_err());
+  }
 
   #[test]
   fn apply_optional_read_only_treats_http_404_as_missing() {

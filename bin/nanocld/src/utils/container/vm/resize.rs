@@ -407,6 +407,25 @@ pub(crate) async fn runtime_resources(
   })
 }
 
+/// Only observed CPU/RAM changes create a new database revision. Disk
+/// growth lives in the image and a same-target retry can repair the file alone.
+fn resized_spec(
+  spec: &VmSpec,
+  observed: &VmRuntimeResources,
+) -> IoResult<Option<VmSpecPartial>> {
+  if configured_resources(&spec.host_config)? == *observed {
+    return Ok(None);
+  }
+  let mut revision: VmSpecPartial = spec.clone().into();
+  let config = revision
+    .host_config
+    .as_mut()
+    .expect("VmSpec has HostConfig");
+  config.cpu = observed.cpu;
+  config.memory = observed.memory;
+  Ok(Some(revision))
+}
+
 async fn persist(
   vm: &Vm,
   runtime: &ContainerInspectResponse,
@@ -419,11 +438,7 @@ async fn persist(
   // File first: a DB outage must not make a successful hot-add disappear at
   // container restart. A same-target retry repairs a missing history revision.
   write_resources(&directory, current).await?;
-  if configured_resources(&vm.spec.host_config)? != *current {
-    let mut spec: VmSpecPartial = vm.spec.clone().into();
-    let config = spec.host_config.as_mut().expect("VmSpec has HostConfig");
-    config.cpu = current.cpu;
-    config.memory = current.memory;
+  if let Some(spec) = resized_spec(&vm.spec, current)? {
     VmDb::update_from_spec_owned(
       &vm.spec.vm_key,
       &spec,
@@ -618,6 +633,42 @@ pub(crate) async fn resize(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn resize_revision_round_trips_observed_resources_without_changing_boot() {
+    use crate::models::SpecDb;
+
+    let boot = VmSpec {
+      vm_key: "global.guest".into(),
+      name: "guest".into(),
+      image: "/vm.qcow2".into(),
+      version: "v0.19.0".into(),
+      host_config: VmHostConfig {
+        cpu: 2,
+        memory: 1024,
+        max_cpu: Some(8),
+        max_memory: Some(4096),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    for (cpu, memory) in [(4, 1024), (2, 2048), (4, 2048)] {
+      let observed = VmRuntimeResources {
+        cpu,
+        memory,
+        ..configured_resources(&boot.host_config).unwrap()
+      };
+      let spec = resized_spec(&boot, &observed).unwrap().unwrap();
+      let stored =
+        SpecDb::try_from_vm_partial(&boot.vm_key, &boot.version, &spec)
+          .unwrap();
+      let restored = stored.try_to_vm_spec().unwrap();
+      assert_eq!(restored.host_config.cpu, cpu);
+      assert_eq!(restored.host_config.memory, memory);
+      assert!(same_boot_spec(&restored, &boot));
+      assert!(resized_spec(&restored, &observed).unwrap().is_none());
+    }
+  }
 
   #[test]
   fn resource_limits_and_grow_only_targets_are_checked_before_mutation() {
