@@ -198,7 +198,17 @@ HostConfig:
   Kvm: true
 ```
 
-The equivalent CLI flags are `--max-cpu` and `--max-memory` on `vm create`, `vm run`, and `vm patch`. Existing containers need replacement with the updated runtime and desired ceilings before they can use CPU or memory hot-add. The image must advertise `io.nanocl.vm-resize=1`; selecting a new image tag does not modify an already-created container.
+The equivalent CLI flags are `--max-cpu` and `--max-memory` on `vm create`, `vm run`, and `vm patch`.
+
+If the running container lacks `io.nanocl.vm-resize=1`, both live resize
+and `nanocl vm resources` fail. Set `HostConfig.Runtime` to a NanoCL 0.19
+image advertising `io.nanocl.vm-runtime-api=0.19`, `io.nanocl.vm-qmp=1` and
+`io.nanocl.vm-resize=1`. If you reuse a cached tag, pull the updated image
+explicitly because NanoCL uses `IfNotPresent`. Pulling an image leaves the
+running container unchanged. Review the Statefile and its boot ceilings,
+then schedule downtime for `nanocl state apply -s Statefile.yml --reload`.
+This forces updates across the file. Once the VM is running again, check
+the allocation with `nanocl vm resources KEY`.
 
 ```sh
 nanocl vm resources global.desktop
@@ -218,7 +228,8 @@ It reports `Resized` only when QEMU and the persisted configuration match
 both requested totals.
 
 A rejected or partial resize fails the apply without attempting replacement.
-Inspect `nanocl vm resources` before retrying. If the VM started without
+On a resize-capable runtime, inspect `nanocl vm resources KEY` before
+retrying. If the VM started without
 headroom, plan downtime and set higher ceilings or use `--reload` to replace
 the runtime with the new allocation. Changes to other mutable settings,
 updates to stopped VMs and `vm patch` also replace the runtime. Changing

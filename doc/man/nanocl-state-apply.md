@@ -34,17 +34,23 @@ the resource cannot grow live. Shrinking, exceeding a limit or increasing
 memory by anything other than a multiple of 128 MiB fails apply without
 replacing the VM. If the VM specification changes after inspection, the
 daemon rejects the resize. Review the new specification before reapplying.
-After a partial resize, inspect **nanocl vm resources**
-before retrying. For a planned replacement, use **--reload** with a valid
-configuration. Changes to other mutable settings and updates to stopped VMs
-also replace the runtime. Changing the disk image or MAC address requires a
-new VM.
+Changes to other mutable settings and updates to stopped VMs replace
+the runtime. Changing the disk image or MAC address requires a new VM.
 
 For running VMs with an explicit **HostConfig**, apply also checks live CPU
-and memory totals and persistence before reporting **Unchanged**. If the
-check fails, apply stops without modifying that VM. Inspect **nanocl vm
-resources** before retrying. Returning to a smaller allocation requires a
-planned replacement with **--reload**.
+and memory totals and persistence before reporting **Unchanged**. If this
+read-only check fails, apply stops before processing later Statefile entries.
+
+- If the runtime lacks `io.nanocl.vm-resize=1`, **nanocl vm resources** also
+  fails. Set **HostConfig.Runtime** to a
+  [compatible NanoCL 0.19 image](../vm-runtime.md#live-resource-growth).
+  Schedule downtime and run **nanocl state apply** with **--reload**.
+  Review the entire Statefile first, since **--reload** can also update
+  other VMs, Cargoes and Resources.
+- After a partial resize or other verification failure, run
+  `nanocl vm resources KEY` before retrying. If QEMU is temporarily
+  unavailable, restore access and reapply. Returning to a smaller allocation
+  requires a planned replacement with **--reload**.
 
 Progress includes elapsed time and resource names, including when output is
 redirected. Long-running steps print a waiting update every 30 seconds in plain
