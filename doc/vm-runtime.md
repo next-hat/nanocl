@@ -211,10 +211,14 @@ Each value is the requested total, not an increment. `--disk-size` is bytes (the
 `nanocl state apply` uses the same resize endpoint when a running VM's only
 changes are to `HostConfig.Cpu`, `HostConfig.Memory` or both. For example,
 changing the allocation above to 4 vCPUs and 2048 MiB leaves the guest
-running. A rejected or partial resize fails the apply without attempting
-replacement. Inspect `nanocl vm resources` before retrying. Changing other
-settings (including the ceilings), updating a stopped VM, using `--reload`
-or running `vm patch` still uses runtime replacement.
+running. During comparison, `Cpu: 0` means 1 vCPU and `Memory: 0` means
+512 MiB. Reapplying the same file after a resize recognizes those defaults.
+
+A rejected or partial resize fails the apply without attempting replacement.
+Inspect `nanocl vm resources` before retrying. If the VM started without
+headroom, plan downtime and set higher ceilings or use `--reload` to replace
+the runtime with the new allocation. Other configuration changes, updates
+to stopped VMs and `vm patch` also replace the runtime.
 
 | Resource | Requirements and effect |
 | --- | --- |

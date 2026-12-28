@@ -29,10 +29,13 @@ credentials, query strings and fragments are omitted from summary sources.
 
 When only **HostConfig.Cpu**, **HostConfig.Memory** or both change on a
 running VM, apply uses [live resize](nanocl-vm-resize.md). Reserve capacity
-at boot with **MaxCpu** and **MaxMemory**. A rejected or partially completed
-resize fails apply without replacing the VM. Inspect **nanocl vm resources**
-before retrying. Other configuration changes, updates to stopped VMs and
-**--reload** use the usual runtime replacement path.
+at boot with **MaxCpu** and **MaxMemory**. Without the corresponding limit,
+the resource cannot grow live. Shrinking, exceeding a limit or increasing
+memory by anything other than a multiple of 128 MiB fails apply without
+replacing the VM. After a partial resize, inspect **nanocl vm resources**
+before retrying. For a planned replacement, use **--reload** with a valid
+configuration. Other configuration changes and updates to stopped VMs also
+use the usual runtime replacement path.
 
 Progress includes elapsed time and resource names, including when output is
 redirected. Long-running steps print a waiting update every 30 seconds in plain

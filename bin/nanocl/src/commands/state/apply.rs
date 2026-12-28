@@ -16,7 +16,7 @@ use nanocld_client::stubs::{
   statefile::Statefile,
   system::{EventActorKind, NativeEventAction, ObjPsStatusKind},
   vm::VmResizeOptions,
-  vm_spec::{VmSpecPartial, VmSpecUpdate},
+  vm_spec::{VmHostConfig, VmSpecPartial, VmSpecUpdate},
 };
 
 use crate::{
@@ -138,6 +138,20 @@ fn vm_apply_action(
   let mut desired = vm_spec_for_comparison(desired, &current)?;
   if reload {
     return Ok(VmApplyAction::Replace);
+  }
+  // QEMU boots zero-valued resources at their defaults. Resize persists
+  // both observed totals, even when only one resource changed.
+  let defaults = VmHostConfig::default();
+  for host in [&mut current.host_config, &mut desired.host_config]
+    .into_iter()
+    .flatten()
+  {
+    if host.cpu == 0 {
+      host.cpu = defaults.cpu;
+    }
+    if host.memory == 0 {
+      host.memory = defaults.memory;
+    }
   }
   for config in [&mut current.init_container, &mut desired.init_container]
     .into_iter()
@@ -850,7 +864,6 @@ mod tests {
   fn vm_apply_selects_live_resize_only_for_running_resource_changes() {
     use ObjPsStatusKind::{Start, Stop};
     use VmApplyAction::{Replace, Resize, Unchanged};
-    use nanocld_client::stubs::vm_spec::VmHostConfig;
 
     let current = VmSpecPartial {
       name: "guest".into(),
@@ -904,6 +917,55 @@ mod tests {
     assert_eq!(plan(&desired, Start, false), Replace);
     desired.image = "/another.qcow2".into();
     assert!(vm_apply_action(current, &desired, &Start, true).is_err());
+  }
+
+  #[test]
+  fn vm_apply_reuses_effective_defaults_after_resize() {
+    use ObjPsStatusKind::Start;
+    use VmApplyAction::{Replace, Resize, Unchanged};
+
+    for (cpu, memory, expected) in [
+      (4, 0, serde_json::json!({"Cpu": 4})),
+      (0, 2048, serde_json::json!({"Memory": 2048})),
+    ] {
+      let mut current = VmSpecPartial {
+        name: "guest".into(),
+        image: "/vm.qcow2".into(),
+        mac_address: Some("02:ab:cd:ef:00:01".into()),
+        host_config: Some(VmHostConfig {
+          cpu: 0,
+          memory: 0,
+          max_cpu: Some(8),
+          max_memory: Some(4096),
+          ..Default::default()
+        }),
+        ..Default::default()
+      };
+      let mut desired = current.clone();
+      let host = desired.host_config.as_mut().unwrap();
+      host.cpu = cpu;
+      host.memory = memory;
+      let original = desired.clone();
+      let Resize(options) =
+        vm_apply_action(current.clone(), &desired, &Start, false).unwrap()
+      else {
+        panic!("expected live resize");
+      };
+      options.validate().unwrap();
+      assert_eq!(serde_json::to_value(&options).unwrap(), expected);
+      let stored = current.host_config.as_mut().unwrap();
+      stored.cpu = options.cpu.unwrap_or(1);
+      stored.memory = options.memory.unwrap_or(512);
+      assert_eq!(
+        vm_apply_action(current.clone(), &desired, &Start, false).unwrap(),
+        Unchanged
+      );
+      assert_eq!(
+        vm_apply_action(current, &desired, &Start, true).unwrap(),
+        Replace
+      );
+      assert_eq!(desired, original);
+    }
   }
 
   #[test]
@@ -1189,6 +1251,8 @@ mod tests {
 
   struct VmApplyRequests {
     paths: Vec<String>,
+    mutations: Vec<Value>,
+    resize_persistent: Option<bool>,
     conditions: Option<Value>,
     started: Option<oneshot::Sender<()>>,
     events: Option<mpsc::UnboundedReceiver<Result<Bytes, std::io::Error>>>,
@@ -1258,11 +1322,58 @@ mod tests {
     }
   }
 
+  async fn inspect_running_vm(req: web::HttpRequest) -> web::HttpResponse {
+    let requests = req.app_value::<Arc<Mutex<VmApplyRequests>>>().unwrap();
+    requests.lock().unwrap().paths.push(req.path().to_owned());
+    let mut vm = nanocld_client::stubs::vm::VmInspect::default();
+    vm.status.actual = ObjPsStatusKind::Start;
+    vm.status.wanted = ObjPsStatusKind::Start;
+    vm.spec.name = "guest".into();
+    vm.spec.vm_key = "global.guest".into();
+    vm.spec.image = "/vm.qcow2".into();
+    vm.spec.mac_address = Some("02:ab:cd:ef:00:01".into());
+    vm.spec.metadata = Some(insert_nanocl_group(&None, "vm.yml"));
+    vm.spec.host_config.cpu = 2;
+    vm.spec.host_config.memory = 512;
+    vm.spec.host_config.max_cpu = Some(8);
+    web::HttpResponse::Ok().json(&vm)
+  }
+
+  async fn update_running_vm(
+    req: web::HttpRequest,
+    body: Bytes,
+  ) -> web::HttpResponse {
+    let requests = req.app_value::<Arc<Mutex<VmApplyRequests>>>().unwrap();
+    let mut requests = requests.lock().unwrap();
+    requests.paths.push(req.path().to_owned());
+    requests
+      .mutations
+      .push(serde_json::from_slice(&body).unwrap());
+    if req.method() == ntex::http::Method::PATCH {
+      return web::HttpResponse::Ok()
+        .set_header(
+          "X-Nanocl-Operation",
+          "a54feac1-3cdf-43bd-9f02-1ad2183f9e92",
+        )
+        .build();
+    }
+    let Some(persistent) = requests.resize_persistent else {
+      return web::HttpResponse::Conflict()
+        .json(&serde_json::json!({"msg": "VM resize rejected"}));
+    };
+    web::HttpResponse::Ok().json(&serde_json::json!({
+      "Cpu": 4, "Memory": 512, "MaxCpu": 8, "MaxMemory": 512,
+      "DiskSize": 1073741824, "Persistent": persistent
+    }))
+  }
+
   fn vm_apply_fixture(reject_start: bool) -> VmApplyFixture {
     let (start, started) = oneshot::channel();
     let (events, stream) = mpsc::unbounded();
     let requests = Arc::new(Mutex::new(VmApplyRequests {
       paths: Vec::new(),
+      mutations: Vec::new(),
+      resize_persistent: Some(true),
       conditions: None,
       started: Some(start),
       events: Some(stream),
@@ -1270,10 +1381,20 @@ mod tests {
     }));
     let server_requests = requests.clone();
     let server = web::test::server(async move |_| {
+      let vm = format!("/v{NANOCLD_DEFAULT_VERSION}/vms/global.guest");
       web::App::new()
         .with_config(
           web::WebAppConfig::new().set_value(server_requests.clone()),
         )
+        .service(
+          web::resource(format!("{vm}/inspect"))
+            .route(web::get().to(inspect_running_vm)),
+        )
+        .service(
+          web::resource(format!("{vm}/resize"))
+            .route(web::post().to(update_running_vm)),
+        )
+        .service(web::resource(vm).route(web::patch().to(update_running_vm)))
         .service(
           web::resource(format!("/v{NANOCLD_DEFAULT_VERSION}/events/watch"))
             .route(web::post().to(watch_vm_start)),
@@ -1296,6 +1417,93 @@ mod tests {
       requests,
       started,
       events,
+    }
+  }
+
+  #[ntex::test]
+  async fn vm_apply_checks_resize_persistence_and_only_patches_on_reload() {
+    use clap::Parser;
+
+    let vm = format!("/v{NANOCLD_DEFAULT_VERSION}/vms/global.guest");
+    let state = StateRef {
+      raw: String::new(),
+      root: Default::default(),
+      format: Default::default(),
+      location: "vm.yml".into(),
+      data: serde_json::from_value(serde_json::json!({
+        "ApiVersion": "v0.19.0",
+        "VirtualMachines": [{
+          "Name": "guest", "Image": "/vm.qcow2",
+          "HostConfig": {"Cpu": 4, "Memory": 0, "MaxCpu": 8}
+        }]
+      }))
+      .unwrap(),
+    };
+    for (reload, persistent) in [
+      (false, Some(true)),
+      (false, Some(false)),
+      (false, None),
+      (true, None),
+    ] {
+      let fixture = vm_apply_fixture(false);
+      fixture.requests.lock().unwrap().resize_persistent = persistent;
+      fixture
+        .events
+        .unbounded_send(Ok(vm_event(false, "update", "global.guest", "Vm")))
+        .unwrap();
+      fixture.events.close_channel();
+      let cli = CliConfig {
+        client: fixture.client,
+        host: String::new(),
+        context: Default::default(),
+        user_config: Default::default(),
+      };
+      let mut opts = StateApplyOpts::try_parse_from(["apply"]).unwrap();
+      opts.reload = reload;
+      let progress = MultiProgress::with_draw_target(
+        indicatif::ProgressDrawTarget::hidden(),
+      );
+      let mut items = Vec::new();
+      let result = state_apply(
+        &cli,
+        &opts,
+        &state,
+        &progress,
+        &ProgressBar::hidden(),
+        &mut items,
+        None,
+      )
+      .await;
+      let requests = fixture.requests.lock().unwrap();
+      if reload {
+        result.unwrap();
+        assert_eq!(
+          requests.paths,
+          [
+            format!("{vm}/inspect"),
+            format!("/v{NANOCLD_DEFAULT_VERSION}/events/watch"),
+            vm.clone()
+          ]
+        );
+        assert_eq!(requests.mutations[0]["HostConfig"]["Memory"], 0);
+        assert_eq!(items[0].message(), "Running");
+      } else {
+        assert_eq!(
+          requests.paths,
+          [format!("{vm}/inspect"), format!("{vm}/resize")]
+        );
+        assert_eq!(requests.mutations, [serde_json::json!({"Cpu": 4})]);
+        match persistent {
+          Some(true) => {
+            result.unwrap();
+            assert_eq!(items[0].message(), "Resized");
+          }
+          Some(false) => {
+            assert!(result.unwrap_err().to_string().contains("not persisted"))
+          }
+          None => assert!(result.is_err()),
+        }
+      }
     }
   }
 
