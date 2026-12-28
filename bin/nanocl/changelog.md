@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.19.0] - unreleased
 
+### Breaking
+
+- Moving from 0.18 to 0.19 requires recreating the entire cluster from
+  Statefiles. Use the 0.19 CLI and daemon together.
+
 ### Added
 
 - `nanocl vm resize` can add vCPUs and RAM to a running VM without a restart.
@@ -59,8 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   An omitted `MaxCpu` or `MaxMemory` leaves no room to grow that resource.
   A rejected resize or a change to the inspected revision fails the apply
   without replacing the VM. Use `--reload` for a planned replacement.
-  Changing any other setting, including a boot limit, alongside CPU or
-  memory still follows the usual replacement path.
+  Changing CPU or memory alongside another mutable setting, such as a
+  boot limit, still replaces the runtime. Changing the disk image or MAC
+  address requires a new VM.
+  When a running VM's declared `HostConfig` matches the saved specification,
+  apply checks QEMU and persistence before reporting `Unchanged`.
   Reapplying a Statefile with zero values recognizes the effective defaults
   of 1 vCPU and 512 MiB after a resize.
 - `vm patch` preserves omitted host settings and still replaces the runtime.

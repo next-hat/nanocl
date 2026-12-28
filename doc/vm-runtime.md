@@ -214,14 +214,23 @@ changing the allocation above to 4 vCPUs and 2048 MiB leaves the guest
 running. During comparison, `Cpu: 0` means 1 vCPU and `Memory: 0` means
 512 MiB. Reapplying the same file after a resize recognizes those defaults.
 Apply sends both effective totals and the inspected specification key.
-It reports success only when QEMU and the persisted configuration match
+It reports `Resized` only when QEMU and the persisted configuration match
 both requested totals.
 
 A rejected or partial resize fails the apply without attempting replacement.
 Inspect `nanocl vm resources` before retrying. If the VM started without
 headroom, plan downtime and set higher ceilings or use `--reload` to replace
-the runtime with the new allocation. Other configuration changes, updates
-to stopped VMs and `vm patch` also replace the runtime.
+the runtime with the new allocation. Changes to other mutable settings,
+updates to stopped VMs and `vm patch` also replace the runtime. Changing
+the disk image or MAC address requires a new VM.
+
+If a running VM's declaration matches the database and includes `HostConfig`,
+apply reads `vm resources` before reporting `Unchanged`. A failed read,
+different totals or `Persistent: false` fails the check without mutating
+the VM. For example, QEMU may have gained CPUs before a database write
+failed. Reapplying the original file cannot remove those CPUs. Inspect
+`nanocl vm resources KEY`, then retry the larger totals to repair persistence
+or plan downtime and apply the smaller allocation with `--reload`.
 
 | Resource | Requirements and effect |
 | --- | --- |

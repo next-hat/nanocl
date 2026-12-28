@@ -11,6 +11,7 @@ use super::DisplayFormat;
 #[derive(Debug, PartialEq)]
 pub(crate) enum VmApplyAction {
   Unchanged,
+  Verify(nanocl_stubs::vm::VmResizeOptions),
   Resize(nanocl_stubs::vm::VmResizeOptions),
   Replace,
 }
