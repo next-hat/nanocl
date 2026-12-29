@@ -222,22 +222,46 @@ impl CargoDb {
     spec: uuid::Uuid,
     pool: &Pool,
   ) -> IoResult<CreationSpecs> {
+    Ok(
+      Self::resize_evidence(incarnation, Some(spec), pool)
+        .await?
+        .map(|(_, ids)| ids)
+        .unwrap_or_default(),
+    )
+  }
+
+  /// During recovery the desired revision already points at the interrupted
+  /// rollout. Look up the last completed resize for this incarnation and
+  /// require its exact IDs and creation labels before using that revision.
+  pub(crate) async fn resize_evidence(
+    incarnation: uuid::Uuid,
+    spec: Option<uuid::Uuid>,
+    pool: &Pool,
+  ) -> IoResult<Option<(uuid::Uuid, CreationSpecs)>> {
     run_query_owned(pool, (), move |conn| {
-      let evidence = operations::table
+      let mut query = operations::table
         .filter(operations::incarnation_key.eq(incarnation))
-        .filter(operations::spec_key.eq(spec))
+        .filter(operations::resource_kind.eq("Cargo"))
         .filter(operations::action.eq("resize"))
         .filter(operations::outcome.eq("completed"))
-        .select(operations::diagnostic)
-        .first::<Option<serde_json::Value>>(conn)
-        .optional()
-        .map_err(Self::map_err)?
-        .flatten();
-      match evidence {
-        Some(value) => serde_json::from_value(value["CreationSpecs"].clone())
-          .map_err(IoError::from),
-        None => Ok(CreationSpecs::new()),
+        .into_boxed();
+      if let Some(key) = spec {
+        query = query.filter(operations::spec_key.eq(key));
       }
+      let row = query
+        .order((operations::completed_at.desc(), operations::key.desc()))
+        .select((operations::spec_key, operations::diagnostic))
+        .first::<(uuid::Uuid, Option<serde_json::Value>)>(conn)
+        .optional()
+        .map_err(Self::map_err)?;
+      let Some((revision, diagnostic)) = row else {
+        return Ok(None);
+      };
+      let evidence = diagnostic.ok_or_else(|| {
+        IoError::invalid_data("Cargo resize", "Missing creation evidence")
+      })?;
+      let ids = serde_json::from_value(evidence["CreationSpecs"].clone())?;
+      Ok(Some((revision, ids)))
     })
     .await
   }

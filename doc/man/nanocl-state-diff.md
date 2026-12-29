@@ -44,8 +44,10 @@ piped output and JSON always print directly. If `less` is unavailable, text
 prints directly. Empty default diffs stay silent; summaries report the plan
 even when no configuration changes are visible.
 
-See [Preview Statefile changes](../state-diff.md) for comparison rules, JSON
-output, and examples.
+For Cargos and Jobs, **--summary** and **--json** distinguish
+[limit changes without replacement](../container-resize.md) from Job
+changes that replace the Job and start a new run. Omitting a previously
+declared limit requires an explicit **--reload**.
 
 ## OPTIONS
 

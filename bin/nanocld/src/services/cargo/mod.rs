@@ -1841,6 +1841,15 @@ mod tests {
 
   #[ntex::test]
   async fn abandoned_update_preserves_the_intact_previous_generation() {
+    check_abandoned_update(false).await;
+  }
+
+  #[ntex::test]
+  async fn abandoned_update_recovers_the_resized_revision() {
+    check_abandoned_update(true).await;
+  }
+
+  async fn check_abandoned_update(resize: bool) {
     use crate::utils::container::cargo::{
       LABEL_OPERATION, LABEL_SPEC, recovery::recover_one,
     };
@@ -1902,6 +1911,35 @@ mod tests {
     assert!(before.values().all(
       |runtime| runtime["Labels"][LABEL_SPEC] == cargo.spec.key.to_string()
     ));
+
+    // Repeated resizes leave both Docker creation labels untouched. The
+    // interrupted replacement must report the last saved revision.
+    let mut previous = cargo.spec.key;
+    if resize {
+      for limit in [64, 96] {
+        let body = serde_json::json!({
+          "ExpectedSpecKey": previous,
+          "Containers": [{"PidsLimit": limit}, {}]
+        });
+        let response = system
+          .client
+          .send_post(
+            &format!("{ENDPOINT}/{key}/resize"),
+            Some(body),
+            None::<String>,
+          )
+          .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let saved = response
+          .json::<nanocl_stubs::resize::ContainerResizeResult>()
+          .await
+          .unwrap();
+        assert_ne!(saved.spec_key, previous);
+        assert_eq!(saved.live_containers, 1);
+        previous = saved.spec_key;
+      }
+      assert_eq!(cargo_runtime_snapshot(&system, &key).await, before);
+    }
 
     // B removes A's init, renames its app and requires a shared sandbox.
     let mut replacement = spec;
@@ -1992,7 +2030,7 @@ mod tests {
     assert!(settled.completed_at.is_some());
     assert_eq!(
       settled.diagnostic.as_ref().unwrap()["ObservedSpecKey"],
-      cargo.spec.key.to_string()
+      previous.to_string()
     );
     let observed = inspect_cargo_fixture(&system, &key).await;
     assert_eq!(

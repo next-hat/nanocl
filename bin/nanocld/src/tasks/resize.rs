@@ -222,10 +222,12 @@ async fn run(
       if error.inner.kind() == std::io::ErrorKind::WouldBlock {
         return partial_failure(error);
       }
+      // Docker has replied and the transaction has returned. No late
+      // runtime write remains, so allow a guarded retry after inspection.
       log::error!("Failed to persist resize for {kind} {name} revision {key}: {error}");
       IoError::other(
         "Container resize",
-        "Resize persistence is uncertain. Inspect the current revision, run and Docker limits before retrying with fresh keys",
+        "Resize persistence is uncertain. Inspect the revision, run and Docker limits. Retry with the currently observed keys",
       )
     })?;
   if changed {

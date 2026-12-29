@@ -379,6 +379,55 @@ fn plan_orphans(
   Ok(items)
 }
 
+fn apply_reason(
+  kind: &str,
+  before: Option<&Value>,
+  after: &Value,
+  reload: bool,
+) -> IoResult<Option<&'static str>> {
+  let Some(before) = before else {
+    return Ok(None);
+  };
+  if reload {
+    return Ok(match kind {
+      "job" => Some("apply --reload replaces the job and starts a new run"),
+      "cargo" | "vm" | "resource" => Some("apply --reload forces an update"),
+      _ => None,
+    });
+  }
+  if before == after {
+    return Ok(None);
+  }
+  // Compare the same typed declarations as apply. The preview has no
+  // runtime identity and never sends the resulting request to the daemon.
+  let invalid = |err: serde_json::Error| input_error("declaration", err.into());
+  let spec = uuid::Uuid::nil();
+  let resize = match kind {
+    "job" => super::apply::job_resize(
+      serde_json::from_value(before.clone()).map_err(invalid)?,
+      &serde_json::from_value(after.clone()).map_err(invalid)?,
+      spec,
+      None,
+    ),
+    "cargo" => super::apply::cargo_resize(
+      &serde_json::from_value(before.clone()).map_err(invalid)?,
+      &serde_json::from_value(after.clone()).map_err(invalid)?,
+      spec,
+    ),
+    _ => return Ok(None),
+  };
+  Ok(match resize {
+    Ok(Some(request)) if !request.verify_only => {
+      Some("apply changes container limits without replacement")
+    }
+    Ok(None) if kind == "job" => {
+      Some("apply replaces the job and starts a new run")
+    }
+    Err(_) => Some("removing a container limit requires apply --reload"),
+    _ => None,
+  })
+}
+
 pub(super) async fn exec_state_diff(
   cli_conf: &CliConfig,
   opts: &StateDiffOpts,
@@ -445,14 +494,7 @@ pub(super) async fn exec_state_diff(
           Some(current_mac),
         )?;
       }
-      let reason = if before.is_some()
-        && opts.reload
-        && matches!(kind.as_str(), "cargo" | "job" | "vm" | "resource")
-      {
-        Some("apply --reload forces an update")
-      } else {
-        None
-      };
+      let reason = apply_reason(&kind, before.as_ref(), &after, opts.reload)?;
       items.push(diff_item(
         &state.location,
         &kind,
@@ -505,6 +547,48 @@ mod tests {
       args: vec![],
       remove_orphans,
     }
+  }
+
+  #[test]
+  fn container_resize_preview_distinguishes_job_replacement_and_reload() {
+    let before = json!({
+      "Name": "batch",
+      "Containers": [{"Image": "worker", "HostConfig": {"PidsLimit": 32}}]
+    });
+    let mut after = before.clone();
+    after["Containers"][0]["HostConfig"]["PidsLimit"] = json!(64);
+    let preview = |next: &Value, reload| {
+      apply_reason("job", Some(&before), next, reload).unwrap()
+    };
+    assert_eq!(apply_reason("job", None, &after, false).unwrap(), None);
+    assert_eq!(preview(&before, false), None);
+    assert!(preview(&before, true).unwrap().contains("starts a new run"));
+    assert!(
+      preview(&after, false)
+        .unwrap()
+        .contains("without replacement")
+    );
+    let mut removed = after.clone();
+    removed["Containers"][0]["HostConfig"] = json!({});
+    assert!(preview(&removed, false).unwrap().contains("--reload"));
+    for (field, value) in [("Image", json!("new")), ("Cmd", json!(["new"]))] {
+      let mut mixed = after.clone();
+      mixed["Containers"][0][field] = value;
+      assert!(preview(&mixed, false).unwrap().contains("starts a new run"));
+    }
+    after["Ttl"] = json!(3600);
+    assert!(preview(&after, false).unwrap().contains("starts a new run"));
+    let mut cargo = before.clone();
+    cargo["Containers"][0]["Name"] = json!("worker");
+    let mut changed = cargo.clone();
+    changed["Containers"][0]["HostConfig"]["PidsLimit"] = json!(16);
+    let reason = apply_reason("cargo", Some(&cargo), &changed, false).unwrap();
+    assert!(reason.unwrap().contains("without replacement"));
+    changed["Containers"][0]["Image"] = json!("new");
+    assert_eq!(
+      apply_reason("cargo", Some(&cargo), &changed, false).unwrap(),
+      None
+    );
   }
 
   #[test]

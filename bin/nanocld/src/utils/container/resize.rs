@@ -393,21 +393,38 @@ pub(crate) async fn apply(
     update(&target.id, &target.limits, &current, state).await?;
   }
   let read_by = Instant::now() + Duration::from_secs(40);
+  // Share one short budget across all cache refreshes. A slow cache must
+  // not prevent the authoritative Docker readback and SQL publication.
+  let cache_by = Instant::now() + Duration::from_secs(2);
   for target in targets {
+    // Take the snapshot before inspecting Docker. A newer observation
+    // must win the conditional write, even if a DB worker returns late.
+    let process = if target.update && Instant::now() < cache_by {
+      timeout_at(
+        cache_by,
+        ProcessDb::read_by_pk(&target.id, &state.inner.pool),
+      )
+      .await
+      .ok()
+      .and_then(Result::ok)
+    } else {
+      None
+    };
     let current = timeout_at(read_by, inspect(&target.id, state))
       .await
       .map_err(|_| timed_out("Docker resize readback timed out"))??;
     confirmed(target, &current)?;
-    // A cached Process is disposable. Never overwrite another observation.
-    if target.update
-      && let Ok(process) =
-        ProcessDb::read_by_pk(&target.id, &state.inner.pool).await
+    if let Some(process) = process
+      && Instant::now() < cache_by
     {
-      let _ = utils::system::update_process_observation(
-        &process,
-        &process.name,
-        &current,
-        state,
+      let _ = timeout_at(
+        cache_by,
+        utils::system::update_process_observation(
+          &process,
+          &process.name,
+          &current,
+          state,
+        ),
       )
       .await;
     }

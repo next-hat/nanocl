@@ -150,7 +150,7 @@ fn resize_status(
   Ok("Resized")
 }
 
-fn job_resize(
+pub(super) fn job_resize(
   current: JobPartial,
   desired: &JobPartial,
   spec: uuid::Uuid,
@@ -166,7 +166,7 @@ fn job_resize(
   resize_request(spec, run, old, new).map(Some)
 }
 
-fn cargo_resize(
+pub(super) fn cargo_resize(
   current: &CargoSpec,
   desired: &CargoSpec,
   spec: uuid::Uuid,

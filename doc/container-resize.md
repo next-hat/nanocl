@@ -9,6 +9,9 @@ Select an application or init container by name. With one application the
 CLI selects it by default. Select a Job step by zero-based index when there
 is more than one.
 
+Use `nanocl state diff --summary` or `--json` to see which edits only
+change limits and which ones replace a Job and start a new run.
+
 ```sh
 nanocl cargo resize global.web --container api --cpu 0.5 --memory 256 --memory-swap 512
 nanocl job resize backup --step 0 --cpu-shares 512 --cpuset-cpus 0-1 --pids-limit 64
