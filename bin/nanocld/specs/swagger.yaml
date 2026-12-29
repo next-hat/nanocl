@@ -2360,7 +2360,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Runtime is unavailable, incompatible, or another VM operation is active
+          description: VM specification changed, runtime is unavailable or incompatible, or another VM operation is active
           content:
             application/json:
               schema:
@@ -13224,6 +13224,12 @@ components:
           format: int64
           description: Requested total boot disk size in bytes; guest partitions and filesystems are unchanged.
           minimum: 1
+        ExpectedSpecKey:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Reject the resize if the current VM specification key differs.
       additionalProperties: false
     VmResources:
       type: object
