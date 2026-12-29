@@ -47,6 +47,24 @@ fn include_replica(
   ))
 }
 
+fn check_running_replicas(
+  replicas: &[CargoReplicaDb],
+  expected: usize,
+) -> IoResult<()> {
+  // Remote replicas may be skipped during verification, but an absent
+  // assignment does not establish that the replica belongs to another node.
+  if replicas.is_empty()
+    || replicas.len() != expected
+    || replicas.iter().enumerate().any(|(i, replica)| {
+      usize::try_from(replica.ordinal) != Ok(i)
+        || replica.node_name.as_deref().is_none_or(str::is_empty)
+    })
+  {
+    return Err(conflict("Incomplete running Cargo replica assignments"));
+  }
+  Ok(())
+}
+
 pub(crate) async fn targets(
   cargo: &Cargo,
   incarnation: uuid::Uuid,
@@ -71,12 +89,8 @@ pub(crate) async fn targets(
     .filter(|c| !c.is_empty())
     .count();
   let inspect_live = !inactive && selected_apps > 0;
-  if running
-    && inspect_live
-    && !options.verify_only
-    && (replicas.is_empty() || replicas.len() != cargo.spec.replicas)
-  {
-    return Err(conflict("Cargo replica count changed before resize"));
+  if running && inspect_live {
+    check_running_replicas(&replicas, cargo.spec.replicas)?;
   }
   let mut included = HashSet::new();
   for replica in &replicas {
@@ -207,6 +221,31 @@ pub(super) async fn before_restart(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn running_resize_requires_complete_assignments_even_for_verification() {
+    let mut replica = CargoReplicaDb {
+      key: uuid::Uuid::nil(),
+      cargo_key: "global.web".into(),
+      ordinal: 0,
+      node_name: Some("remote".into()),
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    };
+    assert!(check_running_replicas(&[], 1).is_err());
+    let check = |r: &CargoReplicaDb, count| {
+      check_running_replicas(std::slice::from_ref(r), count)
+    };
+    check(&replica, 1).unwrap();
+    assert!(check(&replica, 2).is_err());
+    replica.ordinal = 1;
+    assert!(check(&replica, 1).is_err());
+    replica.ordinal = 0;
+    for node in [None, Some(String::new())] {
+      replica.node_name = node;
+      assert!(check(&replica, 1).is_err());
+    }
+  }
 
   #[test]
   fn container_resize_fences_live_writes_but_preserves_offline_assignments() {

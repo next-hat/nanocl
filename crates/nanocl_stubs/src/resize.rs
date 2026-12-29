@@ -141,6 +141,32 @@ impl ContainerLimits {
     }
     Ok(())
   }
+
+  /// Validate a complete declaration after merging any sparse resize patch.
+  pub fn validate_config(config: &Config) -> Result<(), String> {
+    let Some(host) = config.host_config.as_ref() else {
+      return Ok(());
+    };
+    let limits = Self::from(host);
+    limits.validate()?;
+    if limits.nano_cpus.is_some()
+      && (host.cpu_quota.unwrap_or_default() != 0
+        || host.cpu_period.unwrap_or_default() != 0)
+    {
+      return Err("NanoCpus conflicts with CpuPeriod or CpuQuota".into());
+    }
+    if let Some(memory) = limits.memory {
+      if host.memory_reservation.is_some_and(|v| v > memory) {
+        return Err("Memory cannot be below MemoryReservation".into());
+      }
+      if limits.memory_swap.is_none() && memory.checked_mul(2).is_none() {
+        return Err("Default MemorySwap overflows".into());
+      }
+    } else if limits.memory_swap.is_some_and(|total| total > 0) {
+      return Err("A finite MemorySwap requires a Memory limit".into());
+    }
+    Ok(())
+  }
 }
 
 impl From<&HostConfig> for ContainerLimits {

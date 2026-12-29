@@ -50,25 +50,7 @@ pub(crate) fn patch_configs<'a>(
         return Err(conflict("Verification does not match the saved limits"));
       }
       if !patch.is_empty() {
-        limits.validate().map_err(|e| invalid(&e))?;
-        let host = config.host_config.as_ref().unwrap();
-        if limits.nano_cpus.is_some()
-          && (host.cpu_quota.unwrap_or_default() != 0
-            || host.cpu_period.unwrap_or_default() != 0)
-        {
-          return Err(invalid("NanoCpus conflicts with CpuPeriod or CpuQuota"));
-        }
-        if limits.memory_swap.is_some_and(|total| total > 0)
-          && limits.memory.is_none()
-        {
-          return Err(invalid("A finite MemorySwap requires a Memory limit"));
-        }
-        if let Some(memory) = limits.memory {
-          if host.memory_reservation.is_some_and(|v| v > memory) {
-            return Err(invalid("Memory cannot be below MemoryReservation"));
-          }
-          effective(limits.clone())?;
-        }
+        ContainerLimits::validate_config(config).map_err(|e| invalid(&e))?;
       }
       Ok(limits)
     })
