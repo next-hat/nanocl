@@ -373,7 +373,7 @@ JSON
 
 @test "resource-only Statefile edits preserve Cargo IDs and the active Job execution" {
   set -o pipefail
-  local cargo=global.resize-web job=resize-batch app step run_id original deadline second cpu
+  local cargo=global.resize-web job=resize-batch app step run_id original deadline second cpu pinned
   E2E_DIAGNOSTIC_CARGO="$cargo"
   resize_fixture="$BATS_TEST_TMPDIR/resize.yml"
   cat > "$resize_fixture" <<'YAML'
@@ -395,6 +395,7 @@ YAML
   nanocl state apply -ys "$resize_fixture"
   app="$(running_cargo_container "$cargo" app web)"
   run_id="$(nanocl job inspect --display json "$job" | jq -er .CurrentRunKey)"
+  pinned="$(nanocl job inspect --display json "$job" | jq -er .SpecKey)"
   deadline=$((SECONDS + 60))
   until step="$(nanocl job runs "$job" --id "$run_id" --display json |
     jq -er '.Steps[0] | select(.State == "Running") | .ContainerId')"; do
@@ -420,6 +421,9 @@ YAML
     .NanoCpus == 250000000 and .Memory == 67108864 and .MemorySwap == 134217728 and
     .CpuShares == 256 and .CpusetCpus == $cpu and .PidsLimit == 32'
   docker inspect "$step" | jq -e '.[0].HostConfig | .NanoCpus == 1000000000 and .PidsLimit == 128'
+  nanocl cargo resize "$cargo" --pids-limit -1
+  docker inspect "$app" | jq -e '.[0].HostConfig.PidsLimit | . == -1 or . == 0'
+  nanocl cargo resize "$cargo" --pids-limit 32
   # Exercise swap-only changes in both directions. On private cgroup v2
   # mounts also verify the effective swap budget, which excludes RAM.
   nanocl cargo resize "$cargo" --memory-swap 192
@@ -439,7 +443,10 @@ YAML
     jq -er 'select(.Run.State == "Succeeded") | .Steps[1].ContainerId')"
   docker inspect "$second" | jq -e '.[0].HostConfig.PidsLimit == 42'
   nanocl job resize "$job" --step 1 --pids-limit 45
-  [ "$run_id" = "$(nanocl job inspect --display json "$job" | jq -er .CurrentRunKey)" ]
+  nanocl job inspect --display json "$job" | jq -e --arg run "$run_id" --arg spec "$pinned" '
+    .CurrentRunKey == $run and .SpecKey != $spec and .Spec.Containers[1].HostConfig.PidsLimit == 45'
+  nanocl job runs "$job" --id "$run_id" --display json | jq -e --arg spec "$pinned" '
+    .Run.SpecKey == $spec and .Spec.Key == $spec and .Run.State == "Succeeded"'
   docker inspect "$second" | jq -e '.[0].HostConfig.PidsLimit == 42'
   nanocl cargo stop "$cargo"
   nanocl cargo resize "$cargo" --pids-limit 48

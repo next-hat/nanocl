@@ -7,10 +7,10 @@ use std::collections::HashMap;
 pub(crate) enum ResizeSnapshot {
   Cargo {
     slots: Vec<(CargoReplicaDb, CargoReplicaProcessDb)>,
-    running: bool,
+    status: nanocl_stubs::system::ObjPsStatusKind,
   },
   Job {
-    run: Option<JobRunDb>,
+    local_run: Option<JobRunDb>,
     steps: Vec<JobRunStepDb>,
   },
 }

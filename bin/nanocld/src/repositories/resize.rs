@@ -17,7 +17,21 @@ use crate::{
 };
 use diesel::prelude::*;
 use nanocl_error::io::{IoError, IoResult};
-use nanocl_stubs::resize::ContainerResizeOptions;
+use nanocl_stubs::{resize::ContainerResizeOptions, system::ObjPsStatusKind};
+
+fn cargo_status(
+  wanted: &str,
+  actual: &str,
+) -> TransactionResult<ObjPsStatusKind> {
+  match (wanted, actual) {
+    ("start", "start") => Ok(ObjPsStatusKind::Start),
+    ("start", "fail") => Ok(ObjPsStatusKind::Fail),
+    ("start", "finish") => Ok(ObjPsStatusKind::Finish),
+    ("stop", "stop") => Ok(ObjPsStatusKind::Stop),
+    ("create", "create") => Ok(ObjPsStatusKind::Create),
+    _ => Err(conflict("Resize requires a settled Cargo")),
+  }
+}
 
 fn snapshot(
   conn: &mut PgConnection,
@@ -70,13 +84,9 @@ fn snapshot(
         .find(live.status_key)
         .for_update()
         .first::<ObjPsStatusDb>(conn)?;
-      let running = match (status.wanted.as_str(), status.actual.as_str()) {
-        ("start", "start") => true,
-        ("stop", "stop") | ("create", "create") => false,
-        _ => return Err(conflict("Resize requires a settled Cargo")),
-      };
+      let status = cargo_status(&status.wanted, &status.actual)?;
       let slots = CargoReplicaDb::runtime_slots_on_conn(key, conn, true)?;
-      ResizeSnapshot::Cargo { slots, running }
+      ResizeSnapshot::Cargo { slots, status }
     }
     "Job" => {
       let live = jobs::table.find(key).for_update().first::<JobDb>(conn)?;
@@ -87,7 +97,7 @@ fn snapshot(
         return Err(conflict("Job revision or run changed before resize"));
       }
       let mut steps = Vec::new();
-      let run = if let Some(id) = live.current_run_key {
+      let local_run = if let Some(id) = live.current_run_key {
         let run = job_runs::table
           .find(id)
           .for_update()
@@ -103,25 +113,36 @@ fn snapshot(
             || !matches!(run.state.as_str(), "Running" | "Pending")
             || start.incarnation_key != identity.key
             || start.spec_key != run.spec_key
-            || start.node_name != op.node_name
+            || start.resource_kind != "Job"
+            || start.resource_key != *key
             || start.action != "start"
             || start.outcome.as_deref() != Some("completed")
           {
+            return Err(conflict("Job execution is not active and settled"));
+          }
+          if start.node_name == op.node_name {
+            steps = job_run_steps::table
+              .filter(job_run_steps::run_key.eq(id))
+              .order(job_run_steps::step_index)
+              .for_update()
+              .load::<JobRunStepDb>(conn)?;
+            Some(run)
+          } else if options.verify_only {
+            // The inspected spec and current run are still pinned. Do not
+            // claim a Docker readback on another node.
+            None
+          } else {
             return Err(conflict(
-              "Job execution is not local, active and settled",
+              "An active Job must be resized on its execution node",
             ));
           }
-          steps = job_run_steps::table
-            .filter(job_run_steps::run_key.eq(id))
-            .order(job_run_steps::step_index)
-            .for_update()
-            .load::<JobRunStepDb>(conn)?;
+        } else {
+          None
         }
-        Some(run)
       } else {
         None
       };
-      ResizeSnapshot::Job { run, steps }
+      ResizeSnapshot::Job { local_run, steps }
     }
     _ => return Err(conflict("Unknown resize target")),
   };
@@ -217,5 +238,31 @@ impl CargoDb {
       }
     })
     .await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn container_resize_allows_settled_failures_and_rejects_transitions() {
+    for actual in ["start", "fail", "finish"] {
+      assert_eq!(cargo_status("start", actual).unwrap().to_string(), actual);
+    }
+    for actual in ["create", "stop"] {
+      assert!(cargo_status(actual, actual).is_ok());
+    }
+    for actual in [
+      "starting",
+      "updating",
+      "stopping",
+      "destroying",
+      "unknown",
+      "stop",
+    ] {
+      assert!(cargo_status("start", actual).is_err());
+    }
+    assert!(cargo_status("stop", "start").is_err());
   }
 }

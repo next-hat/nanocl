@@ -138,9 +138,12 @@ mod tests {
     let key = uuid::Uuid::from_u128(42);
     assert!(options.request(key, None, 2, None).is_err());
     let request = options.request(key, None, 2, Some(1)).unwrap();
-    assert!(request.containers[0].is_empty());
+    let [skipped, api] = request.containers.as_slice() else {
+      panic!("expected two patches")
+    };
+    assert!(skipped.is_empty());
     assert_eq!(
-      request.containers[1],
+      *api,
       ContainerLimits {
         nano_cpus: Some(1_250_000_000),
         memory: Some(64 << 20),
@@ -166,8 +169,11 @@ mod tests {
     let run = Some(uuid::Uuid::from_u128(55));
     let request = options.request(key, run, 2, step).unwrap();
     assert_eq!(request.expected_run_key, run);
-    assert_eq!(request.containers[0].memory_swap, Some(-1));
-    assert!(request.containers[1].is_empty());
+    let [target, skipped] = request.containers.as_slice() else {
+      panic!("expected two steps")
+    };
+    assert_eq!(target.memory_swap, Some(-1));
+    assert!(skipped.is_empty());
     assert!(options.request(key, run, 1, Some(1)).is_err());
     for bad in ["0", "-1", "1.0000000001", "NaN", "9223372037"] {
       assert!(cpu_nanos(bad).is_err());

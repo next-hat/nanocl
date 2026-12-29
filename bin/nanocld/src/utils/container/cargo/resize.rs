@@ -14,6 +14,7 @@ use nanocl_stubs::{
   cargo::Cargo,
   process::Process,
   resize::{ContainerLimits, ContainerResizeOptions},
+  system::ObjPsStatusKind,
 };
 use std::collections::HashSet;
 
@@ -27,11 +28,29 @@ pub(super) fn creation_spec(
   carried.get(&process.key).copied().unwrap_or(current)
 }
 
+// Identical Statefiles check the saved revision and the local part of
+// the runtime. Never silently narrow a write to a subset of replicas.
+fn local_replica(
+  node: Option<&str>,
+  local: &str,
+  verify_only: bool,
+) -> IoResult<bool> {
+  if node == Some(local) {
+    return Ok(true);
+  }
+  if verify_only {
+    return Ok(false);
+  }
+  Err(conflict(
+    "Resize requires all Cargo replicas to be assigned locally",
+  ))
+}
+
 pub(crate) async fn targets(
   cargo: &Cargo,
   incarnation: uuid::Uuid,
   slots: &[(CargoReplicaDb, CargoReplicaProcessDb)],
-  running: bool,
+  status: &ObjPsStatusKind,
   options: &ContainerResizeOptions,
   limits: &[ContainerLimits],
   state: &SystemState,
@@ -41,15 +60,24 @@ pub(crate) async fn targets(
     CargoDb::resized_creations(incarnation, cargo.spec.key, pool).await?;
   let replicas =
     CargoReplicaDb::list_by_cargo(&cargo.spec.cargo_key, pool).await?;
-  if replicas
-    .iter()
-    .any(|r| r.node_name.as_deref() != Some(&state.inner.config.hostname))
-    || (running
-      && (replicas.is_empty() || replicas.len() != cargo.spec.replicas))
+  let running = *status == ObjPsStatusKind::Start;
+  let inactive =
+    matches!(status, ObjPsStatusKind::Stop | ObjPsStatusKind::Create);
+  if running
+    && !options.verify_only
+    && (replicas.is_empty() || replicas.len() != cargo.spec.replicas)
   {
-    return Err(conflict(
-      "Resize requires all Cargo replicas to be assigned locally",
-    ));
+    return Err(conflict("Cargo replica count changed before resize"));
+  }
+  let mut local = HashSet::new();
+  for replica in &replicas {
+    if local_replica(
+      replica.node_name.as_deref(),
+      &state.inner.config.hostname,
+      options.verify_only,
+    )? {
+      local.insert(replica.key);
+    }
   }
   let mut carried = CreationSpecs::new();
   let mut found = HashSet::new();
@@ -57,6 +85,9 @@ pub(crate) async fn targets(
   for (replica, slot) in slots {
     if !replicas.contains(replica) || replica.key != slot.replica_key {
       return Err(conflict("Cargo replica assignment changed"));
+    }
+    if !local.contains(&replica.key) {
+      continue;
     }
     let Some(id) = slot.process_key.as_deref() else {
       continue;
@@ -92,7 +123,7 @@ pub(crate) async fn targets(
         c.name == slot.container_name && c.essential == slot.essential
       })
       .ok_or_else(|| conflict("Missing application declaration"))?;
-    if options.containers[i].is_empty() || !running {
+    if options.containers[i].is_empty() || inactive {
       continue;
     }
     if !found.insert((replica.key, i)) {
@@ -108,11 +139,15 @@ pub(crate) async fn targets(
         "Docker ownership labels disagree with the Cargo mapping",
       ));
     }
-    if !slot.essential
-      && runtime
-        .state
-        .as_ref()
-        .is_some_and(|s| s.running == Some(false) && s.restarting != Some(true))
+    // A failed Cargo can have a stopped essential app and live sidecars.
+    // Save the new limits for the stopped ID without starting it.
+    if (!running || !slot.essential)
+      && runtime.state.as_ref().is_some_and(|s| {
+        s.running == Some(false)
+          && s.restarting != Some(true)
+          && s.paused != Some(true)
+          && s.dead != Some(true)
+      })
     {
       continue;
     }
@@ -125,7 +160,7 @@ pub(crate) async fn targets(
   }
   if running
     && found.len()
-      != replicas.len()
+      != local.len()
         * options
           .containers
           .iter()
@@ -161,4 +196,20 @@ pub(super) async fn before_restart(
     .find(|c| c.name == identity.container_name)
     .ok_or_else(|| conflict("Resized container missing from Cargo"))?;
   resize::before_start(&process.key, &container.container_config, state).await
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn container_resize_scopes_verification_but_never_skips_remote_writes() {
+    for verify in [false, true] {
+      assert!(local_replica(Some("local"), "local", verify).unwrap());
+    }
+    for node in [None, Some("remote")] {
+      assert!(local_replica(node, "local", false).is_err());
+      assert!(!local_replica(node, "local", true).unwrap());
+    }
+  }
 }

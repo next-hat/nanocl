@@ -65,8 +65,9 @@ store **-1** without changing the running Linux task, so live changes require
 a finite total. **NanoCpus** cannot be combined
 with **CpuPeriod** or **CpuQuota**.
 
-A stopped Cargo stays stopped on a resource-only edit. The daemon applies
-saved limits before starting retained containers. Init containers keep their
+A stopped Cargo stays stopped on a resource-only edit. In a failed or
+finished Cargo, running applications can still be resized and exited ones
+stay down. The daemon applies saved limits before starting retained containers. Init containers keep their
 completed state. A Job keeps its current run, including completed steps.
 Pending steps take the new limits on creation. Reapplying an identical Job
 does not rerun it. Other edits, such as a new image or command, and
@@ -78,7 +79,9 @@ checks the target IDs, start times and Docker limits before committing a new
 revision. A stale revision, unsupported limit or failed verification stops
 apply without automatic replacement. Some limits may already have changed.
 Inspect the containers and retry the same targets after resolving the error.
-Reapplying identical declared limits checks for drift on running containers.
+Reapplying identical declared limits checks the saved revision and the
+running containers on the contacted node. Remote replicas are left alone.
+A change that would require writing across nodes fails before Docker update.
 Use the explicit resize command to correct drift.
 
 ## Virtual machines

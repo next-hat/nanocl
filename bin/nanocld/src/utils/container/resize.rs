@@ -128,6 +128,34 @@ fn update_body(
   }
 }
 
+fn docker_error(
+  action: &str,
+  id: &str,
+  error: bollard_next::errors::Error,
+) -> IoError {
+  log::warn!(
+    "Docker {action} failed for container {id} during resize: {error}"
+  );
+  let context = "Container resize";
+  if let bollard_next::errors::Error::DockerResponseServerError {
+    status_code,
+    ..
+  } = error
+  {
+    let message =
+      format!("Docker {action} failed for {id} (HTTP {status_code})");
+    return match status_code {
+      400 => invalid(&message),
+      404 | 409 => conflict(&message),
+      _ => IoError::other(context, &message),
+    };
+  }
+  IoError::other(
+    context,
+    &format!("Docker {action} transport or response error for {id}"),
+  )
+}
+
 pub(super) async fn inspect(
   id: &str,
   state: &SystemState,
@@ -140,7 +168,7 @@ pub(super) async fn inspect(
     .docker_api
     .inspect_container(id, None)
     .await
-    .map_err(|_| conflict("Cannot inspect the selected Docker container"))?;
+    .map_err(|error| docker_error("inspect", id, error))?;
   if runtime.id.as_deref() != Some(id) || runtime.host_config.is_none() {
     return Err(conflict(
       "Docker returned a different container or no HostConfig",
@@ -168,7 +196,15 @@ fn observed(runtime: &ContainerInspectResponse) -> IoResult<ContainerLimits> {
   runtime
     .host_config
     .as_ref()
-    .map(ContainerLimits::from)
+    .map(|host| {
+      let mut limits = ContainerLimits::from(host);
+      // Docker can report an explicit zero for an unlimited task count.
+      // An absent field, in contrast, provides no evidence of a reset.
+      if host.pids_limit == Some(0) {
+        limits.pids_limit = Some(-1);
+      }
+      limits
+    })
     .ok_or_else(|| conflict("Missing HostConfig"))
 }
 
@@ -290,12 +326,12 @@ async fn update(
   if active {
     check_live_swap(limits, &current)?;
   }
-  state.inner.docker_api
+  state
+    .inner
+    .docker_api
     .update_container(id, update_body(limits, &current))
     .await
-    .map_err(|_| {
-      conflict("Docker update failed or its outcome is uncertain. Inspect limits and retry the same targets")
-    })
+    .map_err(|error| docker_error("update", id, error))
 }
 
 fn confirmed(
@@ -554,6 +590,63 @@ mod tests {
       })
       .is_err()
     );
+  }
+
+  #[test]
+  fn container_resize_classifies_docker_errors_without_returning_payloads() {
+    use std::io::ErrorKind;
+    for (status_code, kind) in [
+      (400, ErrorKind::InvalidInput),
+      (404, ErrorKind::WouldBlock),
+      (409, ErrorKind::WouldBlock),
+      (500, ErrorKind::Other),
+    ] {
+      let error = docker_error(
+        "update",
+        "id",
+        bollard_next::errors::Error::DockerResponseServerError {
+          status_code,
+          message: "private details".into(),
+        },
+      );
+      assert_eq!(error.inner.kind(), kind);
+      assert!(error.to_string().contains(&status_code.to_string()));
+      assert!(!error.to_string().contains("private details"));
+    }
+  }
+
+  #[test]
+  fn container_resize_unlimited_tasks_requires_explicit_readback() {
+    let mut runtime = ContainerInspectResponse {
+      id: Some("id".into()),
+      host_config: Some(HostConfig {
+        pids_limit: Some(64),
+        ..Default::default()
+      }),
+      state: Some(ContainerState {
+        running: Some(true),
+        started_at: Some("generation-a".into()),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    let limits = ContainerLimits {
+      pids_limit: Some(-1),
+      ..Default::default()
+    };
+    let selected = target("id", &runtime, &limits, false).unwrap();
+    assert!(selected.update);
+    assert_eq!(
+      update_body(&limits, &observed(&runtime).unwrap()).pids_limit,
+      Some(-1)
+    );
+    for reported in [Some(0), Some(-1)] {
+      runtime.host_config.as_mut().unwrap().pids_limit = reported;
+      confirmed(&selected, &runtime).unwrap();
+      assert!(!target("id", &runtime, &limits, true).unwrap().update);
+    }
+    runtime.host_config.as_mut().unwrap().pids_limit = None;
+    assert!(confirmed(&selected, &runtime).is_err());
   }
 
   #[test]

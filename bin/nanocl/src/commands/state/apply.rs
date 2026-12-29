@@ -1258,13 +1258,22 @@ Jobs:
       pids_limit: Some(64),
     };
     cargo.validate().unwrap();
+    let [api] = cargo.containers.as_slice() else {
+      panic!("expected one application")
+    };
+    let [step] = job.containers.as_slice() else {
+      panic!("expected one step")
+    };
+    assert_eq!(api.name, "api");
     assert_eq!(
-      ContainerLimits::from_config(&cargo.containers[0].container_config),
+      ContainerLimits::from_config(&api.container_config),
       expected
     );
-    assert_eq!(ContainerLimits::from_config(&job.containers[0]), expected);
+    assert_eq!(ContainerLimits::from_config(step), expected);
     let mut before = cargo.clone();
-    before.containers[0].container_config.host_config = None;
+    for app in &mut before.containers {
+      app.container_config.host_config = None;
+    }
     let options = cargo_resize(&before, &cargo, uuid::Uuid::from_u128(42))
       .unwrap()
       .unwrap();
@@ -1289,9 +1298,11 @@ Jobs:
     let req = cargo_resize(&before, &after, spec).unwrap().unwrap();
     assert!(!req.verify_only);
     assert_eq!(req.expected_spec_key, spec);
-    assert_eq!(req.containers.len(), 4);
-    assert_eq!(req.containers[1], limits);
-    assert!(req.containers[0].is_empty());
+    let [api, worker, prepare, migrate] = req.containers.as_slice() else {
+      panic!("expected two applications and two init containers")
+    };
+    assert_eq!(worker, &limits);
+    assert!(api.is_empty() && prepare.is_empty() && migrate.is_empty());
     let mut init = after.clone();
     limits.apply(&mut init.init_containers[0].container_config);
     let req = cargo_resize(&before, &init, spec).unwrap().unwrap();
@@ -1320,7 +1331,14 @@ Jobs:
     for change in 0..5 {
       let mut mixed = after.clone();
       match change {
-        0 => mixed.containers[0].container_config.image = Some("new".into()),
+        0 => {
+          let api = mixed
+            .containers
+            .iter_mut()
+            .find(|app| app.name == "api")
+            .unwrap();
+          api.container_config.image = Some("new".into());
+        }
         1 => mixed.containers.swap(0, 1),
         2 => mixed.init_containers[0].container_config.cmd = None,
         3 => mixed.replicas += 1,
@@ -1364,7 +1382,10 @@ Jobs:
       pids_limit: Some(20),
       ..Default::default()
     };
-    limits.apply(&mut after.containers[0]);
+    let [first, _] = after.containers.as_mut_slice() else {
+      panic!("expected two steps")
+    };
+    limits.apply(first);
     let req = job_resize(before.clone(), &after, key, run)
       .unwrap()
       .unwrap();

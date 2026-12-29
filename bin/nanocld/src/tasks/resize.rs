@@ -45,9 +45,16 @@ pub(crate) async fn execute(
           with_mutex::<CargoDb>(&key, request, &state).await
         }
         ProcessKind::Job => {
-          let _lock = job::lifecycle_lock(&key)
-            .try_lock_owned()
-            .map_err(|_| conflict("A Job lifecycle action is active"))?;
+          // The executor briefly holds this lock while moving from one
+          // step to the next. Recheck the run and spec after admission.
+          let _lock = tokio::time::timeout(
+            Duration::from_secs(10),
+            job::lifecycle_lock(&key).lock_owned(),
+          )
+          .await
+          .map_err(|_| {
+            timed_out("Timed out waiting for a Job step transition")
+          })?;
           with_mutex::<JobDb>(&key, request, &state).await
         }
         ProcessKind::Vm => Err(invalid("Use VM resize")),
@@ -129,7 +136,7 @@ async fn run(
   let (data, limits, targets, creations, changed) =
     tokio::time::timeout(Duration::from_secs(60), async {
       match &snapshot {
-        ResizeSnapshot::Cargo { slots, running } => {
+        ResizeSnapshot::Cargo { slots, status } => {
           let cargo =
             CargoDb::transform_read_by_pk(&op.resource_key, pool).await?;
           if cargo.spec.key != spec.key {
@@ -150,7 +157,7 @@ async fn run(
             &cargo,
             op.incarnation_key,
             slots,
-            *running,
+            status,
             &request,
             &limits,
             state,
@@ -164,13 +171,13 @@ async fn run(
             next != original,
           ))
         }
-        ResizeSnapshot::Job { run, steps } => {
+        ResizeSnapshot::Job { local_run, steps } => {
           let mut next = JobPartial::from(spec.try_to_job_spec()?);
           let original = next.clone();
           let limits =
             resize::patch_configs(next.containers.iter_mut(), &request)?;
           JobDb::validate_partial(&next)?;
-          let targets = match run {
+          let targets = match local_run {
             Some(run) => {
               resize::job_targets(run, steps, &request, &limits, state).await?
             }
@@ -197,11 +204,7 @@ async fn run(
         "Resize timed out. Some limits may have changed. Inspect and retry the same targets",
       )
     })?
-    .map_err(|e| {
-      conflict(&format!(
-        "{e}. Limits may be partially applied. Inspect before retrying"
-      ))
-    })?;
+    .map_err(partial_failure)?;
   if changed {
     spec.key = uuid::Uuid::new_v4();
     spec.created_at = chrono::Utc::now().naive_utc();
@@ -214,8 +217,13 @@ async fn run(
   snapshot
     .save(op, spec, request, creations, guard.clone(), pool)
     .await
-    .map_err(|_| {
-      conflict(
+    .map_err(|error| {
+      if error.inner.kind() == std::io::ErrorKind::WouldBlock {
+        return partial_failure(error);
+      }
+      log::error!("Failed to persist resize for {kind} {name} revision {key}: {error}");
+      IoError::other(
+        "Container resize",
         "Resize persistence is uncertain. Inspect limits and retry the same targets",
       )
     })?;
@@ -237,6 +245,19 @@ async fn run(
     containers: limits,
     live_containers: targets.len(),
   })
+}
+
+fn partial_failure(error: IoError) -> IoError {
+  IoError::with_context(
+    "Container resize",
+    std::io::Error::new(
+      error.inner.kind(),
+      format!(
+        "{}. Limits may be partially applied. Inspect before retrying",
+        error.inner
+      ),
+    ),
+  )
 }
 
 fn timed_out(message: &str) -> IoError {
