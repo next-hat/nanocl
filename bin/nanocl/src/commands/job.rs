@@ -246,6 +246,18 @@ fn job_wait_result(
 /// Function that execute when running `nanocl job`
 pub async fn exec_job(cli_conf: &CliConfig, args: &JobArg) -> IoResult<()> {
   match &args.command {
+    JobCommand::Resize { options, step } => {
+      let current = cli_conf.client.inspect_job(&options.key).await?;
+      let index = *step;
+      let request = options.request(
+        current.spec.key,
+        current.current_run_key,
+        current.spec.containers.len(),
+        index,
+      )?;
+      let result = cli_conf.client.resize_job(&options.key, &request).await?;
+      utils::print::display_format(&cli_conf.user_config.display_format, result)
+    }
     JobCommand::List(opts) => {
       JobArg::exec_ls(&cli_conf.client, args, opts, None).await
     }

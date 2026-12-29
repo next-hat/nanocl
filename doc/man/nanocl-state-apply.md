@@ -27,6 +27,18 @@ and declared health-check policy. Environment values, secret data, resource
 payloads and health-check commands are omitted from this summary. URL
 credentials, query strings and fragments are omitted from summary sources.
 
+## Container limits
+
+When a Cargo or Job changes only **NanoCpus**, **Memory**, **CpuShares**,
+**CpusetCpus**, **PidsLimit** or **MemorySwap**, apply updates live
+containers in place. Inactive instances keep the new configuration for
+their next start. An identical Job keeps its current run.
+
+See [container limits](../container-resize.md) for units, examples, host
+requirements, memory risks and recovery after partial updates.
+
+## Virtual machines
+
 When only **HostConfig.Cpu**, **HostConfig.Memory** or both change on a
 running VM, apply uses [live resize](nanocl-vm-resize.md). Reserve capacity
 at boot with **MaxCpu** and **MaxMemory**. Without the corresponding limit,
@@ -46,11 +58,13 @@ read-only check fails, apply stops before processing later Statefile entries.
   [compatible NanoCL 0.19 image](../vm-runtime.md#live-resource-growth).
   Schedule downtime and run **nanocl state apply** with **--reload**.
   Review the entire Statefile first, since **--reload** can also update
-  other VMs, Cargoes and Resources.
+  other VMs, Cargoes, Jobs and Resources.
 - After a partial resize or other verification failure, run
   `nanocl vm resources KEY` before retrying. If QEMU is temporarily
   unavailable, restore access and reapply. Returning to a smaller allocation
   requires a planned replacement with **--reload**.
+
+## Progress
 
 Progress includes elapsed time and resource names, including when output is
 redirected. Long-running steps print a waiting update every 30 seconds in plain
@@ -86,7 +100,8 @@ Follow logs of the deployed cargo
 Skip confirmation and show a concise Statefile summary
 
 **-r**, **--reload**  
-Force an update even if the configuration is unchanged. For VMs this
+Force an update even if the configuration is unchanged. This bypasses live
+resize and replaces existing Jobs, starting a new run for each. For VMs this
 replaces the runtime, including for CPU-only or memory-only changes.
 
 **--remove-orphans**  

@@ -11,6 +11,8 @@ use nanocl_error::{
 use nanocld_client::stubs::{
   cargo_spec::{CargoSpec, Config},
   generic::{GenericClause, GenericFilter, GenericFilterNsp},
+  job::JobPartial,
+  resize::{ContainerLimits, ContainerResizeOptions},
   resource::{ResourcePartial, ResourceUpdate},
   secret::{SecretPartial, SecretUpdate},
   statefile::Statefile,
@@ -75,16 +77,120 @@ fn normalize_container_map_keys(config: &mut Config) {
   }
 }
 
-fn cargo_specs_match(current: &CargoSpec, desired: &CargoSpec) -> bool {
-  let mut current = current.clone();
-  let mut desired = desired.clone();
-  for spec in [&mut current, &mut desired] {
-    for container in spec.init_containers.iter_mut().chain(&mut spec.containers)
+// Compare the complete declarations after removing precisely the fields
+// supported by Docker update. Never mutate the authored Statefile.
+fn take_limits(config: &mut Config) -> ContainerLimits {
+  normalize_container_map_keys(config);
+  let Some(host) = &mut config.host_config else {
+    return ContainerLimits::default();
+  };
+  let limits = ContainerLimits::from(&*host);
+  host.nano_cpus = None;
+  host.memory = None;
+  host.cpu_shares = None;
+  host.cpuset_cpus = None;
+  host.pids_limit = None;
+  host.memory_swap = None;
+  if host == &Default::default() {
+    config.host_config = None;
+  }
+  limits
+}
+
+fn resize_request(
+  spec: uuid::Uuid,
+  run: Option<uuid::Uuid>,
+  previous: Vec<ContainerLimits>,
+  mut desired: Vec<ContainerLimits>,
+) -> IoResult<ContainerResizeOptions> {
+  let verify_only = previous == desired;
+  for (old, new) in previous.iter().zip(&mut desired) {
+    if !verify_only && old == new {
+      *new = ContainerLimits::default();
+      continue;
+    }
+    // Docker treats omitted or zero values as "don't change". Do not
+    // silently keep an old limit or fall through to replacing a workload.
+    if old.nano_cpus.is_some() && new.nano_cpus.is_none()
+      || old.memory.is_some() && new.memory.is_none()
+      || old.cpu_shares.is_some() && new.cpu_shares.is_none()
+      || old.cpuset_cpus.is_some() && new.cpuset_cpus.is_none()
+      || old.pids_limit.is_some() && new.pids_limit.is_none()
+      || old.memory_swap.is_some() && new.memory_swap.is_none()
     {
-      normalize_container_map_keys(&mut container.container_config);
+      return Err(IoError::invalid_input(
+        "Statefile resize",
+        "Removing a Docker limit requires an explicit replacement with --reload; use -1 for unlimited PidsLimit or MemorySwap",
+      ));
     }
   }
-  current == desired
+  Ok(ContainerResizeOptions {
+    expected_spec_key: spec,
+    expected_run_key: run,
+    containers: desired,
+    verify_only,
+  })
+}
+
+fn resize_status(
+  request: &ContainerResizeOptions,
+  saved_key: uuid::Uuid,
+) -> IoResult<&'static str> {
+  if request.verify_only {
+    return Ok("Unchanged");
+  }
+  // An explicit CLI retry may repair drift on the same revision. A
+  // Statefile diff, however, always requires a newly saved revision.
+  if saved_key == request.expected_spec_key {
+    return Err(IoError::invalid_data(
+      "Statefile resize",
+      "The daemon did not confirm a new revision. Inspect the resource before retrying",
+    ));
+  }
+  Ok("Resized")
+}
+
+pub(super) fn job_resize(
+  current: JobPartial,
+  desired: &JobPartial,
+  spec: uuid::Uuid,
+  run: Option<uuid::Uuid>,
+) -> IoResult<Option<ContainerResizeOptions>> {
+  let mut current = current;
+  let mut desired = desired.clone();
+  let old = current.containers.iter_mut().map(take_limits).collect();
+  let new = desired.containers.iter_mut().map(take_limits).collect();
+  if current != desired {
+    return Ok(None);
+  }
+  resize_request(spec, run, old, new).map(Some)
+}
+
+pub(super) fn cargo_resize(
+  current: &CargoSpec,
+  desired: &CargoSpec,
+  spec: uuid::Uuid,
+) -> IoResult<Option<ContainerResizeOptions>> {
+  let mut current = current.clone();
+  let mut desired = desired.clone();
+  let limits = |s: &mut CargoSpec| {
+    s.containers
+      .iter_mut()
+      .chain(&mut s.init_containers)
+      .map(|c| take_limits(&mut c.container_config))
+      .collect()
+  };
+  let old = limits(&mut current);
+  let new = limits(&mut desired);
+  if current != desired {
+    return Ok(None);
+  }
+  resize_request(spec, None, old, new).map(Some)
+}
+
+#[cfg(test)]
+fn cargo_specs_match(current: &CargoSpec, desired: &CargoSpec) -> bool {
+  matches!(cargo_resize(current, desired, uuid::Uuid::nil()), Ok(Some(request)) if request.verify_only)
 }
 
 fn vm_spec_for_comparison(
@@ -415,6 +521,28 @@ async fn state_apply(
           if let Some(previous) =
             optional_read(client.inspect_job(&job.name).await)?
           {
+            if !opts.reload
+              && let Some(request) = job_resize(
+                previous.spec.into(),
+                &job,
+                previous.spec_key,
+                previous.current_run_key,
+              )?
+            {
+              if request.verify_only
+                && request.containers.iter().all(ContainerLimits::is_empty)
+              {
+                return Ok("Unchanged");
+              }
+              let label = if request.verify_only {
+                "Verifying"
+              } else {
+                "Resizing"
+              };
+              utils::progress::set_state_message(&pg, summary, label, output)?;
+              let saved = client.resize_job(&job.name, &request).await?;
+              return resize_status(&request, saved.spec_key);
+            }
             utils::progress::set_state_message(
               &pg, summary, "Clearing", output,
             )?;
@@ -478,7 +606,21 @@ async fn state_apply(
               }
               Some(inspect) => {
                 let cmp = cargo_spec_from_revision(&inspect.spec);
-                if !cargo_specs_match(&cmp, &cargo) || opts.reload {
+                let resize = if opts.reload {
+                  None
+                } else {
+                  cargo_resize(&cmp, &cargo, inspect.spec.key)?
+                };
+                if let Some(request) = &resize
+                  && (!request.verify_only || (inspect.status.actual == ObjPsStatusKind::Start
+                    && request.containers.iter().any(|limits| !limits.is_empty())))
+                {
+                  let label = if request.verify_only { "Verifying" } else { "Resizing" };
+                  utils::progress::set_state_message(&pg, summary, label, output)?;
+                  let saved = client.resize_cargo(key, request).await?;
+                  return resize_status(request, saved.spec_key);
+                }
+                if resize.is_none() {
                   utils::progress::set_state_message(
                     &pg, summary, "Updating", output,
                   )?;
@@ -1097,6 +1239,192 @@ mod tests {
   }
 
   #[test]
+  fn container_resize_yaml_matches_docker_field_names_on_cargo_and_job() {
+    let source = r#"
+ApiVersion: v0.19
+Cargoes:
+- Name: web
+  Containers:
+  - Name: api
+    Image: alpine:latest
+    HostConfig: &limits
+      NanoCpus: 500000000
+      Memory: 134217728
+      MemorySwap: 268435456
+      CpuShares: 512
+      CpusetCpus: "0-1"
+      PidsLimit: 64
+Jobs:
+- Name: backup
+  Containers:
+  - Image: alpine:latest
+    HostConfig: *limits
+"#;
+    let state: Statefile = serde_yaml::from_str(source).unwrap();
+    let cargo = state.cargoes.unwrap().remove(0);
+    let job = state.jobs.unwrap().remove(0);
+    let expected = ContainerLimits {
+      nano_cpus: Some(500_000_000),
+      memory: Some(128 << 20),
+      memory_swap: Some(256 << 20),
+      cpu_shares: Some(512),
+      cpuset_cpus: Some("0-1".into()),
+      pids_limit: Some(64),
+    };
+    cargo.validate().unwrap();
+    let [api] = cargo.containers.as_slice() else {
+      panic!("expected one application")
+    };
+    let [step] = job.containers.as_slice() else {
+      panic!("expected one step")
+    };
+    assert_eq!(api.name, "api");
+    assert_eq!(
+      ContainerLimits::from_config(&api.container_config),
+      expected
+    );
+    assert_eq!(ContainerLimits::from_config(step), expected);
+    let mut before = cargo.clone();
+    for app in &mut before.containers {
+      app.container_config.host_config = None;
+    }
+    let options = cargo_resize(&before, &cargo, uuid::Uuid::from_u128(42))
+      .unwrap()
+      .unwrap();
+    assert_eq!(options.containers, vec![expected]);
+    assert!(!options.verify_only);
+  }
+
+  #[test]
+  fn container_resize_statefile_changes_only_container_limits() {
+    let spec = uuid::Uuid::from_u128(1);
+    let mut before = cargo_comparison_fixture();
+    let mut after = before.clone();
+    let limits = ContainerLimits {
+      nano_cpus: Some(500_000_000),
+      memory: Some(64 << 20),
+      cpu_shares: Some(64),
+      cpuset_cpus: Some("0-2".into()),
+      pids_limit: Some(32),
+      memory_swap: Some(128 << 20),
+    };
+    limits.apply(&mut after.containers[1].container_config);
+    let req = cargo_resize(&before, &after, spec).unwrap().unwrap();
+    assert!(!req.verify_only);
+    assert_eq!(req.expected_spec_key, spec);
+    assert!(resize_status(&req, spec).is_err());
+    assert_eq!(
+      resize_status(&req, uuid::Uuid::from_u128(2)).unwrap(),
+      "Resized"
+    );
+    let [api, worker, prepare, migrate] = req.containers.as_slice() else {
+      panic!("expected two applications and two init containers")
+    };
+    assert_eq!(worker, &limits);
+    assert!(api.is_empty() && prepare.is_empty() && migrate.is_empty());
+    let mut init = after.clone();
+    limits.apply(&mut init.init_containers[0].container_config);
+    let req = cargo_resize(&before, &init, spec).unwrap().unwrap();
+    assert_eq!(req.containers[2], limits);
+    assert!(req.containers[3].is_empty());
+    let check = cargo_resize(&after, &after, spec).unwrap().unwrap();
+    assert!(check.verify_only);
+    assert_eq!(resize_status(&check, spec).unwrap(), "Unchanged");
+    assert!(cargo_resize(&after, &before, spec).is_err());
+    let mut lower = after.clone();
+    lower.containers[1]
+      .container_config
+      .host_config
+      .as_mut()
+      .unwrap()
+      .memory = Some(32 << 20);
+    assert!(
+      !cargo_resize(&after, &lower, spec)
+        .unwrap()
+        .unwrap()
+        .verify_only
+    );
+    for change in 0..5 {
+      let mut mixed = after.clone();
+      match change {
+        0 => {
+          let api = mixed
+            .containers
+            .iter_mut()
+            .find(|app| app.name == "api")
+            .unwrap();
+          api.container_config.image = Some("new".into());
+        }
+        1 => mixed.containers.swap(0, 1),
+        2 => mixed.init_containers[0].container_config.cmd = None,
+        3 => mixed.replicas += 1,
+        _ => {
+          mixed.containers[1]
+            .container_config
+            .host_config
+            .as_mut()
+            .unwrap()
+            .privileged = Some(true)
+        }
+      }
+      assert!(cargo_resize(&before, &mixed, spec).unwrap().is_none());
+    }
+    before.containers[1]
+      .container_config
+      .volumes
+      .as_mut()
+      .unwrap()
+      .reverse();
+    assert!(cargo_resize(&before, &after, spec).unwrap().is_some());
+  }
+
+  #[test]
+  fn container_resize_statefile_pins_job_run_and_step_order() {
+    let key = uuid::Uuid::from_u128(3);
+    let run = Some(uuid::Uuid::from_u128(4));
+    let before = JobPartial {
+      name: "backup".into(),
+      containers: vec![
+        Config::default(),
+        Config {
+          image: Some("second".into()),
+          ..Default::default()
+        },
+      ],
+      ..Default::default()
+    };
+    let mut after = before.clone();
+    let limits = ContainerLimits {
+      pids_limit: Some(20),
+      ..Default::default()
+    };
+    let [first, _] = after.containers.as_mut_slice() else {
+      panic!("expected two steps")
+    };
+    limits.apply(first);
+    let req = job_resize(before.clone(), &after, key, run)
+      .unwrap()
+      .unwrap();
+    assert_eq!(req.expected_run_key, run);
+    assert_eq!(req.containers, vec![limits, ContainerLimits::default()]);
+    assert!(
+      job_resize(after.clone(), &after, key, run)
+        .unwrap()
+        .unwrap()
+        .verify_only
+    );
+    after.containers.swap(0, 1);
+    assert!(
+      job_resize(before.clone(), &after, key, run)
+        .unwrap()
+        .is_none()
+    );
+    after.containers.swap(0, 1);
+    after.ttl = Some(5);
+    assert!(job_resize(before, &after, key, run).unwrap().is_none());
+  }
+
+  #[test]
   fn cargo_state_apply_skips_reordered_map_keys_without_mutating_payloads() {
     let current = cargo_comparison_fixture();
     let mut desired = current.clone();
@@ -1323,6 +1651,230 @@ mod tests {
     assert_eq!(records[0], records[1]);
     assert_eq!(records[0]["receipt"]["revision"], "revision-full-id");
     assert!(records[0].get("success").is_none());
+  }
+
+  #[ntex::test]
+  async fn state_and_cli_resize_send_the_same_scoped_requests() {
+    use crate::{
+      commands,
+      models::{CargoArg, JobArg},
+    };
+    use clap::Parser;
+    use nanocld_client::stubs::{
+      cargo::CargoInspect,
+      cargo_spec::CargoSpecRevision,
+      job::{JobInspect, JobSpec},
+      resize::ContainerResizeResult,
+      system::ObjPsStatus,
+    };
+    use serde_json::json;
+    use uuid::Uuid;
+
+    let declaration = |limit: i64| {
+      let data = json!({
+        "ApiVersion": "v0.19.0",
+        "Jobs": [{"Name": "batch", "Containers": [
+          {"Image": "first"},
+          {"Image": "second", "HostConfig": {"PidsLimit": limit}}
+        ]}],
+        "Cargoes": [{"Name": "app", "Containers": [
+          {"Name": "api", "Image": "api"},
+          {"Name": "worker", "Image": "worker", "HostConfig": {"PidsLimit": limit}}
+        ]}]
+      });
+      StateRef {
+        raw: String::new(),
+        root: Default::default(),
+        format: Default::default(),
+        location: "resize.yml".into(),
+        data: serde_json::from_value::<Statefile>(data).unwrap(),
+      }
+    };
+    let initial = declaration(64).data;
+    let metadata = Some(insert_nanocl_group(&None, "resize.yml"));
+    let status = ObjPsStatus {
+      actual: ObjPsStatusKind::Start,
+      wanted: ObjPsStatusKind::Start,
+      ..Default::default()
+    };
+    let key = Uuid::from_u128(42);
+    let run = Uuid::from_u128(43);
+    let cargo = CargoInspect {
+      namespace_name: "global".into(),
+      created_at: Default::default(),
+      instance_total: 0,
+      instance_running: 0,
+      instances: vec![],
+      status: status.clone(),
+      spec: CargoSpecRevision {
+        name: "app".into(),
+        cargo_key: "global.app".into(),
+        metadata: metadata.clone(),
+        key,
+        containers: initial.cargoes.unwrap().pop().unwrap().containers,
+        ..Default::default()
+      },
+    };
+    let job = JobInspect {
+      incarnation_key: Uuid::from_u128(41),
+      spec_key: key,
+      current_run_key: Some(run),
+      created_at: Default::default(),
+      updated_at: Default::default(),
+      status,
+      instance_total: 0,
+      instance_running: 0,
+      instance_failed: 0,
+      instance_success: 0,
+      instances: vec![],
+      spec: JobSpec {
+        name: "batch".into(),
+        job_key: "batch".into(),
+        metadata,
+        key,
+        containers: initial.jobs.unwrap().pop().unwrap().containers,
+        ..Default::default()
+      },
+    };
+    let requests =
+      Arc::new(Mutex::new(Vec::<(String, ContainerResizeOptions)>::new()));
+    let recorded = requests.clone();
+    let server = web::test::server(async move |_| {
+      web::App::new()
+        .with_config(
+          web::WebAppConfig::new()
+            .set_value(cargo.clone())
+            .set_value(job.clone())
+            .set_value(recorded.clone()),
+        )
+        .default_service(web::route().to(
+          async |req: web::HttpRequest, body: Bytes| {
+            let path = req.path();
+            if path.ends_with("/cargoes/global.app/inspect") {
+              return web::HttpResponse::Ok()
+                .json(req.app_value::<CargoInspect>().unwrap());
+            }
+            if path.ends_with("/jobs/batch/inspect") {
+              return web::HttpResponse::Ok()
+                .json(req.app_value::<JobInspect>().unwrap());
+            }
+            if path.ends_with("/events/watch") {
+              return web::HttpResponse::Ok().build();
+            }
+            let requests = req
+              .app_value::<Arc<Mutex<Vec<(String, ContainerResizeOptions)>>>>()
+              .unwrap();
+            let request: ContainerResizeOptions =
+              serde_json::from_slice(&body).unwrap_or_default();
+            requests
+              .lock()
+              .unwrap()
+              .push((path.into(), request.clone()));
+            let mut result = ContainerResizeResult {
+              spec_key: if request.verify_only {
+                request.expected_spec_key
+              } else {
+                Uuid::from_u128(44)
+              },
+              containers: request.containers,
+              live_containers: 1,
+            };
+            // Simulate an incomplete acknowledgement after a partial update.
+            if let Some(last) = result.containers.last_mut()
+              && last.pids_limit == Some(99)
+            {
+              last.pids_limit = None;
+            }
+            web::HttpResponse::Ok().json(&result)
+          },
+        ))
+    });
+    let cli = CliConfig {
+      client: NanocldClient::connect_to(&ConnectOpts {
+        url: format!("http://localhost:{}", server.addr().port()),
+        ..Default::default()
+      })
+      .unwrap(),
+      host: String::new(),
+      context: Default::default(),
+      user_config: Default::default(),
+    };
+    let opts = StateApplyOpts::try_parse_from(["apply"]).unwrap();
+    let progress =
+      MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden());
+    for limit in [32, 64, 99] {
+      let state = declaration(limit);
+      let mut items = Vec::new();
+      let summary = progress.add(ProgressBar::new(state_item_count(&state)));
+      let result =
+        state_apply(&cli, &opts, &state, &progress, &summary, &mut items, None)
+          .await;
+      if limit == 99 {
+        assert!(result.is_err());
+      } else {
+        result.unwrap();
+        assert_eq!(items.len(), 2);
+        let expected = if limit == 32 { "Resized" } else { "Unchanged" };
+        assert!(items.iter().all(|item| item.message() == expected));
+      }
+    }
+    let job = JobArg::try_parse_from([
+      "job",
+      "resize",
+      "batch",
+      "--step",
+      "1",
+      "--pids-limit",
+      "32",
+    ])
+    .unwrap();
+    commands::exec_job(&cli, &job).await.unwrap();
+    let cargo = CargoArg::try_parse_from([
+      "cargo",
+      "resize",
+      "global.app",
+      "--container",
+      "worker",
+      "--pids-limit",
+      "32",
+    ])
+    .unwrap();
+    commands::exec_cargo(&cli, &cargo).await.unwrap();
+    let requests = requests.lock().unwrap();
+    let [
+      job,
+      cargo,
+      check_job,
+      check_cargo,
+      failed,
+      manual_job,
+      manual_cargo,
+    ] = requests.as_slice()
+    else {
+      panic!("unexpected mutation or replacement: {requests:?}");
+    };
+    assert_eq!(manual_job, job);
+    assert_eq!(manual_cargo, cargo);
+    assert!(failed.0.ends_with("/jobs/batch/resize"));
+    for (write, check, path, expected_run) in [
+      (job, check_job, "jobs/batch", Some(run)),
+      (cargo, check_cargo, "cargoes/global.app", None),
+    ] {
+      assert_eq!(
+        write.0,
+        format!("/v{NANOCLD_DEFAULT_VERSION}/{path}/resize")
+      );
+      assert_eq!(write.1.expected_spec_key, key);
+      assert_eq!(write.1.expected_run_key, expected_run);
+      assert!(!write.1.verify_only);
+      let [first, second] = write.1.containers.as_slice() else {
+        panic!("expected two patches")
+      };
+      assert!(first.is_empty());
+      assert_eq!(second.pids_limit, Some(32));
+      assert_eq!(check.0, write.0);
+      assert!(check.1.verify_only);
+    }
   }
 
   struct VmApplyRequests {

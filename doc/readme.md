@@ -4,6 +4,7 @@ This directory contains project documentation, generated man pages, and images
 used by the documentation.
 
 - [Multi-container Cargo RFC](multi-container-cargo-rfc.md)
+- [Resize Cargo containers and Job steps](container-resize.md)
 
 ## Lifecycle operation receipts
 

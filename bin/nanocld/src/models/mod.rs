@@ -54,6 +54,8 @@ pub(crate) use operation_owner::*;
 mod qmp;
 pub(crate) use qmp::*;
 
+mod resize;
+pub(crate) use resize::*;
 mod resource;
 pub use resource::*;
 
