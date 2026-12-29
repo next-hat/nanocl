@@ -1,40 +1,54 @@
 use nanocl_error::http::HttpError;
 use nanocl_error::http_client::{HttpClientError, HttpClientResult};
 use nanocl_error::io::{FromIo, IoResult};
-use ntex::client::Client;
 use ntex::client::error::{ClientError, ConnectError};
+use ntex::client::{Client, ClientBuilder};
 
 use crate::version::{CHANNEL, VERSION};
 
-fn installer_client() -> HttpClientResult<Client> {
+#[cfg(any(feature = "vendored", test))]
+fn should_probe_certs(
+  file: Option<std::ffi::OsString>,
+  dir: Option<std::ffi::OsString>,
+) -> bool {
+  file.is_none() && dir.is_none()
+}
+
+#[cfg(any(feature = "vendored", test))]
+fn client_with_roots(
+  file: Option<std::path::PathBuf>,
+  dirs: Vec<std::path::PathBuf>,
+) -> HttpClientResult<ClientBuilder> {
+  use ntex::tls::client::{Openssl, TlsClientConfig};
+
+  let tls = TlsClientConfig::new().openssl_hook(move |builder| {
+    if let Some(file) = &file {
+      builder.set_ca_file(file)?;
+    }
+    for dir in &dirs {
+      builder.load_verify_locations(None, Some(dir))?;
+    }
+    Ok(())
+  });
+  Client::builder().tls(tls, Openssl).map_err(|err| {
+    err
+      .map_err_context(|| "Unable to configure installer TLS")
+      .into()
+  })
+}
+
+fn installer_client_builder() -> HttpClientResult<ClientBuilder> {
   // Vendored OpenSSL looks under /usr/local/ssl, which may not contain
   // the host's trust store. Leave explicit OpenSSL settings in charge.
   #[cfg(feature = "vendored")]
-  if std::env::var_os("SSL_CERT_FILE").is_none()
-    && std::env::var_os("SSL_CERT_DIR").is_none()
-  {
-    use ntex::tls::client::{Openssl, TlsClientConfig};
-
+  if should_probe_certs(
+    std::env::var_os("SSL_CERT_FILE"),
+    std::env::var_os("SSL_CERT_DIR"),
+  ) {
     let roots = openssl_probe::probe();
-    let tls = TlsClientConfig::new().openssl_hook(move |builder| {
-      if let Some(file) = &roots.cert_file {
-        builder.set_ca_file(file)?;
-      }
-      for dir in &roots.cert_dir {
-        builder.load_verify_locations(None, Some(dir))?;
-      }
-      Ok(())
-    });
-    return Ok(
-      Client::builder()
-        .tls(tls, Openssl)
-        .map_err(|err| {
-          err.map_err_context(|| "Unable to configure installer TLS")
-        })?
-        .build(ntex::SharedCfg::default()),
-    );
+    return client_with_roots(roots.cert_file, roots.cert_dir);
   }
-  Ok(Client::new())
+  Ok(Client::builder())
 }
 
 fn fetch_error(err: ClientError) -> HttpClientError {
@@ -48,8 +62,7 @@ fn fetch_error(err: ClientError) -> HttpClientError {
 }
 
 /// Get template from our GitHub repo for installation
-async fn get() -> HttpClientResult<String> {
-  let client = installer_client()?;
+async fn get(client: Client) -> HttpClientResult<String> {
   let url = format!(
     "https://raw.githubusercontent.com/next-hat/nanocl/release/{CHANNEL}/bin/nanocl/{VERSION}/installer.yml"
   );
@@ -78,8 +91,9 @@ async fn get() -> HttpClientResult<String> {
 pub async fn get_template(template: Option<String>) -> IoResult<String> {
   match template {
     None => {
-      let template = get().await?;
-      Ok(template)
+      let client =
+        installer_client_builder()?.build(ntex::SharedCfg::default());
+      Ok(get(client).await?)
     }
     Some(template) => {
       let template = std::fs::read_to_string(std::path::Path::new(&template))
@@ -93,17 +107,73 @@ pub async fn get_template(template: Option<String>) -> IoResult<String> {
 
 #[cfg(test)]
 mod tests {
+  use nanocl_error::io::IoError;
+
   use super::*;
 
   #[test]
-  fn installer_disconnect_reports_tls_cause() {
-    let cause = std::io::Error::other("certificate verify failed");
-    let err = fetch_error(ClientError::Connect(ConnectError::Disconnected(
-      Some(cause),
-    )));
+  fn installer_respects_explicit_ca_paths() {
+    assert!(should_probe_certs(None, None));
+    assert!(!should_probe_certs(Some("custom.pem".into()), None));
+    assert!(!should_probe_certs(None, Some("custom-certs".into())));
+    assert!(!should_probe_certs(Some("".into()), None));
+  }
+
+  #[test]
+  fn installer_reports_ca_file_and_directory_errors() {
+    // OpenSSL looks up certificates lazily in directories, but rejects an
+    // empty path immediately. Exercise the second directory as well.
+    client_with_roots(None, vec![".".into()]).unwrap();
+    for (file, dirs) in [
+      (Some("".into()), vec![]),
+      (None, vec![".".into(), "".into()]),
+    ] {
+      let err = IoError::from(client_with_roots(file, dirs).unwrap_err());
+      assert_eq!(err.context(), Some("Unable to configure installer TLS"));
+    }
+  }
+
+  #[ntex::test]
+  async fn installer_disconnect_reports_tls_cause() {
+    use ntex::client::ServiceRequest;
+    use ntex::service::fn_layer;
+
+    // Intercept the request before the transport can open a connection.
+    let client = installer_client_builder()
+      .unwrap()
+      .middleware(fn_layer(async |mut req: ServiceRequest, _| {
+        assert_eq!(req.head().method, ntex::http::Method::GET);
+        assert_eq!(
+          req.head().uri.to_string(),
+          format!(
+            "https://raw.githubusercontent.com/next-hat/nanocl/\
+             release/{CHANNEL}/bin/nanocl/{VERSION}/installer.yml"
+          )
+        );
+        let cause = std::io::Error::other("certificate verify failed");
+        let err = ConnectError::Disconnected(Some(cause));
+        Err(ClientError::Connect(err).into())
+      }))
+      .build(ntex::SharedCfg::default());
+    let err = get(client).await.unwrap_err();
     assert_eq!(
       err.to_string(),
       "Unable to fetch installer template: Certificate verify failed"
     );
+  }
+
+  #[test]
+  fn installer_keeps_other_connection_errors() {
+    for (cause, kind) in [
+      (ClientError::Timeout, std::io::ErrorKind::TimedOut),
+      (
+        ClientError::Connect(ConnectError::Disconnected(None)),
+        std::io::ErrorKind::ConnectionAborted,
+      ),
+    ] {
+      let err = IoError::from(fetch_error(cause));
+      assert_eq!(err.context(), Some("Unable to fetch installer template"));
+      assert_eq!(err.inner.kind(), kind);
+    }
   }
 }
