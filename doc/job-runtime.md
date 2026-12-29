@@ -16,7 +16,7 @@ metadata: `Key`, `JobKey`, `Version`, and `CreatedAt`. Jobs use their global nam
 as `JobKey`. Authored `JobPartial` input contains only the declaration; revision
 metadata is assigned by the daemon and is also returned with retained run detail.
 
-Shared `operations` records describe start, stop, and delete requests. Start
+Shared `operations` records describe start, resize, stop, and delete requests. Start
 atomically commits its operation, run, ordered pending steps, pinned definition,
 and current status. Rejection changes none of them. The start operation completes
 when the detached executor owns the accepted run, before Docker execution. This
@@ -38,8 +38,15 @@ run. If all runs belong to one node, submit deletion on that node. If an
 incarnation has runs on multiple nodes, no single daemon can confirm cleanup
 for the entire incarnation. The ownership conflict leaves the live Job in
 place for explicit deletion, TTL expiry, and replacement alike.
-Statefile apply still deletes/recreates and starts Jobs. A same-name replacement
-has a new incarnation and cannot change earlier definitions or history.
+
+[Statefile apply](man/nanocl-state-apply.md#container-limits) leaves identical
+Jobs unchanged. Resource-only edits and [job resize](man/nanocl-job-resize.md)
+keep the same incarnation and run. The daemon checks the revision and current
+run again after Docker readback before publishing the new configuration.
+A running step retains its Docker ID. Pending steps read the new limits
+before creation. The run's pinned revision and results of completed steps
+stay intact. Future runs use the new revision. Other edits and **--reload**
+replace the Job and start a new run.
 CLI removal and Statefile replacement submit the inspected incarnation/run with
 their deletion request; a concurrent new run causes a conflict rather than
 deleting an execution the caller did not select.
@@ -89,9 +96,9 @@ nanocl job stop backup
 
 Job, Cargo, and VM history commands list immutable configuration revisions,
 including the current revision. Job history retains configurations across
-deletion, TTL cleanup, and recreation under the same global name. Statefile
-apply replaces Jobs, so earlier configurations remain available. A Job does not
-need to have executed for its specification to appear in history.
+deletion, TTL cleanup, and recreation under the same global name. Earlier configurations remain
+available after resize and replacement. A Job need not have run for its
+specification to appear in history.
 `job history --id SPEC_UUID` returns the authored configuration and its revision
 metadata; the UUID is the specification's `Key`.
 

@@ -209,6 +209,12 @@ pub(crate) async fn recover_one(
         "Runtime process rows and current attachments do not fully agree",
       ));
     }
+    let carried = CargoDb::resized_creations(
+      candidate.incarnation_key,
+      candidate.spec_key,
+      &state.inner.pool,
+    )
+    .await?;
     let mut inventory_ids = HashSet::new();
     for container in inventory {
       if candidate.action == "delete"
@@ -260,7 +266,7 @@ pub(crate) async fn recover_one(
           container.labels.as_ref(),
           persisted_labels,
           candidate.incarnation_key,
-          candidate.spec_key,
+          super::resize::creation_spec(&process, candidate.spec_key, &carried),
         )
       {
         return Err(deferred(

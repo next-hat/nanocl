@@ -365,7 +365,8 @@ pub(crate) async fn process_action(
   state: &CargoRuntimeContext,
 ) -> IoResult<()> {
   ensure_current(state).await?;
-  validate_target(cargo, state.operation.incarnation_key, id, state).await?;
+  let process =
+    validate_target(cargo, state.operation.incarnation_key, id, state).await?;
   validate_process(id, state).await?;
   match state.operation.action.as_str() {
     "stop_process" => {
@@ -381,6 +382,13 @@ pub(crate) async fn process_action(
       }
     }
     "restart_process" => {
+      let carried = CargoDb::resized_creations(
+        state.operation.incarnation_key,
+        cargo.spec.key,
+        &state.inner.pool,
+      )
+      .await?;
+      super::resize::before_restart(cargo, &process, &carried, state).await?;
       state
         .inner
         .docker_api
@@ -504,6 +512,9 @@ async fn inspect_owned_generation(
     .iter()
     .map(|process| process.key.as_str())
     .collect::<HashSet<_>>();
+  let carried =
+    CargoDb::resized_creations(incarnation, cargo.spec.key, &state.inner.pool)
+      .await?;
   let mut unmapped_ids = ids.clone();
   let mut mappings = Vec::new();
   for replica in replicas {
@@ -584,7 +595,7 @@ async fn inspect_owned_generation(
         labels,
         persisted_labels,
         incarnation,
-        cargo.spec.key,
+        super::resize::creation_spec(&process, cargo.spec.key, &carried),
       )
     {
       return Ok(None);

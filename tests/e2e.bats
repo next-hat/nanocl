@@ -250,6 +250,9 @@ teardown() {
       echo "No matching Cargo containers remain" >&2
     fi
   fi
+  if [ -n "${resize_fixture:-}" ]; then
+    cleanup_statefile "$resize_fixture"
+  fi
   if [ -n "${secret_fixture:-}" ]; then
     cleanup_secret_refresh_fixture "$secret_fixture" || recovery_failed=1
   fi
@@ -366,6 +369,72 @@ JSON
 
   run nanocl state rm -ys ./examples/deploy_example.yml
   [ "$status" -eq 0 ]
+}
+
+@test "resource-only Statefile edits preserve Cargo IDs and the active Job execution" {
+  set -o pipefail
+  local cargo=global.resize-web job=resize-batch app step run_id original deadline second cpu
+  E2E_DIAGNOSTIC_CARGO="$cargo"
+  resize_fixture="$BATS_TEST_TMPDIR/resize.yml"
+  cat > "$resize_fixture" <<'YAML'
+ApiVersion: v0.19
+Cargoes:
+- Name: resize-web
+  Containers:
+  - Name: web
+    Image: alpine:latest
+    Cmd: ["sleep", "300"]
+Jobs:
+- Name: resize-batch
+  Containers:
+  - Image: alpine:latest
+    Cmd: ["sh", "-c", "until test -f /tmp/release; do sleep 1; done"]
+  - Image: alpine:latest
+    Cmd: ["true"]
+YAML
+  nanocl state apply -ys "$resize_fixture"
+  app="$(running_cargo_container "$cargo" app web)"
+  run_id="$(nanocl job inspect --display json "$job" | jq -er .CurrentRunKey)"
+  deadline=$((SECONDS + 60))
+  until step="$(nanocl job runs "$job" --id "$run_id" --display json |
+    jq -er '.Steps[0] | select(.State == "Running") | .ContainerId')"; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 1
+  done
+  original="$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$app" "$step")"
+  # Add limits to both live containers and the not-yet-started second step.
+  sed -i '/^    Cmd:/a\    HostConfig: {NanoCpus: 500000000, Memory: 134217728, MemorySwap: 268435456, CpuShares: 512, PidsLimit: 64}' "$resize_fixture"
+  nanocl state apply -ys "$resize_fixture"
+  nanocl state apply -ys "$resize_fixture"
+  docker inspect "$app" "$step" | jq -e 'all(.[];
+    .State.Running and (.HostConfig | .NanoCpus == 500000000 and
+      .Memory == 134217728 and .MemorySwap == 268435456 and
+      .CpuShares == 512 and .PidsLimit == 64))'
+  cpu="$(awk '/Cpus_allowed_list/ {split($2,a,/[-,]/); print a[1]}' /proc/self/status)"
+  nanocl cargo resize "$cargo" --container web --cpu 0.25 --memory 64 \
+    --memory-swap 128 --cpu-shares 256 --cpuset-cpus "$cpu" --pids-limit 32
+  nanocl job resize "$job" --step 0 --cpu 1 --pids-limit 128
+  nanocl job resize "$job" --step 1 --pids-limit 42
+  [ "$original" = "$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$app" "$step")" ]
+  docker inspect "$app" | jq -e --arg cpu "$cpu" '.[0].HostConfig |
+    .NanoCpus == 250000000 and .Memory == 67108864 and .MemorySwap == 134217728 and
+    .CpuShares == 256 and .CpusetCpus == $cpu and .PidsLimit == 32'
+  docker inspect "$step" | jq -e '.[0].HostConfig | .NanoCpus == 1000000000 and .PidsLimit == 128'
+  docker exec "$step" touch /tmp/release
+  timeout 60s nanocl job wait "$job"
+  second="$(nanocl job runs "$job" --id "$run_id" --display json |
+    jq -er 'select(.Run.State == "Succeeded") | .Steps[1].ContainerId')"
+  docker inspect "$second" | jq -e '.[0].HostConfig.PidsLimit == 42'
+  nanocl job resize "$job" --step 1 --pids-limit 45
+  [ "$run_id" = "$(nanocl job inspect --display json "$job" | jq -er .CurrentRunKey)" ]
+  docker inspect "$second" | jq -e '.[0].HostConfig.PidsLimit == 42'
+  nanocl cargo stop "$cargo"
+  nanocl cargo resize "$cargo" --pids-limit 48
+  docker inspect "$app" | jq -e '.[0] | (.State.Running == false) and .HostConfig.PidsLimit == 32'
+  nanocl cargo start "$cargo"
+  docker inspect "$app" | jq -e '.[0] | .State.Running and .HostConfig.PidsLimit == 48'
+  nanocl state rm -ys "$resize_fixture"
+  unset resize_fixture
 }
 
 @test "removing a Job Statefile cleans every run and preserves execution history" {

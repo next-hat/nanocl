@@ -8,6 +8,7 @@ pub mod list;
 pub mod list_history;
 pub mod patch;
 pub mod put;
+pub mod resize;
 pub mod revert;
 
 pub use count::*;
@@ -18,11 +19,16 @@ pub use list::*;
 pub use list_history::*;
 pub use patch::*;
 pub use put::*;
+pub use resize::*;
 pub use revert::*;
 
 pub fn ntex_config(
   config: &mut web::ServiceConfig<crate::models::SystemState>,
 ) {
+  config.service(
+    web::resource("/cargoes/{key}/resize")
+      .route(web::post().to_with_state(resize_cargo)),
+  );
   config.service(
     web::resource("/cargoes")
       .name("create_cargo")

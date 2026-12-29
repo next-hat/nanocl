@@ -51,6 +51,7 @@ mod observation;
 mod readiness;
 pub(crate) mod recovery;
 mod replacement;
+pub(crate) mod resize;
 mod restart;
 #[cfg(test)]
 pub(crate) mod rollback_fault;
@@ -1157,6 +1158,12 @@ pub(crate) async fn restart(
     &state.inner.config.hostname,
   )?;
   preflight_cargo_restart(&mut plan, state).await?;
+  let carried = CargoDb::resized_creations(
+    state.operation.incarnation_key,
+    cargo.spec.key,
+    &state.inner.pool,
+  )
+  .await?;
   mark_cargo_restarting(key, state).await?;
 
   for slot in plan
@@ -1165,6 +1172,7 @@ pub(crate) async fn restart(
     .filter(|slot| slot.role == CargoReplicaProcessRole::App)
   {
     lifecycle::validate_process(&slot.process.key, state).await?;
+    resize::before_restart(cargo, &slot.process, &carried, state).await?;
     state
       .inner
       .docker_api
@@ -1228,9 +1236,16 @@ pub async fn start(
   let processes =
     ProcessDb::read_by_kind_key(&cargo.spec.cargo_key, None, &state.inner.pool)
       .await?;
+  let carried = CargoDb::resized_creations(
+    state.operation.incarnation_key,
+    cargo.spec.key,
+    &state.inner.pool,
+  )
+  .await?;
   validate_observed_identities(
     &cargo.spec.cargo_key,
     cargo.spec.key,
+    &carried,
     &replicas,
     &processes,
     &state.inner.config.hostname,
@@ -1252,6 +1267,12 @@ pub async fn start(
     }
     preflight_replica(cargo, replica, state).await?;
     assignments.push(persisted);
+  }
+  for process in &processes {
+    if carried.contains_key(&process.key) {
+      lifecycle::validate_process(&process.key, state).await?;
+      resize::before_restart(cargo, process, &carried, state).await?;
+    }
   }
   // A failed same-spec refresh can leave a complete, ready generation.
   // Start acknowledges it, including its already completed init containers.

@@ -48,6 +48,9 @@ Inspect a cargo by its canonical key
 cargo-patch(1)  
 Update a cargo by its canonical key
 
+[cargo-resize(1)](nanocl-cargo-resize.md)\
+Change container limits without replacing the Cargo
+
 cargo-history(1)  
 List cargo history
 

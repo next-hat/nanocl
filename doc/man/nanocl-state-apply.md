@@ -27,6 +27,59 @@ and declared health-check policy. Environment values, secret data, resource
 payloads and health-check commands are omitted from this summary. URL
 credentials, query strings and fragments are omitted from summary sources.
 
+## Container limits
+
+Apply compares the complete declaration of each Cargo and Job. When only
+the following **HostConfig** fields change, apply updates the selected live
+containers in place. The same limits are available through
+[cargo resize](nanocl-cargo-resize.md) and [job resize](nanocl-job-resize.md).
+
+| Statefile field | CLI option | Meaning |
+| --- | --- | --- |
+| `NanoCpus` | `--cpu` | Billionths of a CPU in the Statefile, cores in the CLI (`0.5` = `500000000`) |
+| `Memory` | `--memory` | RAM in bytes in the Statefile, MiB in the CLI, minimum 6 MiB |
+| `CpuShares` | `--cpu-shares` | Relative weight under contention, 2 through 262144 |
+| `CpusetCpus` | `--cpuset-cpus` | CPUs available on the host, for example `"0,2-3"` |
+| `PidsLimit` | `--pids-limit` | Positive task count or `-1` for unlimited |
+| `MemorySwap` | `--memory-swap` | RAM plus swap in bytes in the Statefile, MiB in the CLI, or `-1` for unlimited swap |
+
+For example, set the following on an entry in **Containers**.
+
+```yaml
+HostConfig:
+  NanoCpus: 500000000
+  Memory: 134217728
+  MemorySwap: 268435456
+  CpuShares: 512
+  CpusetCpus: "0-1"
+  PidsLimit: 64
+```
+
+Increase or decrease any of these limits within the host's supported range.
+**Lowering RAM can kill processes.** Set **MemorySwap** at least as high as
+**Memory**. Equal values disable swap. With no explicit total, changing RAM
+uses Docker's default total of twice the RAM limit. Set both together to
+raise RAM past an existing explicit total. **NanoCpus** cannot be combined
+with **CpuPeriod** or **CpuQuota**.
+
+A stopped Cargo stays stopped on a resource-only edit. The daemon applies
+saved limits before starting retained containers. Init containers keep their
+completed state. A Job keeps its current run, including completed steps.
+Pending steps take the new limits on creation. Reapplying an identical Job
+does not rerun it. Other edits, such as a new image or command, and
+**--reload** use the usual update or replacement path. To remove an explicit
+limit by omission, plan a replacement with **--reload**.
+
+Live updates require local replicas or a locally executing Job. The daemon
+checks the target IDs, start times and Docker limits before committing a new
+revision. A stale revision, unsupported limit or failed verification stops
+apply without automatic replacement. Some limits may already have changed.
+Inspect the containers and retry the same targets after resolving the error.
+Reapplying identical declared limits checks for drift on running containers.
+Use the explicit resize command to correct drift.
+
+## Virtual machines
+
 When only **HostConfig.Cpu**, **HostConfig.Memory** or both change on a
 running VM, apply uses [live resize](nanocl-vm-resize.md). Reserve capacity
 at boot with **MaxCpu** and **MaxMemory**. Without the corresponding limit,
@@ -46,11 +99,13 @@ read-only check fails, apply stops before processing later Statefile entries.
   [compatible NanoCL 0.19 image](../vm-runtime.md#live-resource-growth).
   Schedule downtime and run **nanocl state apply** with **--reload**.
   Review the entire Statefile first, since **--reload** can also update
-  other VMs, Cargoes and Resources.
+  other VMs, Cargoes, Jobs and Resources.
 - After a partial resize or other verification failure, run
   `nanocl vm resources KEY` before retrying. If QEMU is temporarily
   unavailable, restore access and reapply. Returning to a smaller allocation
   requires a planned replacement with **--reload**.
+
+## Progress
 
 Progress includes elapsed time and resource names, including when output is
 redirected. Long-running steps print a waiting update every 30 seconds in plain
@@ -86,7 +141,8 @@ Follow logs of the deployed cargo
 Skip confirmation and show a concise Statefile summary
 
 **-r**, **--reload**  
-Force an update even if the configuration is unchanged. For VMs this
+Force an update even if the configuration is unchanged. This bypasses live
+resize and replaces existing Jobs, starting a new run for each. For VMs this
 replaces the runtime, including for CPU-only or memory-only changes.
 
 **--remove-orphans**  

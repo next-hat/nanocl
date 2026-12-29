@@ -84,6 +84,14 @@ pub struct JobLogsOpts {
 /// `nanocl job` available commands
 #[derive(Clone, Subcommand)]
 pub enum JobCommand {
+  /// Set step limits without replacing the Job
+  Resize {
+    #[clap(flatten)]
+    options: super::ContainerResizeOpts,
+    /// Zero-based step index, required for multi-step Jobs
+    #[clap(long)]
+    step: Option<usize>,
+  },
   /// List existing job
   #[clap(alias("ls"))]
   List(GenericListOpts),

@@ -6,6 +6,7 @@ pub mod delete;
 pub mod history;
 pub mod inspect;
 pub mod list;
+pub mod resize;
 pub mod runs;
 
 pub use count::*;
@@ -14,11 +15,16 @@ pub use delete::*;
 pub use history::*;
 pub use inspect::*;
 pub use list::*;
+pub use resize::*;
 pub use runs::*;
 
 pub fn ntex_config(
   config: &mut web::ServiceConfig<crate::models::SystemState>,
 ) {
+  config.service(
+    web::resource("/jobs/{name}/resize")
+      .route(web::post().to_with_state(resize_job)),
+  );
   config.service(
     web::resource("/jobs")
       .name("list_job")

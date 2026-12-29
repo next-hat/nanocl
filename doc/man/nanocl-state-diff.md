@@ -53,7 +53,7 @@ output, and examples.
 Path or URL to the Statefile. Uses the same default source lookup as state apply.
 
 **-r**, **--reload**\
-Preview updates to existing cargoes, virtual machines, and resources even when
+Preview updates to existing cargoes, jobs, virtual machines, and resources even when
 their configuration is unchanged, matching state apply --reload. Use --summary
 or --json to see updates without visible configuration changes.
 

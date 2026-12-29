@@ -445,11 +445,9 @@ pub(super) async fn exec_state_diff(
           Some(current_mac),
         )?;
       }
-      let reason = if before.is_some() && kind == "job" {
-        Some("apply recreates existing jobs")
-      } else if before.is_some()
+      let reason = if before.is_some()
         && opts.reload
-        && matches!(kind.as_str(), "cargo" | "vm" | "resource")
+        && matches!(kind.as_str(), "cargo" | "job" | "vm" | "resource")
       {
         Some("apply --reload forces an update")
       } else {
