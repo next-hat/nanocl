@@ -47,10 +47,14 @@ fn include_replica(
   ))
 }
 
-fn check_running_replicas(
+fn check_replica_assignments(
   replicas: &[CargoReplicaDb],
   expected: usize,
+  status: &ObjPsStatusKind,
 ) -> IoResult<()> {
+  if *status != ObjPsStatusKind::Start {
+    return Ok(());
+  }
   // Remote replicas may be skipped during verification, but an absent
   // assignment does not establish that the replica belongs to another node.
   if replicas.is_empty()
@@ -79,6 +83,8 @@ pub(crate) async fn targets(
     CargoDb::resized_creations(incarnation, cargo.spec.key, pool).await?;
   let replicas =
     CargoReplicaDb::list_by_cargo(&cargo.spec.cargo_key, pool).await?;
+  // Even an init-only edit carries forward the running generation's IDs.
+  check_replica_assignments(&replicas, cargo.spec.replicas, status)?;
   let running = *status == ObjPsStatusKind::Start;
   let inactive =
     matches!(status, ObjPsStatusKind::Stop | ObjPsStatusKind::Create);
@@ -89,9 +95,6 @@ pub(crate) async fn targets(
     .filter(|c| !c.is_empty())
     .count();
   let inspect_live = !inactive && selected_apps > 0;
-  if running && inspect_live {
-    check_running_replicas(&replicas, cargo.spec.replicas)?;
-  }
   let mut included = HashSet::new();
   for replica in &replicas {
     if include_replica(
@@ -232,9 +235,10 @@ mod tests {
       created_at: Default::default(),
       updated_at: Default::default(),
     };
-    assert!(check_running_replicas(&[], 1).is_err());
+    let running = &ObjPsStatusKind::Start;
+    assert!(check_replica_assignments(&[], 1, running).is_err());
     let check = |r: &CargoReplicaDb, count| {
-      check_running_replicas(std::slice::from_ref(r), count)
+      check_replica_assignments(std::slice::from_ref(r), count, running)
     };
     check(&replica, 1).unwrap();
     assert!(check(&replica, 2).is_err());
@@ -244,6 +248,9 @@ mod tests {
     for node in [None, Some(String::new())] {
       replica.node_name = node;
       assert!(check(&replica, 1).is_err());
+    }
+    for offline in [ObjPsStatusKind::Stop, ObjPsStatusKind::Create] {
+      check_replica_assignments(&[], 1, &offline).unwrap();
     }
   }
 
