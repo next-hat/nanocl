@@ -134,10 +134,11 @@ pub(crate) async fn recover_one(
       )
       .await?;
       retained_update_spec(candidate.spec_key, &processes, latest.as_ref())
+        .map(|key| (key, latest.is_some_and(|(revision, _)| revision == key)))
     } else {
       None
     };
-    if let Some(key) = retained {
+    if let Some((key, resized)) = retained {
       let spec = SpecDb::read_by_pk(&key, &state.inner.pool).await?;
       if spec.incarnation_key != Some(candidate.incarnation_key)
         || spec.kind_name != "Cargo"
@@ -166,7 +167,14 @@ pub(crate) async fn recover_one(
       }
       // The failed-update marker keeps routes to A and prevents later Docker
       // events from publishing its readiness as success for the desired B.
-      diagnostic["ObservedSpecKey"] = serde_json::json!(key);
+      // Creation labels prove membership in the retained generation.
+      // They cannot prove its mutable limits after a partial Docker update.
+      let field = if resized {
+        "RetainedSpecKey"
+      } else {
+        "ObservedSpecKey"
+      };
+      diagnostic[field] = serde_json::json!(key);
       return Ok(Some(ObjPsStatusUpdate {
         actual: Some(ObjPsStatusKind::Fail.to_string()),
         prev_actual: Some(ObjPsStatusKind::Updating.to_string()),

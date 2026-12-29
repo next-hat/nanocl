@@ -2028,10 +2028,13 @@ mod tests {
     let settled = OperationDb::get(pending.key, pool).await.unwrap().unwrap();
     assert_eq!(settled.outcome.as_deref(), Some("interrupted"));
     assert!(settled.completed_at.is_some());
-    assert_eq!(
-      settled.diagnostic.as_ref().unwrap()["ObservedSpecKey"],
-      previous.to_string()
-    );
+    let diagnostic = settled.diagnostic.as_ref().unwrap();
+    if resize {
+      assert_eq!(diagnostic["RetainedSpecKey"], previous.to_string());
+      assert!(diagnostic.get("ObservedSpecKey").is_none());
+    } else {
+      assert_eq!(diagnostic["ObservedSpecKey"], cargo.spec.key.to_string());
+    }
     let observed = inspect_cargo_fixture(&system, &key).await;
     assert_eq!(
       serde_json::to_value(observed.spec).unwrap(),

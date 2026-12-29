@@ -10,7 +10,9 @@ CLI selects it by default. Select a Job step by zero-based index when there
 is more than one.
 
 Use `nanocl state diff --summary` or `--json` to see which edits only
-change limits and which ones replace a Job and start a new run.
+change limits and which ones replace a Job and start a new run. The preview
+validates resize values locally. The daemon checks runtime ownership and
+host support during apply.
 
 ```sh
 nanocl cargo resize global.web --container api --cpu 0.5 --memory 256 --memory-swap 512
@@ -83,6 +85,11 @@ If the Engine connection fails without an update response, the daemon
 leaves the lock in place until its normal expiry (five minutes from
 acquisition). Wait for the lock to clear, then check the saved revision
 and Docker limits before retrying.
+
+If a later Cargo replacement is interrupted, recovery can identify a
+retained resized generation from its container IDs and creation labels.
+The diagnostic field `RetainedSpecKey` names its last saved revision.
+Inspect Docker separately to confirm the limits currently in effect.
 
 When a Cargo is in **Start** or a Job is active, reapplying identical
 declared limits checks the saved revision and running containers on the

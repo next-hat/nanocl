@@ -418,7 +418,12 @@ fn apply_reason(
   };
   Ok(match resize {
     Ok(Some(request)) if !request.verify_only => {
-      Some("apply changes container limits without replacement")
+      // Use the client's checks. Live targets and host capabilities can
+      // only be verified by the daemon at apply time.
+      request.validate().map_err(|error| {
+        IoError::invalid_input("State diff", error.as_str())
+      })?;
+      Some("apply requests a limit change without replacement")
     }
     Ok(None) if kind == "job" => {
       Some("apply replaces the job and starts a new run")
@@ -568,6 +573,11 @@ mod tests {
         .unwrap()
         .contains("without replacement")
     );
+    let mut invalid = after.clone();
+    invalid["Containers"][0]["HostConfig"]["Memory"] = json!(1 << 20);
+    let error =
+      apply_reason("job", Some(&before), &invalid, false).unwrap_err();
+    assert!(error.to_string().contains("6 MiB"));
     let mut removed = after.clone();
     removed["Containers"][0]["HostConfig"] = json!({});
     assert!(preview(&removed, false).unwrap().contains("--reload"));
@@ -584,6 +594,9 @@ mod tests {
     changed["Containers"][0]["HostConfig"]["PidsLimit"] = json!(16);
     let reason = apply_reason("cargo", Some(&cargo), &changed, false).unwrap();
     assert!(reason.unwrap().contains("without replacement"));
+    let mut invalid = changed.clone();
+    invalid["Containers"][0]["HostConfig"]["CpusetCpus"] = json!("2-1");
+    assert!(apply_reason("cargo", Some(&cargo), &invalid, false).is_err());
     changed["Containers"][0]["Image"] = json!("new");
     assert_eq!(
       apply_reason("cargo", Some(&cargo), &changed, false).unwrap(),
