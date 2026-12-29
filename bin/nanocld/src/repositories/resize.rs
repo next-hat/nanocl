@@ -186,7 +186,9 @@ impl ResizeSnapshot {
           return Err(conflict("Resize targets changed during Docker update"));
         }
         if spec.key == options.expected_spec_key {
-          return Ok(());
+          // Verification and drift repair publish no operation. Release
+          // their exact mutex in the same transaction as the final check.
+          return operation::delete_exact_mutex(conn, &op);
         }
         diesel::insert_into(specs::table)
           .values(&spec)

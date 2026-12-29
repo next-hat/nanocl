@@ -75,7 +75,6 @@ async fn with_mutex<T: ObjTask>(
 ) -> IoResult<ContainerResizeResult> {
   let mutex = T::create_mutex(key, "resize", state).await?;
   let pool = &state.inner.pool;
-  let expected_spec = request.expected_spec_key;
   let result = async {
     let spec = match mutex.resource_kind.as_str() {
       "Cargo" => CargoDb::read_by_pk(key, pool).await?.1,
@@ -109,17 +108,11 @@ async fn with_mutex<T: ObjTask>(
     result
   }
   .await;
-  // A published revision already released its exact mutex in the transaction.
-  // Rejection and read-only verification need explicit cleanup.
-  if !result
-    .as_ref()
-    .is_ok_and(|saved| saved.spec_key != expected_spec)
+  // Every successful save releases the mutex in its transaction.
+  if result.is_err()
     && let Err(error) = T::delete_mutex(&mutex.key, state).await
   {
     log::warn!("Resize mutex cleanup deferred: {error}");
-    if result.is_ok() {
-      return Err(error);
-    }
   }
   result
 }

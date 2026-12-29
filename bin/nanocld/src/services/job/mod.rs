@@ -125,6 +125,180 @@ mod tests {
   }
 
   #[ntex::test]
+  async fn resize_pins_the_running_job_and_defers_pending_steps() {
+    use crate::{
+      models::JobDb, repositories::generic::RepositoryReadByTransform,
+    };
+    use bollard_next::exec::{CreateExecOptions, StartExecOptions};
+    use nanocl_stubs::{
+      job::{JobRunState, JobStepState},
+      resize::ContainerResizeResult,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+
+    let system = gen_default_test_system().await;
+    let pool = &system.state.inner.pool;
+    let docker = &system.state.inner.docker_api;
+    let name = format!("resize-{}", uuid::Uuid::new_v4().simple());
+    let spec = json!({
+      "Name": name,
+      "Containers": [
+        {
+          "Image": "alpine:latest",
+          "Cmd": ["timeout", "180", "sh", "-c",
+                  "until test -f /tmp/release; do sleep 1; done"]
+        },
+        {"Image": "alpine:latest", "Cmd": ["true"]}
+      ]
+    });
+    let response = system
+      .client
+      .send_post(ENDPOINT, Some(spec), None::<String>)
+      .await;
+    assert_eq!(response.status(), http::StatusCode::CREATED);
+    let initial = response.json::<Job>().await.unwrap();
+    let resize = async |spec: uuid::Uuid,
+                        run: Option<uuid::Uuid>,
+                        patches: serde_json::Value| {
+      let body = json!({
+        "ExpectedSpecKey": spec,
+        "ExpectedRunKey": run,
+        "Containers": patches
+      });
+      system
+        .client
+        .send_post(
+          &format!("{ENDPOINT}/{name}/resize"),
+          Some(body),
+          None::<String>,
+        )
+        .await
+    };
+    let first = json!([{"PidsLimit": 64}, {}]);
+    let response = resize(initial.spec_key, None, first.clone()).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let ready = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_eq!(ready.live_containers, 0);
+    let job = JobDb::transform_read_by_pk(&name, pool).await.unwrap();
+    assert_eq!(job.spec.key, ready.spec_key);
+    assert_eq!(job.current_run_key, None);
+    let response = system
+      .client
+      .send_post(
+        &format!("/processes/job/{name}/start"),
+        None::<String>,
+        None::<String>,
+      )
+      .await;
+    assert_eq!(response.status(), http::StatusCode::ACCEPTED);
+    let run = JobDb::transform_read_by_pk(&name, pool)
+      .await
+      .unwrap()
+      .current_run_key
+      .unwrap();
+    let wait = async |state: JobRunState| {
+      tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+          let current = JobDb::inspect_run(&name, run, pool).await.unwrap();
+          if current.run.state == state
+            && (state.is_terminal()
+              || current
+                .steps
+                .iter()
+                .any(|s| s.state == JobStepState::Running))
+          {
+            break current;
+          }
+          assert!(!current.run.state.is_terminal(), "{current:?}");
+          ntex::time::sleep(Duration::from_millis(100)).await;
+        }
+      })
+      .await
+      .unwrap()
+    };
+    let started = wait(JobRunState::Running).await;
+    let [active, pending] = started.steps.as_slice() else {
+      panic!("expected two steps")
+    };
+    assert_eq!(pending.state, JobStepState::Pending);
+    let id = active.container_id.as_deref().unwrap();
+    let pids = async |id: &str| {
+      docker
+        .inspect_container(id, None)
+        .await
+        .unwrap()
+        .host_config
+        .unwrap()
+        .pids_limit
+        .unwrap()
+    };
+    // A caller which inspected before start cannot accidentally resize this run.
+    let change = json!([{"PidsLimit": 32}, {}]);
+    let stale = resize(ready.spec_key, None, change.clone()).await;
+    assert_eq!(stale.status(), http::StatusCode::CONFLICT);
+    assert_eq!(pids(id).await, 64);
+    let response = resize(ready.spec_key, Some(run), change).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let saved = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_eq!(saved.live_containers, 1);
+    assert_eq!(pids(id).await, 32);
+    let response =
+      resize(saved.spec_key, Some(run), json!([{}, {"PidsLimit": 42}])).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let pending = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_eq!(pending.live_containers, 0);
+    assert_eq!(JobDb::inspect_run(&name, run, pool).await.unwrap(), started);
+
+    let release = docker
+      .create_exec(
+        id,
+        CreateExecOptions {
+          cmd: Some(vec!["touch", "/tmp/release"]),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+    docker
+      .start_exec(
+        &release.id,
+        Some(StartExecOptions {
+          detach: true,
+          tty: false,
+          output_capacity: None,
+        }),
+      )
+      .await
+      .unwrap();
+    let finished = wait(JobRunState::Succeeded).await;
+    assert_eq!(finished.spec, job.spec);
+    let [first_step, second_step] = finished.steps.as_slice() else {
+      panic!("expected two results")
+    };
+    assert_eq!(first_step.container_id, active.container_id);
+    let second_id = second_step.container_id.as_deref().unwrap();
+    assert_eq!(pids(second_id).await, 42);
+
+    let response = resize(pending.spec_key, Some(run), first).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let next = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_eq!(next.live_containers, 0);
+    assert_eq!(pids(id).await, 32);
+    assert_eq!(
+      JobDb::inspect_run(&name, run, pool).await.unwrap(),
+      finished
+    );
+    let job = JobDb::transform_read_by_pk(&name, pool).await.unwrap();
+    assert_eq!(job.current_run_key, Some(run));
+    assert_eq!(job.spec_key, next.spec_key);
+    crate::tasks::job::delete_for_replacement(&job, &system.state)
+      .await
+      .unwrap();
+    system.state.wait_event_loop().await;
+  }
+
+  #[ntex::test]
   async fn basic() {
     let system = gen_default_test_system().await;
     let client = system.client;

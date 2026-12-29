@@ -519,6 +519,125 @@ mod tests {
   }
 
   #[ntex::test]
+  async fn resize_preserves_siblings_and_fences_stale_or_drifted_limits() {
+    use nanocl_stubs::resize::ContainerResizeResult;
+    use serde_json::json;
+
+    let system = gen_default_test_system().await;
+    let name = format!("resize-{}", uuid::Uuid::new_v4().simple());
+    let key = format!("global.{name}");
+    let mut spec = cargo_spec(&name, "alpine:latest");
+    spec.containers.push(container("worker", "alpine:latest"));
+    for app in &mut spec.containers {
+      app.container_config.cmd = Some(vec!["sleep".into(), "300".into()]);
+      app.container_config.host_config = Some(HostConfig {
+        pids_limit: Some(64),
+        ..Default::default()
+      });
+    }
+    let created = system
+      .client
+      .send_post(ENDPOINT, Some(&spec), None::<String>)
+      .await;
+    assert_eq!(created.status(), http::StatusCode::CREATED);
+    start_cargo(&system, &key).await;
+    let before = inspect_cargo_fixture(&system, &key).await;
+    let original = cargo_runtime_snapshot(&system, &key).await;
+    let main = &active_cargo_process(&before, "app", "main").key;
+    let worker = &active_cargo_process(&before, "app", "worker").key;
+    let pids = async |id: &str| {
+      let runtime = system
+        .state
+        .inner
+        .docker_api
+        .inspect_container(id, None)
+        .await
+        .unwrap();
+      runtime.host_config.unwrap().pids_limit.unwrap()
+    };
+    let resize = async |revision: uuid::Uuid, limit: i64, verify: bool| {
+      system
+        .client
+        .send_post(
+          &format!("{ENDPOINT}/{key}/resize"),
+          Some(json!({
+            "ExpectedSpecKey": revision,
+            "Containers": [{}, {"PidsLimit": limit}],
+            "VerifyOnly": verify,
+          })),
+          None::<String>,
+        )
+        .await
+    };
+
+    let response = resize(before.spec.key, 32, false).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let saved = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_ne!(saved.spec_key, before.spec.key);
+    assert_eq!(saved.live_containers, 1);
+    assert_eq!(pids(main).await, 64);
+    assert_eq!(pids(worker).await, 32);
+    let stale = resize(before.spec.key, 48, false).await;
+    assert_eq!(stale.status(), http::StatusCode::CONFLICT);
+    assert_eq!(pids(worker).await, 32);
+
+    // Reapplying a Statefile observes drift without silently overwriting it.
+    system
+      .state
+      .inner
+      .docker_api
+      .update_container(
+        worker,
+        bollard_next::models::ContainerUpdateBody {
+          pids_limit: Some(40),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+    let drift = resize(saved.spec_key, 32, true).await;
+    assert_eq!(drift.status(), http::StatusCode::CONFLICT);
+    assert_eq!(pids(worker).await, 40);
+    // Explicit repair and verification publish no revision and both release
+    // admission immediately for the next operation.
+    for verify in [false, true] {
+      let response = resize(saved.spec_key, 32, verify).await;
+      assert_eq!(response.status(), http::StatusCode::OK);
+      let result = response.json::<ContainerResizeResult>().await.unwrap();
+      assert_eq!(result, saved);
+      assert_eq!(pids(worker).await, 32);
+    }
+    assert_eq!(cargo_runtime_snapshot(&system, &key).await, original);
+
+    let events =
+      cargo_completion_events(&system, &key, NativeEventAction::Stop).await;
+    let response = system
+      .client
+      .send_post(
+        &format!("/processes/cargo/{key}/stop"),
+        None::<String>,
+        None::<String>,
+      )
+      .await;
+    assert_eq!(response.status(), http::StatusCode::ACCEPTED);
+    wait_cargo_completion(&system, &key, NativeEventAction::Stop, events).await;
+    let response = resize(saved.spec_key, 96, false).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let offline = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_eq!(offline.live_containers, 0);
+    assert_ne!(offline.spec_key, saved.spec_key);
+    let stopped = inspect_cargo_fixture(&system, &key).await;
+    assert_eq!(stopped.status.actual, ObjPsStatusKind::Stop);
+    assert_eq!(stopped.spec.key, offline.spec_key);
+    assert_eq!(pids(worker).await, 32);
+    start_cargo(&system, &key).await;
+    assert_eq!(pids(main).await, 64);
+    assert_eq!(pids(worker).await, 96);
+    delete_cargo_fixture(&system, &key).await;
+    system.state.wait_event_loop().await;
+  }
+
+  #[ntex::test]
   async fn confirmed_init_failure_settles_and_allows_delete() {
     let system = gen_default_test_system().await;
     let name = format!("init-exit-{}", uuid::Uuid::new_v4().simple());
