@@ -1269,7 +1269,13 @@ pub async fn start(
     assignments.push(persisted);
   }
   for process in &processes {
-    if carried.contains_key(&process.key) {
+    if !carried.contains_key(&process.key)
+      || process.node_name != state.inner.config.hostname
+    {
+      continue;
+    }
+    let identity = process_identity(process)?;
+    if assignments.iter().any(|r| r.key == identity.replica_key) {
       lifecycle::validate_process(&process.key, state).await?;
       resize::before_restart(cargo, process, &carried, state).await?;
     }

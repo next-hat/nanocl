@@ -1,6 +1,6 @@
 use super::{
-  LABEL_SPEC, is_rollout_process_name, process_identity,
-  recovery::observed_identity_matches, validate_target,
+  LABEL_SPEC, is_rollout_process_name, lifecycle::validate_assigned_target,
+  process_identity, recovery::observed_identity_matches,
 };
 use crate::{
   models::{
@@ -30,12 +30,13 @@ pub(super) fn creation_spec(
 
 // Identical Statefiles check the saved revision and the local part of
 // the runtime. Never silently narrow a write to a subset of replicas.
-fn local_replica(
+fn include_replica(
   node: Option<&str>,
   local: &str,
   verify_only: bool,
+  inspect_live: bool,
 ) -> IoResult<bool> {
-  if node == Some(local) {
+  if !inspect_live || node == Some(local) {
     return Ok(true);
   }
   if verify_only {
@@ -63,20 +64,29 @@ pub(crate) async fn targets(
   let running = *status == ObjPsStatusKind::Start;
   let inactive =
     matches!(status, ObjPsStatusKind::Stop | ObjPsStatusKind::Create);
+  let selected_apps = options
+    .containers
+    .iter()
+    .take(cargo.spec.containers.len())
+    .filter(|c| !c.is_empty())
+    .count();
+  let inspect_live = !inactive && selected_apps > 0;
   if running
+    && inspect_live
     && !options.verify_only
     && (replicas.is_empty() || replicas.len() != cargo.spec.replicas)
   {
     return Err(conflict("Cargo replica count changed before resize"));
   }
-  let mut local = HashSet::new();
+  let mut included = HashSet::new();
   for replica in &replicas {
-    if local_replica(
+    if include_replica(
       replica.node_name.as_deref(),
       &state.inner.config.hostname,
       options.verify_only,
+      inspect_live,
     )? {
-      local.insert(replica.key);
+      included.insert(replica.key);
     }
   }
   let mut carried = CreationSpecs::new();
@@ -86,13 +96,18 @@ pub(crate) async fn targets(
     if !replicas.contains(replica) || replica.key != slot.replica_key {
       return Err(conflict("Cargo replica assignment changed"));
     }
-    if !local.contains(&replica.key) {
+    if !included.contains(&replica.key) {
       continue;
     }
     let Some(id) = slot.process_key.as_deref() else {
       continue;
     };
-    let process = validate_target(cargo, incarnation, id, state).await?;
+    let node = replica
+      .node_name
+      .as_deref()
+      .ok_or_else(|| conflict("Attached Cargo process has no assigned node"))?;
+    let process =
+      validate_assigned_target(cargo, incarnation, id, node, state).await?;
     let identity = process_identity(&process)?;
     let labels = process.data.config.as_ref().and_then(|c| c.labels.as_ref());
     let expected = creation_spec(&process, cargo.spec.key, &previous);
@@ -123,7 +138,7 @@ pub(crate) async fn targets(
         c.name == slot.container_name && c.essential == slot.essential
       })
       .ok_or_else(|| conflict("Missing application declaration"))?;
-    if options.containers[i].is_empty() || inactive {
+    if options.containers[i].is_empty() || !inspect_live {
       continue;
     }
     if !found.insert((replica.key, i)) {
@@ -158,16 +173,7 @@ pub(crate) async fn targets(
       options.verify_only,
     )?);
   }
-  if running
-    && found.len()
-      != local.len()
-        * options
-          .containers
-          .iter()
-          .take(cargo.spec.containers.len())
-          .filter(|c| !c.is_empty())
-          .count()
-  {
+  if running && found.len() != included.len() * selected_apps {
     return Err(conflict(
       "Missing selected application on a running Cargo replica",
     ));
@@ -203,13 +209,14 @@ mod tests {
   use super::*;
 
   #[test]
-  fn container_resize_scopes_verification_but_never_skips_remote_writes() {
+  fn container_resize_fences_live_writes_but_preserves_offline_assignments() {
     for verify in [false, true] {
-      assert!(local_replica(Some("local"), "local", verify).unwrap());
+      assert!(include_replica(Some("local"), "local", verify, true).unwrap());
+      assert!(include_replica(Some("remote"), "local", verify, false).unwrap());
     }
     for node in [None, Some("remote")] {
-      assert!(local_replica(node, "local", false).is_err());
-      assert!(!local_replica(node, "local", true).unwrap());
+      assert!(include_replica(node, "local", false, true).is_err());
+      assert!(!include_replica(node, "local", true, true).unwrap());
     }
   }
 }

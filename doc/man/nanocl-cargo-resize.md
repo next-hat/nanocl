@@ -25,5 +25,5 @@ nanocl cargo resize global.web --container api --cpu 0.5 --memory 256 --memory-s
 nanocl cargo resize global.web --container api --cpu-shares 512 --cpuset-cpus 0,2-3 --pids-limit 128
 ```
 
-See [container limits](nanocl-state-apply.md#container-limits) for units,
+See [container limits](../container-resize.md) for units,
 host requirements, memory risks and recovery after partial updates.

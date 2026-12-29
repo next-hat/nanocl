@@ -224,7 +224,7 @@ async fn run(
       log::error!("Failed to persist resize for {kind} {name} revision {key}: {error}");
       IoError::other(
         "Container resize",
-        "Resize persistence is uncertain. Inspect limits and retry the same targets",
+        "Resize persistence is uncertain. Inspect the current revision, run and Docker limits before retrying with fresh keys",
       )
     })?;
   if changed {

@@ -29,60 +29,13 @@ credentials, query strings and fragments are omitted from summary sources.
 
 ## Container limits
 
-Apply compares the complete declaration of each Cargo and Job. When only
-the following **HostConfig** fields change, apply updates the selected live
-containers in place. The same limits are available through
-[cargo resize](nanocl-cargo-resize.md) and [job resize](nanocl-job-resize.md).
+When a Cargo or Job changes only **NanoCpus**, **Memory**, **CpuShares**,
+**CpusetCpus**, **PidsLimit** or **MemorySwap**, apply updates live
+containers in place. Inactive instances keep the new configuration for
+their next start. An identical Job keeps its current run.
 
-| Statefile field | CLI option | Meaning |
-| --- | --- | --- |
-| `NanoCpus` | `--cpu` | Billionths of a CPU in the Statefile, cores in the CLI (`0.5` = `500000000`), minimum 0.01 core |
-| `Memory` | `--memory` | RAM in bytes in the Statefile, MiB in the CLI, minimum 6 MiB |
-| `CpuShares` | `--cpu-shares` | Relative weight under contention, 2 through 262144 |
-| `CpusetCpus` | `--cpuset-cpus` | CPUs available on the host, for example `"0,2-3"` |
-| `PidsLimit` | `--pids-limit` | Positive task count or `-1` for unlimited |
-| `MemorySwap` | `--memory-swap` | RAM plus swap in bytes in the Statefile, MiB in the CLI, or `-1` for unlimited swap |
-
-For example, set the following on an entry in **Containers**.
-
-```yaml
-HostConfig:
-  NanoCpus: 500000000
-  Memory: 134217728
-  MemorySwap: 268435456
-  CpuShares: 512
-  CpusetCpus: "0-1"
-  PidsLimit: 64
-```
-
-Increase or decrease any of these limits within the host's supported range.
-**Lowering RAM can kill processes.** Set **MemorySwap** at least as high as
-**Memory**. Equal values disable swap. With no explicit total, changing RAM
-uses Docker's default total of twice the RAM limit. Set both together to
-raise RAM past an existing explicit total. To switch to unlimited swap
-(**-1**), resize a stopped Cargo or a Job step before it starts. Docker can
-store **-1** without changing the running Linux task, so live changes require
-a finite total. **NanoCpus** cannot be combined
-with **CpuPeriod** or **CpuQuota**.
-
-A stopped Cargo stays stopped on a resource-only edit. In a failed or
-finished Cargo, running applications can still be resized and exited ones
-stay down. The daemon applies saved limits before starting retained containers. Init containers keep their
-completed state. A Job keeps its current run, including completed steps.
-Pending steps take the new limits on creation. Reapplying an identical Job
-does not rerun it. Other edits, such as a new image or command, and
-**--reload** use the usual update or replacement path. To remove an explicit
-limit by omission, plan a replacement with **--reload**.
-
-Live updates require local replicas or a locally executing Job. The daemon
-checks the target IDs, start times and Docker limits before committing a new
-revision. A stale revision, unsupported limit or failed verification stops
-apply without automatic replacement. Some limits may already have changed.
-Inspect the containers and retry the same targets after resolving the error.
-Reapplying identical declared limits checks the saved revision and the
-running containers on the contacted node. Remote replicas are left alone.
-A change that would require writing across nodes fails before Docker update.
-Use the explicit resize command to correct drift.
+See [container limits](../container-resize.md) for units, examples, host
+requirements, memory risks and recovery after partial updates.
 
 ## Virtual machines
 

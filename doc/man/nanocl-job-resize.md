@@ -24,5 +24,5 @@ nanocl job resize backup --step 0 --cpu 1.5 --memory 512 --memory-swap 768
 nanocl job resize backup --step 1 --cpu-shares 256 --cpuset-cpus 0-1 --pids-limit 64
 ```
 
-See [container limits](nanocl-state-apply.md#container-limits) for units,
+See [container limits](../container-resize.md) for units,
 host requirements, memory risks and recovery after partial updates.

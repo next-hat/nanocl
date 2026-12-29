@@ -39,7 +39,7 @@ incarnation has runs on multiple nodes, no single daemon can confirm cleanup
 for the entire incarnation. The ownership conflict leaves the live Job in
 place for explicit deletion, TTL expiry, and replacement alike.
 
-[Statefile apply](man/nanocl-state-apply.md#container-limits) leaves identical
+[Statefile apply](container-resize.md) leaves identical
 Jobs unchanged. Resource-only edits and [job resize](man/nanocl-job-resize.md)
 keep the same incarnation and run. The daemon checks the revision and current
 run again after Docker readback before publishing the new configuration.

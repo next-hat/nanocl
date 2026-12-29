@@ -50,8 +50,10 @@ pub(crate) fn patch_configs<'a>(
         {
           return Err(invalid("NanoCpus conflicts with CpuPeriod or CpuQuota"));
         }
-        if limits.memory_swap.is_some() && limits.memory.is_none() {
-          return Err(invalid("MemorySwap requires a Memory limit"));
+        if limits.memory_swap.is_some_and(|total| total > 0)
+          && limits.memory.is_none()
+        {
+          return Err(invalid("A finite MemorySwap requires a Memory limit"));
         }
         if let Some(memory) = limits.memory {
           if host.memory_reservation.is_some_and(|v| v > memory) {
@@ -220,8 +222,9 @@ fn check_live_swap(
     ));
   }
   if let Some(total) = limits.memory_swap
+    && total > 0
     && limits.memory.is_none()
-    && current.memory.is_none_or(|ram| total != -1 && total < ram)
+    && current.memory.is_none_or(|ram| total < ram)
   {
     return Err(conflict(
       "MemorySwap conflicts with the live RAM limit. Set Memory and MemorySwap together",
@@ -514,6 +517,43 @@ mod tests {
       ..Default::default()
     };
     assert!(target("id", &runtime, &swap, false).is_err());
+  }
+
+  #[test]
+  fn container_resize_preserves_existing_unlimited_swap_without_ram() {
+    let unlimited = ContainerLimits {
+      memory_swap: Some(-1),
+      ..Default::default()
+    };
+    let mut config = Config::default();
+    unlimited.apply(&mut config);
+    let mut request = ContainerResizeOptions {
+      containers: vec![unlimited.clone()],
+      verify_only: true,
+      ..Default::default()
+    };
+    let saved = patch_configs(std::iter::once(&mut config), &request).unwrap();
+    assert_eq!(saved, request.containers);
+    check_live_swap(&unlimited, &unlimited).unwrap();
+
+    request.verify_only = false;
+    request.containers = vec![ContainerLimits {
+      cpu_shares: Some(512),
+      ..Default::default()
+    }];
+    let saved = patch_configs(std::iter::once(&mut config), &request).unwrap();
+    assert_eq!(saved[0].memory, None);
+    assert_eq!(saved[0].memory_swap, Some(-1));
+    assert_eq!(saved[0].cpu_shares, Some(512));
+    assert_eq!(update_body(&saved[0], &unlimited).memory_swap, None);
+
+    let finite = ContainerLimits {
+      memory_swap: Some(128 << 20),
+      ..Default::default()
+    };
+    assert!(check_live_swap(&finite, &unlimited).is_err());
+    request.containers = vec![finite];
+    assert!(patch_configs(std::iter::once(&mut config), &request).is_err());
   }
 
   #[test]

@@ -232,14 +232,33 @@ pub(crate) async fn validate_target(
   id: &str,
   state: &SystemState,
 ) -> IoResult<Process> {
+  validate_assigned_target(
+    cargo,
+    incarnation,
+    id,
+    &state.inner.config.hostname,
+    state,
+  )
+  .await
+}
+
+/// Validate persisted ownership against a specific assignment. Offline
+/// configuration edits can check remote IDs without issuing Docker requests.
+pub(super) async fn validate_assigned_target(
+  cargo: &Cargo,
+  incarnation: uuid::Uuid,
+  id: &str,
+  node: &str,
+  state: &SystemState,
+) -> IoResult<Process> {
   let process = ProcessDb::transform_read_by_pk(id, &state.inner.pool).await?;
   if process.kind != ProcessKind::Cargo
     || process.kind_key != cargo.spec.cargo_key
-    || process.node_name != state.inner.config.hostname
+    || process.node_name != node
   {
     return Err(IoError::invalid_input(
       "Cargo process",
-      "Process is not a local runtime of this Cargo",
+      "Process is not assigned to this Cargo and node",
     ));
   }
   let identity = process_identity(&process)?;
@@ -247,8 +266,7 @@ pub(crate) async fn validate_target(
     CargoReplicaDb::get(identity.replica_key, &state.inner.pool).await?;
   if replica.cargo_key != cargo.spec.cargo_key
     || replica.ordinal != identity.ordinal
-    || replica.node_name.as_deref()
-      != Some(state.inner.config.hostname.as_str())
+    || replica.node_name.as_deref() != Some(node)
   {
     return Err(IoError::invalid_input(
       "Cargo process",
