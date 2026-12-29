@@ -36,7 +36,7 @@ containers in place. The same limits are available through
 
 | Statefile field | CLI option | Meaning |
 | --- | --- | --- |
-| `NanoCpus` | `--cpu` | Billionths of a CPU in the Statefile, cores in the CLI (`0.5` = `500000000`) |
+| `NanoCpus` | `--cpu` | Billionths of a CPU in the Statefile, cores in the CLI (`0.5` = `500000000`), minimum 0.01 core |
 | `Memory` | `--memory` | RAM in bytes in the Statefile, MiB in the CLI, minimum 6 MiB |
 | `CpuShares` | `--cpu-shares` | Relative weight under contention, 2 through 262144 |
 | `CpusetCpus` | `--cpuset-cpus` | CPUs available on the host, for example `"0,2-3"` |
@@ -59,7 +59,10 @@ Increase or decrease any of these limits within the host's supported range.
 **Lowering RAM can kill processes.** Set **MemorySwap** at least as high as
 **Memory**. Equal values disable swap. With no explicit total, changing RAM
 uses Docker's default total of twice the RAM limit. Set both together to
-raise RAM past an existing explicit total. **NanoCpus** cannot be combined
+raise RAM past an existing explicit total. To switch to unlimited swap
+(**-1**), resize a stopped Cargo or a Job step before it starts. Docker can
+store **-1** without changing the running Linux task, so live changes require
+a finite total. **NanoCpus** cannot be combined
 with **CpuPeriod** or **CpuQuota**.
 
 A stopped Cargo stays stopped on a resource-only edit. The daemon applies

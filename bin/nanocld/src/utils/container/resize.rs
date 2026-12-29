@@ -100,12 +100,20 @@ fn update_body(
   let memory = limits
     .memory
     .filter(|value| Some(*value) != observed.memory);
+  let memory_swap = limits
+    .memory_swap
+    .filter(|v| memory.is_some() || Some(*v) != observed.memory_swap);
+  // cgroup v2 enforces swap separately. Give Docker the RAM value needed
+  // to compute the swap budget, preserving observed RAM on swap-only edits.
+  let memory = if memory_swap.is_some_and(|v| v > 0) {
+    memory.or(observed.memory)
+  } else {
+    memory
+  };
   ContainerUpdateBody {
     nano_cpus: limits.nano_cpus.filter(|v| Some(*v) != observed.nano_cpus),
     memory,
-    memory_swap: limits
-      .memory_swap
-      .filter(|v| memory.is_some() || Some(*v) != observed.memory_swap),
+    memory_swap,
     cpu_shares: limits
       .cpu_shares
       .filter(|v| Some(*v) != observed.cpu_shares),
@@ -164,13 +172,17 @@ fn observed(runtime: &ContainerInspectResponse) -> IoResult<ContainerLimits> {
     .ok_or_else(|| conflict("Missing HostConfig"))
 }
 
-pub(super) fn target(
-  id: &str,
-  runtime: &ContainerInspectResponse,
+fn check_live_swap(
   limits: &ContainerLimits,
-  verify: bool,
-) -> IoResult<ResizeTarget> {
-  let current = observed(runtime)?;
+  current: &ContainerLimits,
+) -> IoResult<()> {
+  // Moby can persist -1 in HostConfig while forwarding only positive
+  // MemorySwap values to the running task (daemon/update_linux.go).
+  if limits.memory_swap == Some(-1) && current.memory_swap != Some(-1) {
+    return Err(conflict(
+      "Docker cannot confirm a live switch to unlimited swap. Use a finite total or set -1 while stopped",
+    ));
+  }
   if let Some(total) = limits.memory_swap
     && limits.memory.is_none()
     && current.memory.is_none_or(|ram| total != -1 && total < ram)
@@ -179,6 +191,17 @@ pub(super) fn target(
       "MemorySwap conflicts with the live RAM limit. Set Memory and MemorySwap together",
     ));
   }
+  Ok(())
+}
+
+pub(super) fn target(
+  id: &str,
+  runtime: &ContainerInspectResponse,
+  limits: &ContainerLimits,
+  verify: bool,
+) -> IoResult<ResizeTarget> {
+  let current = observed(runtime)?;
+  check_live_swap(limits, &current)?;
   let update = !limits.matches(&current);
   if verify && update {
     return Err(conflict(
@@ -256,12 +279,23 @@ async fn update(
   current: &ContainerInspectResponse,
   state: &SystemState,
 ) -> IoResult<()> {
+  let active = current
+    .state
+    .as_ref()
+    .is_some_and(|s| s.running == Some(true));
   let current = observed(current)?;
   if limits.matches(&current) {
     return Ok(());
   }
-  state.inner.docker_api.update_container(id,update_body(limits,&current)).await
-    .map_err(|_|conflict("Docker update failed or its outcome is uncertain; inspect limits and retry the same targets"))
+  if active {
+    check_live_swap(limits, &current)?;
+  }
+  state.inner.docker_api
+    .update_container(id, update_body(limits, &current))
+    .await
+    .map_err(|_| {
+      conflict("Docker update failed or its outcome is uncertain. Inspect limits and retry the same targets")
+    })
 }
 
 fn confirmed(
@@ -444,6 +478,37 @@ mod tests {
       ..Default::default()
     };
     assert!(target("id", &runtime, &swap, false).is_err());
+  }
+
+  #[test]
+  fn container_resize_live_swap_keeps_ram_and_rejects_unlimited() {
+    let current = ContainerLimits {
+      memory: Some(64 << 20),
+      memory_swap: Some(128 << 20),
+      ..Default::default()
+    };
+    for total in [64, 96, 192] {
+      let change = ContainerLimits {
+        memory_swap: Some(total << 20),
+        ..Default::default()
+      };
+      check_live_swap(&change, &current).unwrap();
+      let body = update_body(&change, &current);
+      assert_eq!(body.memory, current.memory);
+      assert_eq!(body.memory_swap, change.memory_swap);
+    }
+    let unlimited = ContainerLimits {
+      memory_swap: Some(-1),
+      ..Default::default()
+    };
+    assert!(check_live_swap(&unlimited, &current).is_err());
+    // Inactive containers can persist -1 for the next start.
+    assert_eq!(update_body(&unlimited, &current).memory_swap, Some(-1));
+    let already_unlimited = ContainerLimits {
+      memory_swap: Some(-1),
+      ..current
+    };
+    check_live_swap(&unlimited, &already_unlimited).unwrap();
   }
 
   #[test]

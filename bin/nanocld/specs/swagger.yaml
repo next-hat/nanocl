@@ -7058,7 +7058,7 @@ components:
           - integer
           - 'null'
           format: int64
-          description: Combined RAM and swap limit in bytes, or -1 for unlimited swap.
+          description: Combined RAM and swap in bytes. Switch to unlimited (-1) only before start.
       additionalProperties: false
     ContainerMemoryStats:
       type: object

@@ -420,6 +420,19 @@ YAML
     .NanoCpus == 250000000 and .Memory == 67108864 and .MemorySwap == 134217728 and
     .CpuShares == 256 and .CpusetCpus == $cpu and .PidsLimit == 32'
   docker inspect "$step" | jq -e '.[0].HostConfig | .NanoCpus == 1000000000 and .PidsLimit == 128'
+  # Exercise swap-only changes in both directions. On private cgroup v2
+  # mounts also verify the effective swap budget, which excludes RAM.
+  nanocl cargo resize "$cargo" --memory-swap 192
+  docker inspect "$app" | jq -e '.[0].HostConfig | .Memory == 67108864 and .MemorySwap == 201326592'
+  if [ "$(docker inspect --format '{{.HostConfig.CgroupnsMode}}' "$app")" = private ] &&
+     docker exec "$app" test -f /sys/fs/cgroup/memory.swap.max; then
+    [ "$(docker exec "$app" cat /sys/fs/cgroup/memory.swap.max)" = 134217728 ]
+  fi
+  nanocl cargo resize "$cargo" --memory-swap 64
+  docker inspect "$app" | jq -e '.[0].HostConfig | .Memory == 67108864 and .MemorySwap == 67108864'
+  run nanocl cargo resize "$cargo" --memory-swap -1
+  [ "$status" -ne 0 ]
+  [ "$original" = "$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$app" "$step")" ]
   docker exec "$step" touch /tmp/release
   timeout 60s nanocl job wait "$job"
   second="$(nanocl job runs "$job" --id "$run_id" --display json |

@@ -42,7 +42,7 @@ fn swap(value: &str) -> Result<i64, String> {
 pub struct ContainerResizeOpts {
   /// Canonical Cargo key or Job name
   pub key: String,
-  /// CPU quota in cores (e.g. 0.5)
+  /// CPU quota in cores (minimum 0.01, e.g. 0.5)
   #[clap(long, alias = "cpus", value_parser = cpu_nanos)]
   pub cpu: Option<i64>,
   /// RAM limit in MiB. Lowering it can kill processes
@@ -57,7 +57,7 @@ pub struct ContainerResizeOpts {
   /// Maximum number of tasks, or -1 for unlimited
   #[clap(long, allow_negative_numbers = true)]
   pub pids_limit: Option<i64>,
-  /// Combined RAM and swap in MiB, or -1 for unlimited swap
+  /// Combined RAM and swap in MiB. Switch to unlimited (-1) only before start
   #[clap(long, alias = "swap", allow_negative_numbers = true, value_parser = swap)]
   pub memory_swap: Option<i64>,
 }

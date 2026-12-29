@@ -45,7 +45,7 @@ pub struct ContainerLimits {
     feature = "serde",
     serde(skip_serializing_if = "Option::is_none")
   )]
-  /// Combined RAM and swap limit in bytes, or -1 for unlimited swap.
+  /// Combined RAM and swap in bytes. Switch to unlimited (-1) only before start.
   pub memory_swap: Option<i64>,
 }
 
@@ -101,8 +101,9 @@ impl ContainerLimits {
   }
 
   pub fn validate(&self) -> Result<(), String> {
-    if self.nano_cpus.is_some_and(|v| v <= 0) {
-      return Err("NanoCpus must be positive".into());
+    // Docker uses a 100 ms period and Linux requires at least 1 ms quota.
+    if self.nano_cpus.is_some_and(|v| v < 10_000_000) {
+      return Err("NanoCpus must be at least 10000000 (0.01 CPU)".into());
     }
     if self.memory.is_some_and(|v| v < 6 * 1024 * 1024) {
       return Err("Memory must be at least 6 MiB".into());
@@ -222,6 +223,7 @@ mod tests {
     assert_eq!(ContainerLimits::from_config(&config), limits);
     for bad in [
       json!({"NanoCpus":0}),
+      json!({"NanoCpus":9999999}),
       json!({"Memory":-1}),
       json!({"CpuShares":1}),
       json!({"CpusetCpus":"2-0"}),
