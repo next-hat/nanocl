@@ -2,7 +2,7 @@
 //! before the first write and verify every result before publishing a revision.
 use super::job;
 use crate::models::{
-  JobRunDb, JobRunStepDb, ProcessDb, ResizeTarget, SystemState,
+  JobRunDb, JobRunStepDb, ProcessDb, ResizeTarget, RuntimeError, SystemState,
 };
 use crate::{repositories::generic::*, utils};
 use bollard_next::models::{ContainerInspectResponse, ContainerUpdateBody};
@@ -11,6 +11,14 @@ use nanocl_stubs::{
   cargo_spec::Config,
   resize::{ContainerLimits, ContainerResizeOptions},
 };
+use tokio::time::{Duration, Instant, timeout_at};
+
+pub(crate) fn timed_out(message: &str) -> IoError {
+  IoError::with_context(
+    "Container resize",
+    std::io::Error::new(std::io::ErrorKind::TimedOut, message),
+  )
+}
 
 pub(crate) fn conflict(message: &str) -> IoError {
   IoError::with_context(
@@ -152,10 +160,22 @@ fn docker_error(
       _ => IoError::other(context, &message),
     };
   }
-  IoError::other(
-    context,
-    &format!("Docker {action} transport or response error for {id}"),
-  )
+  let message = format!("Docker {action} transport or response error for {id}");
+  let timeout =
+    matches!(error, bollard_next::errors::Error::RequestTimeoutError);
+  let failure = |message: &str| {
+    if timeout {
+      timed_out(message)
+    } else {
+      IoError::other(context, message)
+    }
+  };
+  if action == "update" {
+    return RuntimeError::unconfirmed(failure(&format!(
+      "{message}. The update may still be running. Wait for the operation lock to expire and inspect limits before retrying"
+    )));
+  }
+  failure(&message)
 }
 
 pub(super) async fn inspect(
@@ -354,17 +374,29 @@ fn confirmed(
 
 pub(crate) async fn apply(
   targets: &[ResizeTarget],
+  dispatch_by: Instant,
   state: &SystemState,
 ) -> IoResult<()> {
+  let deadline = dispatch_by.min(Instant::now() + Duration::from_secs(40));
+  let expired = || timed_out("Resize deadline reached before the next update");
   for target in targets.iter().filter(|t| t.update) {
-    let current = inspect(&target.id, state).await?;
+    let current = timeout_at(deadline, inspect(&target.id, state))
+      .await
+      .map_err(|_| expired())??;
     if running_since(&current)? != target.started_at {
       return Err(conflict("Container restarted before resize"));
     }
+    if Instant::now() >= deadline {
+      return Err(expired());
+    }
+    // Keep ownership until Docker answers, even past the dispatch deadline.
     update(&target.id, &target.limits, &current, state).await?;
   }
+  let read_by = Instant::now() + Duration::from_secs(40);
   for target in targets {
-    let current = inspect(&target.id, state).await?;
+    let current = timeout_at(read_by, inspect(&target.id, state))
+      .await
+      .map_err(|_| timed_out("Docker resize readback timed out"))??;
     confirmed(target, &current)?;
     // A cached Process is disposable. Never overwrite another observation.
     if target.update
@@ -650,8 +682,29 @@ mod tests {
         },
       );
       assert_eq!(error.inner.kind(), kind);
+      assert!(!RuntimeError::is_uncertain(&error));
       assert!(error.to_string().contains(&status_code.to_string()));
       assert!(!error.to_string().contains("private details"));
+    }
+  }
+
+  #[test]
+  fn container_resize_lost_update_reply_retains_the_fence() {
+    use bollard_next::errors::Error;
+    for action in ["inspect", "update"] {
+      let timeout = docker_error(action, "id", Error::RequestTimeoutError);
+      assert_eq!(timeout.inner.kind(), std::io::ErrorKind::TimedOut);
+      let lost = docker_error(
+        action,
+        "id",
+        Error::IOError {
+          err: std::io::Error::other("private details"),
+        },
+      );
+      for error in [timeout, lost] {
+        assert_eq!(RuntimeError::is_uncertain(&error), action == "update");
+        assert!(!error.to_string().contains("private details"));
+      }
     }
   }
 

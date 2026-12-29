@@ -74,6 +74,13 @@ apply without automatic replacement. Some limits may already have changed.
 Inspect the current specification, Job run and Docker limits before retrying.
 API clients must refresh the expected keys if the revision changed.
 
+A client timeout does not cancel a Docker update. The daemon keeps the
+operation lock while waiting for the Engine and may still save the revision.
+If the Engine connection fails without an update response, the daemon
+leaves the lock in place until its normal expiry (five minutes from
+acquisition). Wait for the lock to clear, then check the saved revision
+and Docker limits before retrying.
+
 When a Cargo is in **Start** or a Job is active, reapplying identical
 declared limits checks the saved revision and running containers on the
 contacted node. Remote replicas are left alone. A live change that would

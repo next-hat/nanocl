@@ -11,14 +11,14 @@ use super::generic::ObjTask;
 use crate::{
   models::{
     CargoAdmission, CargoDb, CreationSpecs, JobDb, OperationDb, OperationGuard,
-    ResizeSnapshot, SpecDb, SystemState,
+    ResizeSnapshot, RuntimeError, SpecDb, SystemState,
   },
   repositories::generic::*,
   utils::{
     self,
     container::{
       cargo, job,
-      resize::{self, conflict, invalid},
+      resize::{self, conflict, invalid, timed_out},
     },
   },
 };
@@ -63,9 +63,16 @@ pub(crate) async fn execute(
     .await;
     let _ = tx.send(result);
   });
-  rx.await.map_err(|_| {
-    conflict("Resize interrupted; inspect limits before retrying")
-  })?
+  // Only stop waiting for the reply. Dropping the Docker request itself
+  // cannot cancel an update which the Engine has already accepted.
+  tokio::time::timeout(Duration::from_secs(115), rx)
+    .await
+    .map_err(|_| timed_out(
+      "Resize may still be running. Inspect the revision and limits before retrying",
+    ))?
+    .map_err(|_| {
+      conflict("Resize interrupted; inspect limits before retrying")
+    })?
 }
 
 async fn with_mutex<T: ObjTask>(
@@ -73,6 +80,9 @@ async fn with_mutex<T: ObjTask>(
   request: ContainerResizeOptions,
   state: &SystemState,
 ) -> IoResult<ContainerResizeResult> {
+  // Reserve time in the five-minute mutex lease for a full Docker call
+  // (120s), readback (40s) and publication even after a slow preflight.
+  let dispatch_by = tokio::time::Instant::now() + Duration::from_secs(100);
   let mutex = T::create_mutex(key, "resize", state).await?;
   let pool = &state.inner.pool;
   let result = async {
@@ -101,15 +111,17 @@ async fn with_mutex<T: ObjTask>(
       &state.inner.config.state_dir,
     )?;
     let op = OperationDb::new(&owner, &spec.kind_name, key, spec.key, "resize");
-    let result = run(op, spec, request, &guard, state).await;
+    let result = run(op, spec, request, &guard, dispatch_by, state).await;
     if let Err(error) = utils::operation::cleanup_owner(&guard, pool).await {
       log::warn!("Resize owner cleanup deferred: {error}");
     }
     result
   }
   .await;
-  // Every successful save releases the mutex in its transaction.
-  if result.is_err()
+  // Successful saves release the mutex in SQL. With no Docker response a
+  // late write is possible, so leave the mutex for normal lease expiry.
+  if let Err(failure) = &result
+    && !RuntimeError::is_uncertain(failure)
     && let Err(error) = T::delete_mutex(&mutex.key, state).await
   {
     log::warn!("Resize mutex cleanup deferred: {error}");
@@ -122,6 +134,7 @@ async fn run(
   mut spec: SpecDb,
   request: ContainerResizeOptions,
   guard: &OperationGuard,
+  dispatch_by: tokio::time::Instant,
   state: &SystemState,
 ) -> IoResult<ContainerResizeResult> {
   let pool = &state.inner.pool;
@@ -190,13 +203,8 @@ async fn run(
     .map_err(|_| {
       timed_out("Resize preflight timed out before Docker update")
     })??;
-  tokio::time::timeout(Duration::from_secs(40), resize::apply(&targets, state))
+  resize::apply(&targets, dispatch_by, state)
     .await
-    .map_err(|_| {
-      timed_out(
-        "Resize timed out. Some limits may have changed. Inspect and retry the same targets",
-      )
-    })?
     .map_err(partial_failure)?;
   if changed {
     spec.key = uuid::Uuid::new_v4();
@@ -241,6 +249,9 @@ async fn run(
 }
 
 fn partial_failure(error: IoError) -> IoError {
+  if RuntimeError::is_uncertain(&error) {
+    return error;
+  }
   IoError::with_context(
     "Container resize",
     std::io::Error::new(
@@ -250,12 +261,5 @@ fn partial_failure(error: IoError) -> IoError {
         error.inner
       ),
     ),
-  )
-}
-
-fn timed_out(message: &str) -> IoError {
-  IoError::with_context(
-    "Container resize",
-    std::io::Error::new(std::io::ErrorKind::TimedOut, message),
   )
 }
