@@ -18,7 +18,7 @@ path = "src/main.rs"
 [features]
 default = []
 dev = ["nanocl_utils/dev"]
-vendored = ["nanocld_client/vendored"]
+vendored = ["nanocld_client/vendored", "dep:openssl-probe"]
 test = []
 # Only packaging and documentation compile the command models for the build host.
 man-pages = [
@@ -63,6 +63,7 @@ tabled = { version = "0.22.0", default-features = false, features = ["derive"] }
 indicatif = "0.18.6"
 serde_json = "1.0.157"
 ntex = { version = "4.13.4", features = ["tokio", "openssl"] }
+openssl-probe = { version = "0.2.2", optional = true }
 similar = "3.3.0"
 serde = { version = "1.0.230", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive", "cargo"] }
