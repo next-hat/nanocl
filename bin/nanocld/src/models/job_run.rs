@@ -5,7 +5,7 @@ use super::OperationDb;
 use crate::schema::{job_run_steps, job_runs};
 
 /// Retained workload ownership is independent of the current control operation.
-#[derive(Clone, Debug, Queryable, Identifiable, Insertable)]
+#[derive(Clone, Debug, PartialEq, Queryable, Identifiable, Insertable)]
 #[diesel(primary_key(key))]
 #[diesel(table_name = job_runs)]
 pub(crate) struct JobRunDb {
@@ -22,7 +22,7 @@ pub(crate) struct JobRunDb {
   pub cancellation_requested: bool,
 }
 
-#[derive(Clone, Debug, Queryable, Identifiable, Insertable)]
+#[derive(Clone, Debug, PartialEq, Queryable, Identifiable, Insertable)]
 #[diesel(primary_key(run_key, step_index))]
 #[diesel(table_name = job_run_steps)]
 pub(crate) struct JobRunStepDb {

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Use the NanoCL 0.19 client.
 - Migrate the networking stack to ntex 4.13 and require Rust 1.101.0 for builds.
 - Refresh Rust dependencies to their latest compatible stable releases.
 

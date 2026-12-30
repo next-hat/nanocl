@@ -33,6 +33,9 @@ Remove job by its name
 job-inspect(1)  
 Inspect a job by its name
 
+[job-resize(1)](nanocl-job-resize.md)\
+Change step limits without launching a new run
+
 job-history(1)
 List retained configuration revisions or inspect a revision
 

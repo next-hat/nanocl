@@ -23,8 +23,9 @@ and authored declaration. Secret references are retained without resolved secret
 injection. A revision is available even if the Job has never run.
 
 Configuration history remains available after Job removal or TTL cleanup and
-includes earlier incarnations of a Job recreated with the same name. Statefile
-apply deletes and recreates Jobs, retaining the previous configurations.
+includes earlier incarnations of a Job recreated with the same name. A [resize](nanocl-job-resize.md)
+creates a configuration revision in the same incarnation. The current run
+continues to reference its original revision.
 Inspecting history is read-only and does not restore a revision.
 
 Like Cargo and VM history, this command displays configurations. Use

@@ -18,7 +18,7 @@ use crate::{models::SystemState, utils};
     (status = 200, description = "Observed QEMU resources and CPU/memory persistence", body = nanocl_stubs::vm::VmResources),
     (status = 400, description = "Invalid resource totals, shrink request, or boot ceiling exceeded", body = crate::services::openapi::ApiError),
     (status = 404, description = "VM does not exist", body = crate::services::openapi::ApiError),
-    (status = 409, description = "Runtime is unavailable, incompatible, or another VM operation is active", body = crate::services::openapi::ApiError),
+    (status = 409, description = "VM specification changed, runtime is unavailable or incompatible, or another VM operation is active", body = crate::services::openapi::ApiError),
     (status = 500, description = "Resize or persistence failed; changes may be partially applied, query resources before retrying", body = crate::services::openapi::ApiError),
     (status = 504, description = "Resize timed out; changes may be partially applied, query resources before retrying", body = crate::services::openapi::ApiError),
   ),
