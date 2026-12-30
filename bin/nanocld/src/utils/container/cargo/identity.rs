@@ -104,6 +104,7 @@ pub(super) fn process_identity(
 pub(super) fn validate_observed_identities(
   cargo_key: &str,
   spec_key: uuid::Uuid,
+  carried: &crate::models::CreationSpecs,
   requested: &[CargoReplicaTask],
   processes: &[Process],
   local_node: &str,
@@ -152,7 +153,7 @@ pub(super) fn validate_observed_identities(
     if is_rollout_process_name(&process.name)
       || (has_operation_identity
         && creation_spec.and_then(|value| value.parse::<uuid::Uuid>().ok())
-          != Some(spec_key))
+          != Some(super::resize::creation_spec(process, spec_key, carried)))
     {
       return Err(IoError::other(
         "CargoRuntimeIdentity",
@@ -238,6 +239,41 @@ mod tests {
   }
 
   #[test]
+  fn container_resize_creation_labels_only_follow_exact_retained_ids() {
+    let mut process = labelled_process();
+    let identity = process_identity(&process).unwrap();
+    let requested = [CargoReplicaTask {
+      key: identity.replica_key,
+      ordinal: identity.ordinal,
+    }];
+    let earlier = uuid::Uuid::from_u128(42);
+    let current = uuid::Uuid::from_u128(43);
+    process
+      .data
+      .config
+      .as_mut()
+      .unwrap()
+      .labels
+      .as_mut()
+      .unwrap()
+      .insert(super::super::LABEL_SPEC.into(), earlier.to_string());
+    let carried = HashMap::from([(process.key.clone(), earlier)]);
+    let check = |p: &Process| {
+      validate_observed_identities(
+        "global.api",
+        current,
+        &carried,
+        &requested,
+        std::slice::from_ref(p),
+        "node-a",
+      )
+    };
+    check(&process).unwrap();
+    process.key = "replacement".into();
+    assert!(check(&process).is_err());
+  }
+
+  #[test]
   fn cargo_start_rejects_old_spec_and_rollout_processes() {
     let spec = uuid::Uuid::new_v4();
     let mut process = labelled_process();
@@ -250,6 +286,7 @@ mod tests {
       validate_observed_identities(
         "global.api",
         spec,
+        &Default::default(),
         &requested,
         std::slice::from_ref(process),
         "node-a",

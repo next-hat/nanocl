@@ -7,16 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.16.0] - 2026-10-31
 
+### Breaking
+
+- Access logging is now off by default. Remove `Target.DisableLogging` from
+  Cargo and VM targets and set `Target.EnableLogging` to `true` to opt in.
+  ncproxy no longer parses JSON access logs or sends HTTP and stream access
+  metrics to nanocld.
+- Existing installations require a one-time migration to Nginx startup locks.
+  Stop all controllers, Nginx instances and launchers sharing the same state
+  or PID file before following the [upgrade procedure](readme.md#startup-fencing-and-upgrading).
+
 ### Changed
 
+- Use the NanoCL 0.19 client.
 - Migrate the networking stack to ntex 4.13 and require Rust 1.101.0 for builds.
 - Refresh Rust dependencies to their latest compatible stable releases.
-- Leave request bodies, query strings, and Referer URLs empty in HTTP metrics
-  and omit them from access logs. Nginx HTTP error logging remains enabled
-  for diagnosis and can still include request URLs and Referer headers.
+- Write optional HTTP and TCP/UDP access logs separately to `log/access.log`
+  and `log/stream.log`. HTTP access logs omit request bodies, query strings
+  and Referer URLs. Error logs can still include full URLs and Referer headers.
 
 ### Fixed
 
+- Return HTTP 502 when the request host differs from the configured domain.
+- Keep HTTPS upstreams on TLS during rule refresh. If a required credential
+  is missing or invalid, affected locations can return HTTP 503 while other
+  locations continue serving traffic.
+- Retry route and listener updates after Docker restarts and temporary
+  lookup failures without waiting for another event.
+- Remove stale health sockets only after checking that they are disconnected.
+  Block startup when an interrupted write or rollback leaves the Nginx
+  configuration in an uncertain state.
 - Refresh routes and listeners after a missed inventory notification or
   Secret rotation even if the event stream stays open. Recheck concurrent
   rule updates before they can restore older credentials.
@@ -29,9 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Verify a serving Nginx worker through a private local HTTP probe and require
   the requested configuration generation to answer before a reload succeeds.
   Bound readiness waits and preserve reload serialization when new events arrive.
-- Read complete newline-delimited metric records across partial and batched
-  writes, preserving UTF-8 without repeatedly prepending bytes. Avoid exposing
-  metric payloads in trace messages or parse errors.
 
 ## [0.15.1] - 2026-09-16
 

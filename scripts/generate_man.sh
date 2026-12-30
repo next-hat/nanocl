@@ -22,6 +22,11 @@ for file in "$man_dir"/*.1; do
       /^# (SYNOPSIS|DESCRIPTION|OPTIONS)$/ { $0="#" $0 }
       !skip
     ' "$man_dir/page.md"
+    case "$file_name" in
+      nanocl-cargo-resize|nanocl-job-resize|nanocl-state-apply)
+        printf '\n%s\n' 'See [container limits](../container-resize.md) for units, memory risks and recovery after partial updates.'
+        ;;
+    esac
   } > "./doc/man/$file_name.md"
   count=$((count+1))
 done

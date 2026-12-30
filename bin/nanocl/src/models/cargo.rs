@@ -172,6 +172,14 @@ pub struct CargoStatsOpts {
 /// `nanocl cargo` available commands
 #[derive(Clone, Subcommand)]
 pub enum CargoCommand {
+  /// Set container limits across replicas without replacing the Cargo
+  Resize {
+    #[clap(flatten)]
+    options: super::ContainerResizeOpts,
+    /// Application or init container name. Defaults to the sole application
+    #[clap(long)]
+    container: Option<String>,
+  },
   /// List existing cargo
   #[clap(alias("ls"))]
   List(NamespacedListOpts),

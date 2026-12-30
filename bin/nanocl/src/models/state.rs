@@ -7,6 +7,15 @@ use clap::{Parser, Subcommand};
 
 use super::DisplayFormat;
 
+/// How to apply a Statefile to an existing VM.
+#[derive(Debug, PartialEq)]
+pub(crate) enum VmApplyAction {
+  Unchanged,
+  Verify(nanocl_stubs::vm::VmResizeOptions),
+  Resize(nanocl_stubs::vm::VmResizeOptions),
+  Replace,
+}
+
 /// `nanocl state apply` available options
 #[derive(Parser, Clone)]
 pub struct StateApplyOpts {

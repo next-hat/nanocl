@@ -53,18 +53,35 @@ fn current_job(
   conn: &mut PgConnection,
   run: &JobRunDb,
 ) -> TransactionResult<Option<JobDb>> {
-  Ok(
-    jobs::table
-      .find(&run.job_name)
-      .for_update()
-      .first::<JobDb>(conn)
+  let Some(job) = jobs::table
+    .find(&run.job_name)
+    .for_update()
+    .first::<JobDb>(conn)
+    .optional()?
+    .filter(|job| {
+      job.incarnation_key == run.incarnation_key
+        && job.current_run_key == Some(run.key)
+    })
+  else {
+    return Ok(None);
+  };
+  // A resize is the only allowed divergence from the pinned revision.
+  // Never repoint the historical run or its initiating operation.
+  if job.spec_key != run.spec_key {
+    let evidence = operations::table
+      .filter(operations::incarnation_key.eq(run.incarnation_key))
+      .filter(operations::spec_key.eq(job.spec_key))
+      .filter(operations::action.eq("resize"))
+      .filter(operations::outcome.eq("completed"))
+      .select(operations::diagnostic)
+      .first::<Option<serde_json::Value>>(conn)
       .optional()?
-      .filter(|job| {
-        job.incarnation_key == run.incarnation_key
-          && job.current_run_key == Some(run.key)
-          && job.spec_key == run.spec_key
-      }),
-  )
+      .flatten();
+    if !evidence.is_some_and(|v| v["RunKey"] == serde_json::json!(run.key)) {
+      return Ok(None);
+    }
+  }
+  Ok(Some(job))
 }
 
 fn executable(

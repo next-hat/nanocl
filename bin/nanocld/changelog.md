@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The VM, Cargo, and Job operation and incarnation schemas require a fresh
   cluster recreated from Statefiles. Existing schemas and runtimes are not
   backfilled or adopted, and overlapping old and new daemons are unsupported.
+- VMs require an IPv4-only Docker bridge with external connectivity and a
+  compatible `nanocl-qemu` image advertising `io.nanocl.vm-runtime-api=0.19`,
+  `io.nanocl.vm-qmp=1` and `io.nanocl.vm-resize=1`.
+- Jobs reject individual step stop, restart and kill requests. To rerun a Job,
+  stop the current run, wait for it to finish and start a new one. Job wait
+  streams now include a terminal run result and reject `next-exit` and `removed`.
 
 ### Added
 
@@ -20,12 +26,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   console. A stable MAC does not reserve an IP across runtime replacement.
   Custom user data is stored in VM specifications and history and appears in
   the interactive Statefile apply preview; `state diff` redacts it.
-- Guest-aware VM shutdown and restart, status and resource inspection, and live
-  CPU, memory, and disk growth within the configured runtime limits.
+- `POST /vms/{key}/resize` adds vCPUs and RAM through QEMU's private QMP
+  socket without stopping the guest. Set `HostConfig.MaxCpu` and
+  `HostConfig.MaxMemory` above the initial allocation to reserve room for
+  growth. RAM increases use 128 MiB increments. Live shrinking is unsupported.
+  Supply `ExpectedSpecKey` to reject a stale resize with HTTP 409 before
+  modifying the VM.
+- CPU and RAM changes update the restart configuration and create a database
+  revision with the observed totals. `GET /vms/{key}/resources` sets
+  `Persistent` to true when both match QEMU. After a partial failure, inspect the
+  allocation and retry the same totals to repair persistence.
+- Live boot disk growth for supported raw and qcow2 images. The new capacity
+  is stored in the image. Guest partitions and filesystems need separate
+  expansion.
+- VM status reports QEMU execution state. By default, stop, restart,
+  replacement and deletion wait for ACPI shutdown. A timeout returns
+  HTTP 504 on the dedicated stop and restart endpoints.
 - Persisted VM, Cargo, and Job operations with conservative recovery of
   interrupted work based on confirmed runtime state.
 - Job configuration revisions and retained execution and step outcomes, with
   Job and VM configuration history and revert APIs.
+- Job runs use fresh containers and pin the configuration they started with.
+  A pending or running execution, including one with an unknown outcome,
+  blocks overlapping starts. Recovery never replays a step.
+- Job logs follow the current run. Retained execution history includes step
+  results and exit codes when available. Docker still manages log retention.
 - Optional `IpAddress` in process list and inspection responses, resolved from
   stored network state, including shared container networks and IPv6.
 
@@ -34,12 +59,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Migrate the networking stack to ntex 4.13 and require Rust 1.101.0 for builds.
 - Refresh Rust dependencies to their latest compatible stable releases.
 - Upgrade `metrsd_client` to 0.6.0 for ntex 4 runtime compatibility.
+- VM PATCH merges supplied host settings and replaces the runtime. Only
+  the dedicated resize endpoint changes a running VM's allocation in place.
+- Lifecycle events identify the affected workload and operation. Cargo
+  diagnostics retain missing Secret names, image pull failures, init exit
+  codes, failed health checks and readiness timeouts.
 - Newly created Cargo processes use readable, sanitized application and init
   container names, and a `sandbox` label for sandbox processes.
 
 ### Fixed
 
 - Restore group access to the default Unix socket on every daemon restart.
+- Report event stream overflow to slow subscribers after delivering queued
+  events. Keep conditional watches open until all conditions match.
+- Keep stopped Cargoes stopped across Secret rotation. Check for stale
+  credentials before reusing stopped containers on the next start.
+- Resume paused Cargo containers on start and allow interrupted Cargo deletion
+  to be retried once the daemon confirms the runtime state.
+- Clean up containers from all retained runs of a Job on deletion, replacement
+  or TTL expiry. Keep execution history and allow retries if cleanup fails.
+- Convert CPU usage percentages to ratios before checking available cores,
+  utilization caps and node placement scores.
 - Refresh aggregate Cargo readiness and VM status after missed Docker events.
   An interrupted VM stop now settles once the daemon confirms the runtime
   has stopped or been removed.

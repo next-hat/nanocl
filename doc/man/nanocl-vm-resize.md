@@ -18,7 +18,11 @@ Request total resource capacities through the private QMP connection. Supply at 
 
 The VM must be running with a resize-capable runtime. Access follows the daemon's configured operator access controls. The command prints QEMU capacity and persistence in the configured CLI display format (YAML, TOML, or JSON). Guest CPU/memory onlining and partition/filesystem growth remain guest operations.
 
-Changes are not atomic. After an error or timeout, run `vm resources` before retrying: some changes may have succeeded. If `Persistent` is false, retry the desired CPU/memory totals and confirm persistence before restarting. See [live resource growth](../vm-runtime.md#live-resource-growth) for runtime and storage limitations.
+If the runtime lacks `io.nanocl.vm-resize=1`, follow the
+[runtime replacement procedure](../vm-runtime.md#live-resource-growth).
+The same capability is required by `vm resources`.
+
+Changes are not atomic. After other errors or timeouts, run `nanocl vm resources KEY` before retrying because some changes may have succeeded. If `Persistent` is false, retry the desired CPU/memory totals and confirm persistence before restarting.
 
 ## OPTIONS
 

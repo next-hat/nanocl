@@ -7,4 +7,5 @@ pub mod job;
 pub mod network;
 pub mod process;
 pub(crate) mod qmp;
+pub(crate) mod resize;
 pub mod vm;

@@ -13,6 +13,7 @@ mod node;
 mod object_process_status;
 pub(crate) mod operation;
 mod process;
+mod resize;
 mod resource;
 mod resource_kind;
 mod secret;
