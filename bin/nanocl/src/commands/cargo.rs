@@ -296,6 +296,34 @@ async fn exec_cargo_run(
 /// Function that execute when running `nanocl cargo`
 pub async fn exec_cargo(cli_conf: &CliConfig, args: &CargoArg) -> IoResult<()> {
   match &args.command {
+    CargoCommand::Resize { options, container } => {
+      let current = cli_conf.client.inspect_cargo(&options.key).await?;
+      let index = container
+        .as_ref()
+        .map(|name| {
+          current
+            .spec
+            .containers
+            .iter()
+            .chain(&current.spec.init_containers)
+            .position(|c| &c.name == name)
+            .ok_or_else(|| {
+              IoError::invalid_input(
+                "Cargo resize",
+                "Unknown application or init container",
+              )
+            })
+        })
+        .transpose()?;
+      let request = options.request(
+        current.spec.key,
+        None,
+        current.spec.containers.len() + current.spec.init_containers.len(),
+        index.or_else(|| (current.spec.containers.len() == 1).then_some(0)),
+      )?;
+      let result = cli_conf.client.resize_cargo(&options.key, &request).await?;
+      utils::print::display_format(&cli_conf.user_config.display_format, result)
+    }
     CargoCommand::List(opts) => {
       CargoArg::exec_ls(
         &cli_conf.client,

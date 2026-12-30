@@ -7,6 +7,7 @@ pub(crate) mod namespace;
 pub(crate) mod network;
 pub(crate) mod node;
 pub(crate) mod process;
+mod resize;
 pub(crate) mod resource;
 pub(crate) mod resource_kind;
 pub(crate) mod secret;

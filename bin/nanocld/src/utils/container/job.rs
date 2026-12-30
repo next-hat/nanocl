@@ -222,6 +222,24 @@ async fn runtime_config(
   state: &SystemState,
 ) -> IoResult<Config> {
   let mut container = item.clone();
+  // Called under the lifecycle lock after can_execute verified this exact
+  // run. Only limits may follow a resize while an earlier step was running.
+  let live =
+    JobDb::transform_read_by_pk(&run.job_name, &state.inner.pool).await?;
+  if live.incarnation_key != run.incarnation_key
+    || live.current_run_key != Some(run.key)
+  {
+    return Err(conflict("Job execution changed before container creation"));
+  }
+  if live.spec_key != run.spec_key {
+    let step = live
+      .spec
+      .containers
+      .get(index as usize)
+      .ok_or_else(|| conflict("Missing Job step after resize"))?;
+    nanocl_stubs::resize::ContainerLimits::from_config(step)
+      .apply(&mut container);
+  }
   let mut labels = container.labels.take().unwrap_or_default();
   labels.insert("io.nanocl".into(), "enabled".into());
   labels.insert("io.nanocl.kind".into(), "job".into());
