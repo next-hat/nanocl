@@ -9,8 +9,10 @@ use nanocl_error::{
 use nanocld_client::{
   NanocldClient,
   stubs::{
+    cargo_spec::CargoSpec,
     generic::{GenericClause, GenericFilter, GenericFilterNsp},
     job::JobPartial,
+    resize::ContainerLimits,
     resource::ResourcePartial,
     secret::SecretPartial,
     statefile::Statefile,
@@ -379,6 +381,92 @@ fn plan_orphans(
   Ok(items)
 }
 
+fn plan_change(
+  location: &str,
+  kind: &str,
+  name: &str,
+  before: Option<&Value>,
+  after: &Value,
+  reload: bool,
+) -> IoResult<StateDiffItem> {
+  let item = |before, reason: Option<&str>| {
+    diff_item(
+      location,
+      kind,
+      name,
+      before,
+      Some(after),
+      reason.is_some(),
+      false,
+      reason,
+    )
+  };
+  let Some(before) = before else {
+    return Ok(item(None, None));
+  };
+  if reload {
+    let reason = match kind {
+      "job" => Some("apply --reload replaces the job and starts a new run"),
+      "cargo" | "vm" | "resource" => Some("apply --reload forces an update"),
+      _ => None,
+    };
+    return Ok(item(Some(before), reason));
+  }
+  if before == after {
+    return Ok(item(Some(before), None));
+  }
+  // Compare the same typed declarations as apply. The preview has no
+  // runtime identity and never sends the resulting request to the daemon.
+  let invalid = |err: serde_json::Error| input_error("declaration", err.into());
+  let spec = uuid::Uuid::nil();
+  let job: JobPartial;
+  let cargo: CargoSpec;
+  let (resize, configs): (_, Vec<_>) = match kind {
+    "job" => {
+      job = serde_json::from_value(after.clone()).map_err(invalid)?;
+      let current = serde_json::from_value(before.clone()).map_err(invalid)?;
+      (
+        super::apply::job_resize(current, &job, spec, None),
+        job.containers.iter().collect(),
+      )
+    }
+    "cargo" => {
+      cargo = serde_json::from_value(after.clone()).map_err(invalid)?;
+      let current = serde_json::from_value(before.clone()).map_err(invalid)?;
+      let configs = cargo
+        .containers
+        .iter()
+        .chain(&cargo.init_containers)
+        .map(|c| &c.container_config)
+        .collect();
+      (super::apply::cargo_resize(&current, &cargo, spec), configs)
+    }
+    _ => return Ok(item(Some(before), None)),
+  };
+  let reason = match resize {
+    // Docker defaults and map ordering may differ in JSON even when
+    // apply sees the same declaration. Suppress the raw diff as well.
+    Ok(Some(request)) if request.verify_only => {
+      return Ok(item(Some(after), None));
+    }
+    Ok(Some(request)) => {
+      for (patch, config) in request.containers.iter().zip(configs) {
+        if !patch.is_empty() {
+          ContainerLimits::validate_config(config)
+            .map_err(|error| IoError::invalid_input("State diff", &error))?;
+        }
+      }
+      Some("apply requests a limit change without replacement")
+    }
+    Ok(None) if kind == "job" => {
+      Some("apply replaces the job and starts a new run")
+    }
+    Err(_) => Some("removing a container limit requires apply --reload"),
+    _ => None,
+  };
+  Ok(item(Some(before), reason))
+}
+
 pub(super) async fn exec_state_diff(
   cli_conf: &CliConfig,
   opts: &StateDiffOpts,
@@ -445,26 +533,14 @@ pub(super) async fn exec_state_diff(
           Some(current_mac),
         )?;
       }
-      let reason = if before.is_some() && kind == "job" {
-        Some("apply recreates existing jobs")
-      } else if before.is_some()
-        && opts.reload
-        && matches!(kind.as_str(), "cargo" | "vm" | "resource")
-      {
-        Some("apply --reload forces an update")
-      } else {
-        None
-      };
-      items.push(diff_item(
+      items.push(plan_change(
         &state.location,
         &kind,
         &name,
         before.as_ref(),
-        Some(&after),
-        reason.is_some(),
-        false,
-        reason,
-      ));
+        &after,
+        opts.reload,
+      )?);
       let mut projected = after;
       if kind == "vm"
         && projected.get("MacAddress").is_none_or(Value::is_null)
@@ -506,6 +582,115 @@ mod tests {
       reload: false,
       args: vec![],
       remove_orphans,
+    }
+  }
+
+  #[test]
+  fn container_resize_preview_distinguishes_job_replacement_and_reload() {
+    let apply_reason =
+      |kind: &str, before: Option<&Value>, after: &Value, reload| {
+        plan_change("test.yml", kind, "batch", before, after, reload)
+          .map(|item| item.reason)
+      };
+    let before = json!({
+      "Name": "batch",
+      "Containers": [{"Image": "worker", "HostConfig": {"PidsLimit": 32}}]
+    });
+    let mut after = before.clone();
+    after["Containers"][0]["HostConfig"]["PidsLimit"] = json!(64);
+    let preview = |next: &Value, reload| {
+      apply_reason("job", Some(&before), next, reload).unwrap()
+    };
+    assert_eq!(apply_reason("job", None, &after, false).unwrap(), None);
+    assert_eq!(preview(&before, false), None);
+    assert!(preview(&before, true).unwrap().contains("starts a new run"));
+    assert!(
+      preview(&after, false)
+        .unwrap()
+        .contains("without replacement")
+    );
+    let mut invalid = after.clone();
+    invalid["Containers"][0]["HostConfig"]["Memory"] = json!(1 << 20);
+    let error =
+      apply_reason("job", Some(&before), &invalid, false).unwrap_err();
+    assert!(error.to_string().contains("6 MiB"));
+    let mut removed = after.clone();
+    removed["Containers"][0]["HostConfig"] = json!({});
+    assert!(preview(&removed, false).unwrap().contains("--reload"));
+    for (field, value) in [("Image", json!("new")), ("Cmd", json!(["new"]))] {
+      let mut mixed = after.clone();
+      mixed["Containers"][0][field] = value;
+      assert!(preview(&mixed, false).unwrap().contains("starts a new run"));
+    }
+    after["Ttl"] = json!(3600);
+    assert!(preview(&after, false).unwrap().contains("starts a new run"));
+    let mut cargo = before.clone();
+    cargo["Containers"][0]["Name"] = json!("worker");
+    let mut changed = cargo.clone();
+    changed["Containers"][0]["HostConfig"]["PidsLimit"] = json!(16);
+    let reason = apply_reason("cargo", Some(&cargo), &changed, false).unwrap();
+    assert!(reason.unwrap().contains("without replacement"));
+    let mut invalid = changed.clone();
+    invalid["Containers"][0]["HostConfig"]["CpusetCpus"] = json!("2-1");
+    assert!(apply_reason("cargo", Some(&cargo), &invalid, false).is_err());
+    changed["Containers"][0]["Image"] = json!("new");
+    assert_eq!(
+      apply_reason("cargo", Some(&cargo), &changed, false).unwrap(),
+      None
+    );
+  }
+
+  #[test]
+  fn resize_preview_uses_effective_limits_and_validates_selected_configs() {
+    for kind in ["cargo", "job"] {
+      let mut before =
+        json!({"Name": "batch", "Containers": [{"Image": "worker"}]});
+      if kind == "cargo" {
+        before["Containers"][0]["Name"] = json!("app");
+      }
+      let preview = |old: &Value, new: &Value, reload| {
+        plan_change("test.yml", kind, "batch", Some(old), new, reload)
+      };
+      let mut after = before.clone();
+      after["Containers"][0]["HostConfig"] =
+        json!({"NanoCpus": 0, "CpusetCpus": ""});
+      let unchanged = preview(&before, &after, false).unwrap();
+      assert_eq!(unchanged.action, StateDiffAction::Unchanged);
+      assert!(unchanged.changes.is_empty());
+      assert_eq!(unchanged.before, unchanged.after);
+      assert_eq!(
+        preview(&before, &after, true).unwrap().action,
+        StateDiffAction::Update
+      );
+
+      for (host, patch, message) in [
+        (
+          json!({}),
+          json!({"MemorySwap": 67108864}),
+          "requires a Memory",
+        ),
+        (
+          json!({"CpuQuota": 20000}),
+          json!({"NanoCpus": 500000000}),
+          "CpuQuota",
+        ),
+        (
+          json!({"MemoryReservation": 67108864}),
+          json!({"Memory": 33554432}),
+          "MemoryReservation",
+        ),
+        (json!({}), json!({"Memory": i64::MAX}), "overflows"),
+      ] {
+        let mut old = before.clone();
+        old["Containers"][0]["HostConfig"] = host;
+        let mut next = old.clone();
+        next["Containers"][0]["HostConfig"]
+          .as_object_mut()
+          .unwrap()
+          .extend(patch.as_object().unwrap().clone());
+        let err = preview(&old, &next, false).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+      }
     }
   }
 

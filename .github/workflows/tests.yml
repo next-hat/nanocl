@@ -50,8 +50,10 @@ jobs:
           docker buildx version
           docker compose version
           ls -ld /run/nanocl /dev/kvm 2>/dev/null || true
-      # Install cargo make
+      # Use a release with a published x86_64 Linux musl binary.
       - uses: davidB/rust-cargo-make@v1
+        with:
+          version: "0.37.24"
       - name: Build development image
         uses: docker/build-push-action@v7
         with:
