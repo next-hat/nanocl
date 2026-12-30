@@ -8,6 +8,7 @@ pub mod list;
 pub mod list_history;
 pub mod patch;
 pub mod put;
+pub mod resize;
 pub mod revert;
 
 pub use count::*;
@@ -18,11 +19,16 @@ pub use list::*;
 pub use list_history::*;
 pub use patch::*;
 pub use put::*;
+pub use resize::*;
 pub use revert::*;
 
 pub fn ntex_config(
   config: &mut web::ServiceConfig<crate::models::SystemState>,
 ) {
+  config.service(
+    web::resource("/cargoes/{key}/resize")
+      .route(web::post().to_with_state(resize_cargo)),
+  );
   config.service(
     web::resource("/cargoes")
       .name("create_cargo")
@@ -510,6 +516,125 @@ mod tests {
         .and_then(|labels| labels.get(LABEL_ROLE))
         .is_some_and(|role| role == "app")
     }));
+  }
+
+  #[ntex::test]
+  async fn resize_preserves_siblings_and_fences_stale_or_drifted_limits() {
+    use nanocl_stubs::resize::ContainerResizeResult;
+    use serde_json::json;
+
+    let system = gen_default_test_system().await;
+    let name = format!("resize-{}", uuid::Uuid::new_v4().simple());
+    let key = format!("global.{name}");
+    let mut spec = cargo_spec(&name, "alpine:latest");
+    spec.containers.push(container("worker", "alpine:latest"));
+    for app in &mut spec.containers {
+      app.container_config.cmd = Some(vec!["sleep".into(), "300".into()]);
+      app.container_config.host_config = Some(HostConfig {
+        pids_limit: Some(64),
+        ..Default::default()
+      });
+    }
+    let created = system
+      .client
+      .send_post(ENDPOINT, Some(&spec), None::<String>)
+      .await;
+    assert_eq!(created.status(), http::StatusCode::CREATED);
+    start_cargo(&system, &key).await;
+    let before = inspect_cargo_fixture(&system, &key).await;
+    let original = cargo_runtime_snapshot(&system, &key).await;
+    let main = &active_cargo_process(&before, "app", "main").key;
+    let worker = &active_cargo_process(&before, "app", "worker").key;
+    let pids = async |id: &str| {
+      let runtime = system
+        .state
+        .inner
+        .docker_api
+        .inspect_container(id, None)
+        .await
+        .unwrap();
+      runtime.host_config.unwrap().pids_limit.unwrap()
+    };
+    let resize = async |revision: uuid::Uuid, limit: i64, verify: bool| {
+      system
+        .client
+        .send_post(
+          &format!("{ENDPOINT}/{key}/resize"),
+          Some(json!({
+            "ExpectedSpecKey": revision,
+            "Containers": [{}, {"PidsLimit": limit}],
+            "VerifyOnly": verify,
+          })),
+          None::<String>,
+        )
+        .await
+    };
+
+    let response = resize(before.spec.key, 32, false).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let saved = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_ne!(saved.spec_key, before.spec.key);
+    assert_eq!(saved.live_containers, 1);
+    assert_eq!(pids(main).await, 64);
+    assert_eq!(pids(worker).await, 32);
+    let stale = resize(before.spec.key, 48, false).await;
+    assert_eq!(stale.status(), http::StatusCode::CONFLICT);
+    assert_eq!(pids(worker).await, 32);
+
+    // Reapplying a Statefile observes drift without silently overwriting it.
+    system
+      .state
+      .inner
+      .docker_api
+      .update_container(
+        worker,
+        bollard_next::models::ContainerUpdateBody {
+          pids_limit: Some(40),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+    let drift = resize(saved.spec_key, 32, true).await;
+    assert_eq!(drift.status(), http::StatusCode::CONFLICT);
+    assert_eq!(pids(worker).await, 40);
+    // Explicit repair and verification publish no revision and both release
+    // admission immediately for the next operation.
+    for verify in [false, true] {
+      let response = resize(saved.spec_key, 32, verify).await;
+      assert_eq!(response.status(), http::StatusCode::OK);
+      let result = response.json::<ContainerResizeResult>().await.unwrap();
+      assert_eq!(result, saved);
+      assert_eq!(pids(worker).await, 32);
+    }
+    assert_eq!(cargo_runtime_snapshot(&system, &key).await, original);
+
+    let events =
+      cargo_completion_events(&system, &key, NativeEventAction::Stop).await;
+    let response = system
+      .client
+      .send_post(
+        &format!("/processes/cargo/{key}/stop"),
+        None::<String>,
+        None::<String>,
+      )
+      .await;
+    assert_eq!(response.status(), http::StatusCode::ACCEPTED);
+    wait_cargo_completion(&system, &key, NativeEventAction::Stop, events).await;
+    let response = resize(saved.spec_key, 96, false).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let offline = response.json::<ContainerResizeResult>().await.unwrap();
+    assert_eq!(offline.live_containers, 0);
+    assert_ne!(offline.spec_key, saved.spec_key);
+    let stopped = inspect_cargo_fixture(&system, &key).await;
+    assert_eq!(stopped.status.actual, ObjPsStatusKind::Stop);
+    assert_eq!(stopped.spec.key, offline.spec_key);
+    assert_eq!(pids(worker).await, 32);
+    start_cargo(&system, &key).await;
+    assert_eq!(pids(main).await, 64);
+    assert_eq!(pids(worker).await, 96);
+    delete_cargo_fixture(&system, &key).await;
+    system.state.wait_event_loop().await;
   }
 
   #[ntex::test]
@@ -1716,6 +1841,15 @@ mod tests {
 
   #[ntex::test]
   async fn abandoned_update_preserves_the_intact_previous_generation() {
+    check_abandoned_update(false).await;
+  }
+
+  #[ntex::test]
+  async fn abandoned_update_recovers_the_resized_revision() {
+    check_abandoned_update(true).await;
+  }
+
+  async fn check_abandoned_update(resize: bool) {
     use crate::utils::container::cargo::{
       LABEL_OPERATION, LABEL_SPEC, recovery::recover_one,
     };
@@ -1777,6 +1911,35 @@ mod tests {
     assert!(before.values().all(
       |runtime| runtime["Labels"][LABEL_SPEC] == cargo.spec.key.to_string()
     ));
+
+    // Repeated resizes leave both Docker creation labels untouched. The
+    // interrupted replacement must report the last saved revision.
+    let mut previous = cargo.spec.key;
+    if resize {
+      for limit in [64, 96] {
+        let body = serde_json::json!({
+          "ExpectedSpecKey": previous,
+          "Containers": [{"PidsLimit": limit}, {}]
+        });
+        let response = system
+          .client
+          .send_post(
+            &format!("{ENDPOINT}/{key}/resize"),
+            Some(body),
+            None::<String>,
+          )
+          .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let saved = response
+          .json::<nanocl_stubs::resize::ContainerResizeResult>()
+          .await
+          .unwrap();
+        assert_ne!(saved.spec_key, previous);
+        assert_eq!(saved.live_containers, 1);
+        previous = saved.spec_key;
+      }
+      assert_eq!(cargo_runtime_snapshot(&system, &key).await, before);
+    }
 
     // B removes A's init, renames its app and requires a shared sandbox.
     let mut replacement = spec;
@@ -1865,10 +2028,13 @@ mod tests {
     let settled = OperationDb::get(pending.key, pool).await.unwrap().unwrap();
     assert_eq!(settled.outcome.as_deref(), Some("interrupted"));
     assert!(settled.completed_at.is_some());
-    assert_eq!(
-      settled.diagnostic.as_ref().unwrap()["ObservedSpecKey"],
-      cargo.spec.key.to_string()
-    );
+    let diagnostic = settled.diagnostic.as_ref().unwrap();
+    if resize {
+      assert_eq!(diagnostic["RetainedSpecKey"], previous.to_string());
+      assert!(diagnostic.get("ObservedSpecKey").is_none());
+    } else {
+      assert_eq!(diagnostic["ObservedSpecKey"], cargo.spec.key.to_string());
+    }
     let observed = inspect_cargo_fixture(&system, &key).await;
     assert_eq!(
       serde_json::to_value(observed.spec).unwrap(),

@@ -198,7 +198,17 @@ HostConfig:
   Kvm: true
 ```
 
-The equivalent CLI flags are `--max-cpu` and `--max-memory` on `vm create`, `vm run`, and `vm patch`. Existing containers need replacement with the updated runtime and desired ceilings before they can use CPU or memory hot-add. The image must advertise `io.nanocl.vm-resize=1`; selecting a new image tag does not modify an already-created container.
+The equivalent CLI flags are `--max-cpu` and `--max-memory` on `vm create`, `vm run`, and `vm patch`.
+
+If the running container lacks `io.nanocl.vm-resize=1`, both live resize
+and `nanocl vm resources` fail. Set `HostConfig.Runtime` to a NanoCL 0.19
+image advertising `io.nanocl.vm-runtime-api=0.19`, `io.nanocl.vm-qmp=1` and
+`io.nanocl.vm-resize=1`. If you reuse a cached tag, pull the updated image
+explicitly because NanoCL uses `IfNotPresent`. Pulling an image leaves the
+running container unchanged. Review the Statefile and its boot ceilings,
+then schedule downtime for `nanocl state apply -s Statefile.yml --reload`.
+This forces updates across the file. Once the VM is running again, check
+the allocation with `nanocl vm resources KEY`.
 
 ```sh
 nanocl vm resources global.desktop
@@ -207,6 +217,31 @@ nanocl vm resize global.desktop --disk-size 34359738368
 ```
 
 Each value is the requested total, not an increment. `--disk-size` is bytes (the example requests 32 GiB). The VM must be running. Live resize only grows resources; requests below current QEMU capacity are rejected. A request equal to current capacity is accepted so that a previous persistence failure can be repaired.
+
+`nanocl state apply` uses the same resize endpoint when a running VM's only
+changes are to `HostConfig.Cpu`, `HostConfig.Memory` or both. For example,
+changing the allocation above to 4 vCPUs and 2048 MiB leaves the guest
+running. During comparison, `Cpu: 0` means 1 vCPU and `Memory: 0` means
+512 MiB. Reapplying the same file after a resize recognizes those defaults.
+Apply sends both effective totals and the inspected specification key.
+It reports `Resized` only when QEMU and the persisted configuration match
+both requested totals.
+
+A rejected or partial resize fails the apply without attempting replacement.
+On a resize-capable runtime, inspect `nanocl vm resources KEY` before
+retrying. If the VM started without
+headroom, plan downtime and set higher ceilings or use `--reload` to replace
+the runtime with the new allocation. Changes to other mutable settings,
+updates to stopped VMs and `vm patch` also replace the runtime. Changing
+the disk image or MAC address requires a new VM.
+
+If a running VM's declaration matches the database and includes `HostConfig`,
+apply reads `vm resources` before reporting `Unchanged`. A failed read,
+different totals or `Persistent: false` fails the check without mutating
+the VM. For example, QEMU may have gained CPUs before a database write
+failed. Reapplying the original file cannot remove those CPUs. Inspect
+`nanocl vm resources KEY`, then retry the larger totals to repair persistence
+or plan downtime and apply the smaller allocation with `--reload`.
 
 | Resource | Requirements and effect |
 | --- | --- |
@@ -217,6 +252,12 @@ Each value is the requested total, not an increment. `--disk-size` is bytes (the
 NanoCL does not execute guest commands or install a guest agent for resizing. A successful API response confirms QEMU capacity, not guest CPU/memory online state or usable filesystem space. Host memory and storage capacity must still support the requested allocation.
 
 The API exposes `POST /v0.19.0/vms/{key}/resize` with a JSON body such as `{"Cpu":4,"Memory":2048,"DiskSize":34359738368}`, and `GET /v0.19.0/vms/{key}/resources`. Both use the daemon's configured operator access controls. At least one resource must be supplied. The response contains `Cpu`, `Memory`, `DiskSize`, `MaxCpu`, `MaxMemory`, and `Persistent`.
+
+To resize only the inspected revision, pass its `Spec.Key` UUID as
+`ExpectedSpecKey`. The daemon checks it under the VM lifecycle lock and
+returns HTTP 409 before modifying QEMU if the revision changed. Inspect
+the new specification before retrying. `nanocl vm resize` omits this
+optional condition.
 
 `Persistent: true` means observed CPU and memory match both the saved VM specification and the runtime's restart configuration. Successful growth survives a same-container restart; CPU and memory changes also create specification history without replacing the running VM. Disk growth is stored in the disk image itself. Keep desired Statefiles consistent with the new allocation before applying them again.
 
@@ -333,7 +374,7 @@ CLI create/run/patch accepts `--cloud-init true|false`, `--cloud-init-user-data 
    docker pull ghcr.io/next-hat/nanocl-qemu:8.0.5.0-nightly
    ```
 
-   Nightly NanoCL builds default to this tag. Stable builds retain `ghcr.io/next-hat/nanocl-qemu:8.0.5.0`, which requires stable release publication. `HostConfig.Runtime` can select the nightly or an explicitly built local candidate. Pull updated nightly images explicitly because NanoCL uses `IfNotPresent`; an existing cached image is not refreshed automatically. NanoCL requires the image labels `io.nanocl.vm-runtime-api=0.19` and `io.nanocl.vm-qmp=1`; an older runtime without those contracts is rejected before replacement.
+   Nightly NanoCL builds default to this tag. Stable builds retain `ghcr.io/next-hat/nanocl-qemu:8.0.5.0`, which requires stable release publication. `HostConfig.Runtime` can select the nightly or an explicitly built local candidate. Pull updated nightly images explicitly because NanoCL uses `IfNotPresent` and keeps cached images. NanoCL checks for `io.nanocl.vm-runtime-api=0.19`, `io.nanocl.vm-qmp=1` and `io.nanocl.vm-resize=1` before replacing a runtime.
 
 2. Recreate the cluster and its database/state, then apply current NanoCL Statefiles. Use `HostConfig.NetworkMode` with a named Docker bridge and DHCP-capable guest images.
 3. VM creation assigns and persists a MAC when the Statefile omits it; an explicit `MacAddress` must be valid and unique. Existing definitions are not backfilled or adopted.

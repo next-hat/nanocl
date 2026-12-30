@@ -232,14 +232,33 @@ pub(crate) async fn validate_target(
   id: &str,
   state: &SystemState,
 ) -> IoResult<Process> {
+  validate_assigned_target(
+    cargo,
+    incarnation,
+    id,
+    &state.inner.config.hostname,
+    state,
+  )
+  .await
+}
+
+/// Validate persisted ownership against a specific assignment. Offline
+/// configuration edits can check remote IDs without issuing Docker requests.
+pub(super) async fn validate_assigned_target(
+  cargo: &Cargo,
+  incarnation: uuid::Uuid,
+  id: &str,
+  node: &str,
+  state: &SystemState,
+) -> IoResult<Process> {
   let process = ProcessDb::transform_read_by_pk(id, &state.inner.pool).await?;
   if process.kind != ProcessKind::Cargo
     || process.kind_key != cargo.spec.cargo_key
-    || process.node_name != state.inner.config.hostname
+    || process.node_name != node
   {
     return Err(IoError::invalid_input(
       "Cargo process",
-      "Process is not a local runtime of this Cargo",
+      "Process is not assigned to this Cargo and node",
     ));
   }
   let identity = process_identity(&process)?;
@@ -247,8 +266,7 @@ pub(crate) async fn validate_target(
     CargoReplicaDb::get(identity.replica_key, &state.inner.pool).await?;
   if replica.cargo_key != cargo.spec.cargo_key
     || replica.ordinal != identity.ordinal
-    || replica.node_name.as_deref()
-      != Some(state.inner.config.hostname.as_str())
+    || replica.node_name.as_deref() != Some(node)
   {
     return Err(IoError::invalid_input(
       "Cargo process",
@@ -365,7 +383,8 @@ pub(crate) async fn process_action(
   state: &CargoRuntimeContext,
 ) -> IoResult<()> {
   ensure_current(state).await?;
-  validate_target(cargo, state.operation.incarnation_key, id, state).await?;
+  let process =
+    validate_target(cargo, state.operation.incarnation_key, id, state).await?;
   validate_process(id, state).await?;
   match state.operation.action.as_str() {
     "stop_process" => {
@@ -381,6 +400,13 @@ pub(crate) async fn process_action(
       }
     }
     "restart_process" => {
+      let carried = CargoDb::resized_creations(
+        state.operation.incarnation_key,
+        cargo.spec.key,
+        &state.inner.pool,
+      )
+      .await?;
+      super::resize::before_restart(cargo, &process, &carried, state).await?;
       state
         .inner
         .docker_api
@@ -504,6 +530,9 @@ async fn inspect_owned_generation(
     .iter()
     .map(|process| process.key.as_str())
     .collect::<HashSet<_>>();
+  let carried =
+    CargoDb::resized_creations(incarnation, cargo.spec.key, &state.inner.pool)
+      .await?;
   let mut unmapped_ids = ids.clone();
   let mut mappings = Vec::new();
   for replica in replicas {
@@ -584,7 +613,7 @@ async fn inspect_owned_generation(
         labels,
         persisted_labels,
         incarnation,
-        cargo.spec.key,
+        super::resize::creation_spec(&process, cargo.spec.key, &carried),
       )
     {
       return Ok(None);

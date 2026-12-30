@@ -82,6 +82,7 @@ impl Modify for VersionModifier {
     job::delete_job,
     job::inspect_job,
     job::create_job,
+    job::resize_job,
     job::count_job,
     job::list_job_history,
     job::inspect_job_history,
@@ -94,6 +95,7 @@ impl Modify for VersionModifier {
     cargo::create_cargo,
     cargo::delete_cargo,
     cargo::put_cargo,
+    cargo::resize_cargo,
     cargo::patch_cargo,
     cargo::list_cargo_history,
     cargo::revert_cargo,
@@ -356,6 +358,57 @@ mod tests {
         .and_then(serde_json::Value::as_str)
         .or_else(|| object.values().find_map(find_schema_reference)),
       _ => None,
+    }
+  }
+
+  #[test]
+  fn container_resize_openapi_contract() {
+    let generated = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let paths = ["/cargoes/{key}/resize", "/jobs/{name}/resize"];
+    let schemas = [
+      "ContainerLimits",
+      "ContainerResizeOptions",
+      "ContainerResizeResult",
+    ];
+    for path in paths {
+      let post = &generated["paths"][path]["post"];
+      assert_eq!(post["requestBody"]["required"], true);
+      assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ContainerResizeOptions"
+      );
+      assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ContainerResizeResult"
+      );
+    }
+    let fields =
+      &generated["components"]["schemas"]["ContainerLimits"]["properties"];
+    assert_eq!(fields.as_object().unwrap().len(), 6);
+    for field in [
+      "NanoCpus",
+      "Memory",
+      "CpuShares",
+      "CpusetCpus",
+      "PidsLimit",
+      "MemorySwap",
+    ] {
+      assert!(fields[field].is_object(), "{field}");
+    }
+    let checked_in: serde_json::Value =
+      serde_yaml::from_str(include_str!("../../specs/swagger.yaml")).unwrap();
+    for path in paths {
+      assert_eq!(
+        generated["paths"][path], checked_in["paths"][path],
+        "{path}"
+      );
+    }
+    for name in schemas {
+      assert_eq!(
+        generated["components"]["schemas"][name],
+        checked_in["components"]["schemas"][name],
+        "{name}"
+      );
     }
   }
 

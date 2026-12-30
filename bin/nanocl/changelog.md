@@ -7,14 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.19.0] - 2026-09-26
 
+### Breaking
+
+- Moving from 0.18 to 0.19 requires recreating the entire cluster from
+  Statefiles. Use the 0.19 CLI and daemon together.
+
 ### Added
 
-- VM status and resource inspection, graceful stop and restart with a timeout
-  and explicit force option, and live CPU, memory, and disk growth. Guest disk
-  partitions and filesystems may require expansion inside the VM.
+- `nanocl vm resize` can add vCPUs and RAM to a running VM without a restart.
+  For example, `nanocl vm resize global.desktop --cpu 4 --memory 2048` requests
+  a total of 4 vCPUs and 2048 MiB. Reserve capacity with `--max-cpu` and
+  `--max-memory` on `vm create` or `vm run`. Memory increases must be multiples
+  of 128 MiB. The guest OS may need to bring the new CPUs or memory online.
+- `nanocl vm resize KEY --disk-size BYTES` grows the boot disk to a total size in bytes.
+  Expand partitions and filesystems inside the guest as needed.
+- `nanocl vm resources` shows QEMU allocations, boot limits and whether CPU
+  and memory changes will survive a restart. A resize can partially succeed.
+  Check `Persistent` before restarting and retry the same totals if false.
+- `nanocl vm status` reports QEMU execution state, including paused guests.
+  `vm stop` and `vm restart` wait for guest shutdown. Expiry of `--timeout`
+  never forces power-off. Use `--force` for immediate power-off.
+- `--cloud-init`, `--cloud-init-user-data` and `--console` on `vm create`,
+  `vm run` and `vm patch` control provisioning and browser console access.
 - Paginated configuration history and revision inspection for Cargoes, VMs,
-  Jobs, and Resources, and `nanocl job runs` for retained execution and step
-  outcomes.
+  Jobs, and Resources.
+- `nanocl job stop` cancels the current run. `nanocl job runs` lists retained
+  executions and `--id` shows the selected run's configuration and step results.
+- `nanocl event watch --plain` prints one line per event with the local time,
+  reporting node, severity, action, actor and message.
 - `nanocl job revert` and `nanocl vm revert` to restore a configuration
   revision. Job revert restores the schedule without immediately running it;
   it stops an active run and can leave the Job removed if recreation fails.
@@ -39,6 +59,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nanocl state apply` uses live resize when changes to a running VM are
+  limited to `HostConfig.Cpu`, `HostConfig.Memory` or both.
+  An omitted `MaxCpu` or `MaxMemory` leaves no room to grow that resource.
+  A rejected resize or a change to the inspected revision fails the apply
+  without replacing the VM. Use `--reload` for a planned replacement.
+  Changing CPU or memory alongside another mutable setting, such as a
+  boot limit, still replaces the runtime. Changing the disk image or MAC
+  address requires a new VM.
+  When a running VM's declared `HostConfig` matches the saved specification,
+  apply checks QEMU and persistence before reporting `Unchanged`.
+  Reapplying a Statefile with zero values recognizes the effective defaults
+  of 1 vCPU and 512 MiB after a resize.
+- `vm patch` preserves omitted host settings and still replaces the runtime.
+- `job wait` follows a single run and reports its failure reason. Use the
+  default condition or `not-running`. Jobs reject `next-exit` and `removed`.
 - Show compact, terminal-width-aware Statefile status with readable states and
   failure details below each object. Add `state status --wide` for the full
   table and exact failure times, and `state stats --wide` for memory limits,
@@ -48,9 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Namespace backup files now use `namespaces/<encoded-name>.yml` beneath the
   backup directory. Update automation that expects them at the backup root.
 - List and `ps` commands reject the previously ignored `--filters` option.
-- Job configuration revisions are shown by `job history`; execution history
-  is available separately through `job runs`. Structured inspection and revert
-  output follows the configured display format.
+- `job history` shows configuration revisions. Structured inspection and
+  revert output follows the configured display format.
 - Keep the full interactive Statefile preview and show a concise source,
   group, object and image summary with `state apply -y`. Add plain-log phase
   and waiting updates, passive Cargo rollout observations, and best-effort
@@ -62,8 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   install image download progress, and `--json` NDJSON output for automation.
 - Improve `nanocl state apply` and `nanocl state remove` output with per-item
   progress and operation summaries, including image download progress during
-  apply. Add `--json` NDJSON output for automation, requiring `--yes`;
-  `state remove --json` returns a nonzero exit code when removals fail.
+  apply. Add `--json` NDJSON output for automation, requiring `--yes`.
 - Show a compact `nanocl ps` table with shorter image names and relative ages
   by default. Add `--wide` for node names, full image references, and exact
   creation timestamps.
@@ -80,8 +113,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report incomplete or invalid client TLS credentials without panicking.
 - Start stopped VMs when applying a matching Statefile and correlate lifecycle
   completion and errors with the accepted operation.
-- Export all pages of backup collections and prevent conflicting backup paths.
-  Concurrent changes are not captured as a consistent snapshot.
+- Accept equivalent VM disk paths and preserve an omitted `HostConfig` during
+  `state apply`. Changing the disk image requires a new VM.
+- Keep completed `state apply` rows visible and return a nonzero exit code
+  when `state remove` fails in any output mode.
+- Show exit and health-check details in `state status` when events lack a
+  specific reason. Exclude failures tagged with a different Job run ID.
+- Export all backup pages, preserve creation order within each namespace's
+  Cargo and VM lists, and prevent conflicting backup paths. Concurrent
+  changes are not captured as a consistent snapshot.
 - Report invalid selected-context configuration before contacting the daemon
   while keeping local context repair and Docker-only installation available.
 - Display resolved process IP addresses for shared container networks, with

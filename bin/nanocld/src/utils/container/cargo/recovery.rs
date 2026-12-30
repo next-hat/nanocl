@@ -16,8 +16,8 @@ use nanocl_stubs::{
 
 use crate::{
   models::{
-    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, ObjPsStatusUpdate,
-    OperationDb, ProcessDb, SpecDb, SystemState,
+    CargoDb, CargoReplicaDb, CargoReplicaProcessDb, CreationSpecs,
+    ObjPsStatusUpdate, OperationDb, ProcessDb, SpecDb, SystemState,
   },
   repositories::generic::*,
   utils,
@@ -27,19 +27,18 @@ fn deferred(reason: &str) -> IoError {
   IoError::interrupted("Cargo recovery", reason)
 }
 
-/// One persisted label selects the revision to inspect. Every Docker ID and
-/// creation operation must independently prove that same revision below.
+/// A retained container keeps its creation label across resizes. Use the
+/// latest resized revision only for a matching ID and creation label. The
+/// complete generation must still pass retained_runtime_is_intact.
 fn retained_update_spec(
-  candidate: &OperationDb,
+  desired: uuid::Uuid,
   processes: &[Process],
+  resize: Option<&(uuid::Uuid, CreationSpecs)>,
 ) -> Option<uuid::Uuid> {
-  if candidate.action != "update" {
-    return None;
-  }
   processes
     .iter()
     .filter_map(|process| {
-      process
+      let created = process
         .data
         .config
         .as_ref()?
@@ -47,9 +46,15 @@ fn retained_update_spec(
         .as_ref()?
         .get(super::LABEL_SPEC)?
         .parse::<uuid::Uuid>()
-        .ok()
+        .ok()?;
+      match resize {
+        Some((revision, ids)) if ids.get(&process.key) == Some(&created) => {
+          Some(*revision)
+        }
+        _ => Some(created),
+      }
     })
-    .find(|key| *key != candidate.spec_key)
+    .find(|key| *key != desired)
 }
 
 /// Losing a coordinator file lock cannot prove that a remote worker stopped.
@@ -121,7 +126,19 @@ pub(crate) async fn recover_one(
         "Retained, candidate, or nonlocal runtime requires explicit reconciliation",
       ));
     }
-    if let Some(key) = retained_update_spec(candidate, &processes) {
+    let retained = if candidate.action == "update" {
+      let latest = CargoDb::resize_evidence(
+        candidate.incarnation_key,
+        None,
+        &state.inner.pool,
+      )
+      .await?;
+      retained_update_spec(candidate.spec_key, &processes, latest.as_ref())
+        .map(|key| (key, latest.is_some_and(|(revision, _)| revision == key)))
+    } else {
+      None
+    };
+    if let Some((key, resized)) = retained {
       let spec = SpecDb::read_by_pk(&key, &state.inner.pool).await?;
       if spec.incarnation_key != Some(candidate.incarnation_key)
         || spec.kind_name != "Cargo"
@@ -150,7 +167,14 @@ pub(crate) async fn recover_one(
       }
       // The failed-update marker keeps routes to A and prevents later Docker
       // events from publishing its readiness as success for the desired B.
-      diagnostic["ObservedSpecKey"] = serde_json::json!(key);
+      // Creation labels prove membership in the retained generation.
+      // They cannot prove its mutable limits after a partial Docker update.
+      let field = if resized {
+        "RetainedSpecKey"
+      } else {
+        "ObservedSpecKey"
+      };
+      diagnostic[field] = serde_json::json!(key);
       return Ok(Some(ObjPsStatusUpdate {
         actual: Some(ObjPsStatusKind::Fail.to_string()),
         prev_actual: Some(ObjPsStatusKind::Updating.to_string()),
@@ -209,6 +233,12 @@ pub(crate) async fn recover_one(
         "Runtime process rows and current attachments do not fully agree",
       ));
     }
+    let carried = CargoDb::resized_creations(
+      candidate.incarnation_key,
+      candidate.spec_key,
+      &state.inner.pool,
+    )
+    .await?;
     let mut inventory_ids = HashSet::new();
     for container in inventory {
       if candidate.action == "delete"
@@ -260,7 +290,7 @@ pub(crate) async fn recover_one(
           container.labels.as_ref(),
           persisted_labels,
           candidate.incarnation_key,
-          candidate.spec_key,
+          super::resize::creation_spec(&process, candidate.spec_key, &carried),
         )
       {
         return Err(deferred(
@@ -517,6 +547,53 @@ pub(crate) fn spawn(state: &SystemState) {
 mod tests {
   use super::*;
   use nanocl_stubs::system::ObjPsStatusKind;
+
+  #[test]
+  fn container_resize_recovery_uses_the_last_proven_revision() {
+    use bollard_next::models::{ContainerConfig, ContainerInspectResponse};
+    use nanocl_stubs::process::ProcessKind;
+    let created = uuid::Uuid::from_u128(1);
+    let resized = uuid::Uuid::from_u128(2);
+    let desired = uuid::Uuid::from_u128(3);
+    let mut process = Process {
+      key: "id".into(),
+      created_at: Default::default(),
+      updated_at: Default::default(),
+      name: "app".into(),
+      kind: ProcessKind::Cargo,
+      node_name: "node".into(),
+      kind_key: "global.app".into(),
+      ip_address: None,
+      data: ContainerInspectResponse {
+        config: Some(ContainerConfig {
+          labels: Some(HashMap::from([(
+            super::super::LABEL_SPEC.into(),
+            created.to_string(),
+          )])),
+          ..Default::default()
+        }),
+        ..Default::default()
+      },
+    };
+    let resize = (resized, HashMap::from([(process.key.clone(), created)]));
+    let items = std::slice::from_ref(&process);
+    assert_eq!(retained_update_spec(desired, items, None), Some(created));
+    assert_eq!(
+      retained_update_spec(desired, items, Some(&resize)),
+      Some(resized)
+    );
+    assert_eq!(retained_update_spec(resized, items, Some(&resize)), None);
+    let wrong = (resized, HashMap::from([(process.key.clone(), desired)]));
+    assert_eq!(
+      retained_update_spec(desired, items, Some(&wrong)),
+      Some(created)
+    );
+    process.key = "other".into();
+    assert_eq!(
+      retained_update_spec(desired, &[process], Some(&resize)),
+      Some(created)
+    );
+  }
 
   #[test]
   fn abandoned_local_actions_accept_observed_state_without_success_inference() {
