@@ -8,6 +8,10 @@ use clap::{Parser, Subcommand};
 use super::DisplayFormat;
 
 /// How to apply a Statefile to an existing VM.
+#[cfg_attr(
+  feature = "man-pages",
+  allow(dead_code, reason = "build.rs only needs the CLI definitions")
+)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum VmApplyAction {
   Unchanged,

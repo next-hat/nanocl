@@ -105,7 +105,11 @@ jobs:
           echo $VERSION
       - name: Package
         run: |
-          export RUSTFLAGS="-C target-feature=+crt-static -L /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib"
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$(xcrun --sdk macosx --find clang)"
+          echo "macOS SDK: $SDKROOT"
+          "$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER" --version
+          export RUSTFLAGS="-C target-feature=+crt-static"
           man_dir=$(mktemp -d)
           trap 'rm -rf "$man_dir"' EXIT
           NANOCL_MAN_DIR="$man_dir" cargo build --locked --release -p nanocl \
