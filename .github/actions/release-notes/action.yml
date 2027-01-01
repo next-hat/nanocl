@@ -1,0 +1,50 @@
+name: Release notes
+description: Prepare the current changelog section for a draft or refresh an existing release.
+outputs:
+  exists:
+    description: Whether the release already exists
+    value: ${{ steps.notes.outputs.exists }}
+runs:
+  using: composite
+  steps:
+    - id: notes
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        changelog="bin/${BINARY_NAME}/changelog.md"
+        notes="${RUNNER_TEMP}/release-notes.md"
+        tag="${BINARY_NAME}-${VERSION}"
+        if [[ $CHANNEL == nightly ]]; then
+          tag+="-nightly"
+        fi
+
+        # Match the version on the release branch, even if a newer section is present.
+        # Keep the heading and its subsections, stopping at the next level-two heading.
+        awk -v heading="[$VERSION]" '
+          { sub(/\r$/, "") }
+          /^##[[:space:]]/ {
+            selected = ($2 == heading)
+            if (selected) matches++
+          }
+          selected {
+            print
+            if ($0 !~ /^#/ && NF) content = 1
+          }
+          END { if (matches != 1 || !content) exit 1 }
+        ' "$changelog" > "$notes" || {
+          echo "Expected one non-empty section for [$VERSION] in $changelog" >&2
+          exit 1
+        }
+
+        if current=$(gh release view "$tag" --json body --jq .body 2>&1); then
+          if [[ $current != "$(cat "$notes")" ]]; then
+            gh release edit "$tag" --notes-file "$notes"
+          fi
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+        elif [[ $current == "release not found" ]]; then
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "$current" >&2
+          exit 1
+        fi
