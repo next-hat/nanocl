@@ -17,14 +17,15 @@ info:
     All responses have a wildcard same-origin which makes them completely public and accessible to everyone, including any code on any site.
   license:
     name: ''
-  version: v0.10.0
+  version: v0.12.0
 servers:
 - url: /{Version}
   variables:
     Version:
-      default: v0.6
+      default: v0.12
       description: API version
       enum:
+      - v0.12
       - v0.5
 paths:
   /health:

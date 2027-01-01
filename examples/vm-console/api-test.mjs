@@ -16,7 +16,7 @@ const tls = {};
 for (const [name, variable] of [['ca', 'NANOCL_TLS_CA'], ['cert', 'NANOCL_TLS_CERT'], ['key', 'NANOCL_TLS_KEY']]) {
   if (process.env[variable]) tls[name] = await readFile(process.env[variable]);
 }
-const api = '/v0.19.0';
+const api = '/v0.20.0';
 const vmPath = `/vms/${encodeURIComponent(key)}`;
 const requestTimeout = 30_000;
 // Default ACPI grace (60s), restart startup (30s), then response delivery.

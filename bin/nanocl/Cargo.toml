@@ -1,6 +1,6 @@
 [package]
 name = "nanocl"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2024"
 authors = ["nanocl contributors <team@next-hat.com>"]
 description = "Container and virtual machine orchestrator"
@@ -49,13 +49,13 @@ chrono = { version = "0.4.46", optional = true, default-features = false, featur
   "clock",
 ] }
 bollard-next = { version = "0.22.1", optional = true, default-features = false }
-nanocl_utils = { version = "0.9", features = ["build_metadata"] }
-nanocl_stubs = { version = "0.19", optional = true }
+nanocl_utils = { version = "0.10", features = ["build_metadata"] }
+nanocl_stubs = { version = "0.20", optional = true }
 serde_json = { version = "1.0.157", optional = true }
-nanocl_error = { version = "0.7", optional = true, features = ["io", "serde_json"] }
+nanocl_error = { version = "0.8", optional = true, features = ["io", "serde_json"] }
 
 [dependencies]
-nanocl_stubs = { version = "0.19" }
+nanocl_stubs = { version = "0.20" }
 bollard-next = { version = "0.22.1" }
 futures = "0.3.34"
 serde_yaml = "0.9.34"
@@ -77,8 +77,8 @@ dialoguer = { version = "0.12.1", default-features = false }
 unicode-segmentation = "1.14.0"
 liquid = { version = "0.26.11", features = ["stdlib"] }
 regex = "1.13.2"
-nanocld_client = { version = "0.19", features = ["tokio", "openssl"] }
-nanocl_error = { version = "0.7", features = [
+nanocld_client = { version = "0.20", features = ["tokio", "openssl"] }
+nanocl_error = { version = "0.8", features = [
   "io",
   "tokio",
   "http_client",
@@ -98,8 +98,8 @@ uuid = { version = "1.30.0", features = ["v4"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 nix = { version = "0.32.0", features = ["user"] }
-nanocl_utils = { version = "0.9", features = ["unix"] }
+nanocl_utils = { version = "0.10", features = ["unix"] }
 termios = "0.3.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nanocl_utils = { version = "0.9" }
+nanocl_utils = { version = "0.10" }

@@ -3,7 +3,7 @@
 # Build the candidate runtime locally; see doc/vm-runtime.md.
 # Prepare this guest image with a DHCP client and its own login credentials.
 ###
-ApiVersion: v0.19
+ApiVersion: v0.20
 
 Namespace: global
 

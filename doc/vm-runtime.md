@@ -51,7 +51,7 @@ nanocl vm stop global.desktop --force
 nanocl vm restart global.desktop --force
 ```
 
-The API provides `POST /v0.19.0/vms/{key}/stop`, `POST /v0.19.0/vms/{key}/restart`, and `GET /v0.19.0/vms/{key}/status`. POST requests require a JSON body; `{}` uses defaults, and `{"Timeout":120,"Force":false}` sets an explicit grace period. Shutdown timeout returns HTTP 504. These endpoints use the daemon's configured access controls and the same daemon-wide operator privileges as the other APIs.
+The API provides `POST /v0.20.0/vms/{key}/stop`, `POST /v0.20.0/vms/{key}/restart`, and `GET /v0.20.0/vms/{key}/status`. POST requests require a JSON body; `{}` uses defaults, and `{"Timeout":120,"Force":false}` sets an explicit grace period. Shutdown timeout returns HTTP 504. These endpoints use the daemon's configured access controls and the same daemon-wide operator privileges as the other APIs.
 
 Status reports actual QEMU execution state as `{"Running":true,"Status":"running"}`. A paused guest reports `Running: false` and `Status: paused` even though its container is running. A stopped runtime reports `Running: false` and `Status: exited`. Status remains available while a shutdown request waits through its grace period. Pause/resume is not exposed.
 
@@ -175,7 +175,7 @@ use the usual graceful shutdown and runtime replacement; the CLI waits for the
 matching update operation and reports its failure if replacement cannot complete.
 Guest disk contents are not rolled back.
 
-The API is `PATCH /v0.19.0/vms/{vm_key}/histories/{history_key}/revert` with no
+The API is `PATCH /v0.20.0/vms/{vm_key}/histories/{history_key}/revert` with no
 request body. HTTP 200 returns the accepted VM and `X-Nanocl-Operation`; clients
 use that operation UUID to match terminal events. The SDK exposes `revert_vm`
 and `revert_vm_operation` for callers that need the receipt.
@@ -251,7 +251,7 @@ or plan downtime and apply the smaller allocation with `--reload`.
 
 NanoCL does not execute guest commands or install a guest agent for resizing. A successful API response confirms QEMU capacity, not guest CPU/memory online state or usable filesystem space. Host memory and storage capacity must still support the requested allocation.
 
-The API exposes `POST /v0.19.0/vms/{key}/resize` with a JSON body such as `{"Cpu":4,"Memory":2048,"DiskSize":34359738368}`, and `GET /v0.19.0/vms/{key}/resources`. Both use the daemon's configured operator access controls. At least one resource must be supplied. The response contains `Cpu`, `Memory`, `DiskSize`, `MaxCpu`, `MaxMemory`, and `Persistent`.
+The API exposes `POST /v0.20.0/vms/{key}/resize` with a JSON body such as `{"Cpu":4,"Memory":2048,"DiskSize":34359738368}`, and `GET /v0.20.0/vms/{key}/resources`. Both use the daemon's configured operator access controls. At least one resource must be supplied. The response contains `Cpu`, `Memory`, `DiskSize`, `MaxCpu`, `MaxMemory`, and `Persistent`.
 
 To resize only the inspected revision, pass its `Spec.Key` UUID as
 `ExpectedSpecKey`. The daemon checks it under the VM lifecycle lock and
@@ -266,7 +266,7 @@ Resize is not atomic. NanoCL preflights the requested resources, but a later QMP
 ## Provisioning and console options
 
 ```yaml
-ApiVersion: v0.19
+ApiVersion: v0.20
 Namespace: global
 VirtualMachines:
 - Name: desktop
@@ -289,7 +289,7 @@ When generated provisioning is enabled, `User` must start with a lowercase ASCII
 Supply `CloudInitUserData` as a cloud-config object in the API or Statefile. Keep cloud-init's own lowercase property names:
 
 ```yaml
-ApiVersion: v0.19
+ApiVersion: v0.20
 Namespace: global
 VirtualMachines:
 - Name: provisioned
@@ -344,7 +344,7 @@ Custom user-data requires a runtime image with `io.nanocl.vm-cloud-init-user-dat
 
 ### Browser console
 
-`Console` defaults to `false`. When enabled, QEMU serves VNC through a Unix socket owned by the runtime. NanoCL relays binary RFB frames through `GET /v0.19.0/vms/{namespace.name}/console`. The runtime does not expose an unauthenticated VNC or WebSocket TCP port. QEMU's native WebSocket listener and a separate websockify process are unnecessary for this Unix-socket relay.
+`Console` defaults to `false`. When enabled, QEMU serves VNC through a Unix socket owned by the runtime. NanoCL relays binary RFB frames through `GET /v0.20.0/vms/{namespace.name}/console`. The runtime does not expose an unauthenticated VNC or WebSocket TCP port. QEMU's native WebSocket listener and a separate websockify process are unnecessary for this Unix-socket relay.
 
 The endpoint uses the daemon's configured access controls, including its Unix, TCP, or mutual TLS listeners. It adds no VM-specific transport or Origin restriction. Access grants the same daemon-wide operator privileges as the other APIs; there is no per-user VM ownership model. The daemon verifies the VM key, namespace, local runtime identity, running state, and specification generation before opening its socket.
 

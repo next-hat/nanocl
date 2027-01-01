@@ -36,7 +36,7 @@ Nanocl uses its own API and Statefile format. Start with the single-node workflo
 
 ## Quick start
 
-Deploy an NGINX web server and open it in your browser. This example targets the **v0.18 API** and uses a local Nanocl installation with Docker running and port **8080** available.
+Deploy an NGINX web server and open it in your browser. This example targets the **v0.19 API** and uses a local Nanocl installation with Docker running and port **8080** available.
 
 ### 1. Install Nanocl
 
@@ -59,7 +59,7 @@ For platform requirements and other installation methods, see the [installation 
 Save this as `Statefile.yml`:
 
 ```yaml
-ApiVersion: v0.18
+ApiVersion: v0.19
 Namespace: global
 
 Cargoes:
@@ -135,7 +135,7 @@ The `nanocl` CLI sends requests to `nanocld`, which manages workloads through Do
 
 ## Project status
 
-Nanocl is actively developed. This repository's `nightly` branch includes work for **v0.19**; the quick start above uses the **v0.18** configuration format. Check the [releases][releases] and [changelog](./bin/nanocl/changelog.md) for version-specific changes.
+Nanocl is actively developed. This repository's `nightly` branch targets **v0.20**. The quick start above uses the **v0.19** configuration format. Check the [releases][releases] and [changelog](./bin/nanocl/changelog.md) for version-specific changes.
 
 Have a use case, a rough edge, or a feature idea? [Open an issue][issues] or [join Discord][discord] and help shape what comes next.
 

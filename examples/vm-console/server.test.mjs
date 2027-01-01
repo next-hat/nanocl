@@ -21,14 +21,14 @@ test('console capability requires the selected path, exact origin and token', ()
 test('console upstream follows configured transport and optional TLS settings', () => {
   for (const [host, expected] of [['http://localhost:8585', 'ws://localhost:8585'], ['https://localhost:8443', 'wss://localhost:8443']]) {
     const upstream = consoleUpstream('global.desktop', host);
-    assert.equal(upstream.upstreamUrl, `${expected}/v0.19.0/vms/global.desktop/console`);
+    assert.equal(upstream.upstreamUrl, `${expected}/v0.20.0/vms/global.desktop/console`);
     assert.deepEqual(upstream.upstreamOptions, {});
   }
   const tls = { ca: 'configured CA', cert: 'configured certificate', key: 'configured key', rejectUnauthorized: false };
   assert.deepEqual(consoleUpstream('global.desktop', 'https://localhost:8443', tls).upstreamOptions, tls);
   assert.deepEqual(consoleUpstream('global.desktop', 'http://localhost:8585', tls).upstreamOptions, {});
   const unix = consoleUpstream('global.desktop', 'unix:///run/nanocl/nanocl.sock');
-  assert.equal(unix.upstreamUrl, 'ws://localhost/v0.19.0/vms/global.desktop/console');
+  assert.equal(unix.upstreamUrl, 'ws://localhost/v0.20.0/vms/global.desktop/console');
   assert.equal(typeof unix.upstreamOptions.createConnection, 'function');
   for (const host of ['ftp://localhost:8585', 'https://user:password@localhost:8443']) {
     assert.throws(() => consoleUpstream('global.desktop', host), /HTTP or HTTPS without URL credentials/);

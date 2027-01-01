@@ -1,4 +1,4 @@
-ApiVersion: v0.16
+ApiVersion: v0.20
 Namespace: "toto"
 
 # {% assign filename = "include_example.partial.yml" %}
