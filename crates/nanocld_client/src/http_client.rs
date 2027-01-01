@@ -18,7 +18,7 @@ use nanocl_stubs::{generic::GenericListQueryNsp, system::SslConfig};
 
 use crate::error::is_api_error;
 
-pub const NANOCLD_DEFAULT_VERSION: &str = "0.19.0";
+pub const NANOCLD_DEFAULT_VERSION: &str = "0.20.0";
 
 #[cfg(feature = "openssl")]
 pub(crate) fn tls_connector(

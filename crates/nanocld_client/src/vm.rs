@@ -864,7 +864,10 @@ mod console_tests {
     let client = NanocldClient::connect_with_unix_default();
     assert_eq!(
       client.vm_console_url("global.desktop").unwrap(),
-      "http://localhost/v0.19.0/vms/global.desktop/console"
+      format!(
+        "http://localhost/v{}/vms/global.desktop/console",
+        crate::NANOCLD_DEFAULT_VERSION
+      )
     );
     for key in ["desktop", "global.vm?other", "../vm", "global.vm/console"] {
       assert!(client.vm_console_url(key).is_err());

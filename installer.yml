@@ -1,4 +1,4 @@
-ApiVersion: v0.16
+ApiVersion: v0.20
 
 # This is the required component for nanocl ecosystem.
 # It is a deployment that will be parsed and used to spin up nanocl.
@@ -68,7 +68,7 @@ Cargoes:
   Containers:
   - Name: ncproxy
     # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/ncproxy:0.16.0-nightly
+    Image: ghcr.io/next-hat/ncproxy:0.17.0-nightly
     # {% else %}
     Image: ghcr.io/next-hat/ncproxy:0.16.0
     # {% endif %}
@@ -95,7 +95,7 @@ Cargoes:
   Containers:
   - Name: ncdns
     # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/ncdns:0.11.0-nightly
+    Image: ghcr.io/next-hat/ncdns:0.12.0-nightly
     # {% else %}
     Image: ghcr.io/next-hat/ncdns:0.11.0
     # {% endif %}
@@ -123,7 +123,7 @@ Cargoes:
   Containers:
   - Name: ndaemon
     # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/nanocld:0.19.0-nightly
+    Image: ghcr.io/next-hat/nanocld:0.20.0-nightly
     # {% else %}
     Image: ghcr.io/next-hat/nanocld:0.19.0
     # {% endif %}
@@ -171,7 +171,7 @@ Cargoes:
   Containers:
   - Name: ncvpnkit
     # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/ncvpnkit:0.9.0-nightly
+    Image: ghcr.io/next-hat/ncvpnkit:0.10.0-nightly
     # {% else %}
     Image: ghcr.io/next-hat/ncvpnkit:0.9.0
     # {% endif %}
