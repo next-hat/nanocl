@@ -9,14 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- Each daemon stores its state in a local SQLite database. Start with a
-  fresh state directory and reapply Statefiles. Shared database configuration,
-  cluster joins and upgrades of previous databases are unsupported.
-- All API dates carry a UTC offset. Log query bounds still use Unix seconds.
+- SQLite replaces CockroachDB. Each daemon owns
+  `<state-dir>/store/nanocl.sqlite3` on a local filesystem. There is no import
+  from earlier releases. Export your configuration and back up workload data
+  before starting with a fresh state directory and reapplying Statefiles.
+- Remove `--store-addr` and `--node` from startup commands. Shared storage and
+  cluster joins are no longer supported. Unknown keys in `nanocl.conf`,
+  including `store_addr`, now prevent startup.
+- API timestamps now include the UTC designator `Z`. The Rust client models
+  use `DateTime<Utc>`. Log queries still use signed Unix seconds for `since`
+  and `until`.
 
 ### Changed
 
-- Use the Nanocl 0.20 client.
+- The daemon clears expired locks and prunes events and metrics after 30 days.
+- Date-only filters mean midnight UTC. Timestamp filters require an offset.
+  Predicates with unknown fields or invalid dates match no rows.
 - Collect CPU, memory, swap, disk, and network metrics directly in `nanocld`
   every 10 seconds, preserving the `nanocl.io/metrs` format.
 

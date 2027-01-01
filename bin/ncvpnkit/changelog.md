@@ -7,9 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.10.0] - unreleased
 
-### Changed
+### Breaking
 
-- Use the Nanocl 0.20 client.
+- Run `ncvpnkit` with `nanocld` 0.20. The 0.20 client requires timestamps with
+  a UTC offset when reading events and proxy rules.
 
 ## [0.9.0] - 2026-12-31
 
