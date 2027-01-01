@@ -3285,6 +3285,13 @@ async fn vm_events_and_inventory_agree_on_the_current_run() {
     .await
     .unwrap();
   assert_eq!(f.status(&key).await, failed);
+  // A matching running container alone cannot date a queued start event.
+  let mut untimed = event("start", "2026-01-01T00:00:03Z");
+  untimed.time_nano = None;
+  crate::system::exec_docker(&untimed, &f.state)
+    .await
+    .unwrap();
+  assert_eq!(f.status(&key).await, failed);
   // The valid start must refresh the run before committing its status.
   f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"]["StartedAt"] =
     json!("2026-01-01T00:00:04Z");
