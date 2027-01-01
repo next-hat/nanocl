@@ -61,22 +61,18 @@ jobs:
             -t "ghcr.io/next-hat/$BINARY_NAME:$CHANNEL" \
             -f "./bin/$BINARY_NAME/Dockerfile" --push .
       # Upload it to release
-      - name: Test if release already exists
-        id: release-exists
-        continue-on-error: true
-        run: |
-          if [ "$BINARY_NAME" = "nproxy" ] || [ "$BINARY_NAME" = "ndns" ]; then
-            exit 0
-          fi
-          gh release view $BINARY_NAME-$VERSION-$CHANNEL
+      - name: Prepare or update release notes
+        id: release-notes
+        if: env.BINARY_NAME != 'nproxy' && env.BINARY_NAME != 'ndns'
+        uses: ./.github/actions/release-notes
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
       - name: Create new draft release
-        if: steps.release-exists.outcome == 'failure' && steps.release-exists.conclusion == 'success'
+        if: steps.release-notes.outputs.exists == 'false'
         run: |
           if [ "$BINARY_NAME" = "nproxy" ] || [ "$BINARY_NAME" = "ndns" ]; then
             exit 0
           fi
-          gh release create -t $BINARY_NAME-$VERSION-$CHANNEL -d $BINARY_NAME-$VERSION-$CHANNEL -F ./bin/$BINARY_NAME/changelog.md --target ${{ github.ref_name }}
+          gh release create -t $BINARY_NAME-$VERSION-$CHANNEL -d $BINARY_NAME-$VERSION-$CHANNEL -F "$RUNNER_TEMP/release-notes.md" --target ${{ github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}

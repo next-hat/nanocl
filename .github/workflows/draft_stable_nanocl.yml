@@ -46,26 +46,25 @@ jobs:
         run: |
           export RUSTFLAGS="-C target-feature=+crt-static"
           ./scripts/release_nanocl.sh
-      - name: Test if release already exists
-        id: release-exists
-        continue-on-error: true
-        run: gh release view $BINARY_NAME-$VERSION
+      - name: Prepare or update release notes
+        id: release-notes
+        uses: ./.github/actions/release-notes
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
       - name: Create new draft release
-        if: steps.release-exists.outcome == 'failure' && steps.release-exists.conclusion == 'success'
+        if: steps.release-notes.outputs.exists == 'false'
         run: |
           gh release create -d \
             $BINARY_NAME-$VERSION \
             -t $BINARY_NAME-$VERSION \
-            -F ./bin/$BINARY_NAME/changelog.md \
+            -F "$RUNNER_TEMP/release-notes.md" \
             release/debian/${BINARY_NAME}_${VERSION}_amd64.deb#nanocl_amd64.deb \
             release/${BINARY_NAME}_${VERSION}_linux_amd64.tar.gz#nanocl_linux_amd64.tar.gz \
             --target ${{ github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
       - name: Update draft release
-        if: steps.release-exists.outcome == 'success' && steps.release-exists.conclusion == 'success'
+        if: steps.release-notes.outputs.exists == 'true'
         run: |
           gh release delete-asset -y \
             $BINARY_NAME-$VERSION \
@@ -119,25 +118,24 @@ jobs:
           mv "$man_dir"/*.1.gz release/mac/share/man/man1/
           cp target/aarch64-apple-darwin/release/$BINARY_NAME release/mac/bin/$BINARY_NAME
           tar -czf release/${BINARY_NAME}_${VERSION}_mac_aarch64.tar.gz -C release/mac .
-      - name: Test if release already exists
-        id: release-exists
-        continue-on-error: true
-        run: gh release view $BINARY_NAME-$VERSION
+      - name: Prepare or update release notes
+        id: release-notes
+        uses: ./.github/actions/release-notes
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
       - name: Create new draft release
-        if: steps.release-exists.outcome == 'failure' && steps.release-exists.conclusion == 'success'
+        if: steps.release-notes.outputs.exists == 'false'
         run: |
           gh release create -d \
             $BINARY_NAME-$VERSION \
             -t $BINARY_NAME-$VERSION \
-            -F ./bin/$BINARY_NAME/changelog.md \
+            -F "$RUNNER_TEMP/release-notes.md" \
             release/${BINARY_NAME}_${VERSION}_mac_aarch64.tar.gz#nanocl_mac_aarch64.tar.gz \
             --target ${{ github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
       - name: Update draft release
-        if: steps.release-exists.outcome == 'success' && steps.release-exists.conclusion == 'success'
+        if: steps.release-notes.outputs.exists == 'true'
         run: |
           gh release delete-asset -y \
             $BINARY_NAME-$VERSION \
@@ -182,25 +180,24 @@ jobs:
           ls target/x86_64-pc-windows-msvc/release
           cp "target/x86_64-pc-windows-msvc/release/$($env:BINARY_NAME).exe" "release/windows/bin/$($env:BINARY_NAME).exe"
           tar -czf "release/$($env:BINARY_NAME)_$($env:VERSION)_windows_amd64.tar.gz" -C release/windows .
-      - name: Test if release already exists
-        id: release-exists
-        continue-on-error: true
-        run: gh release view "$($env:BINARY_NAME)-$($env:VERSION)"
+      - name: Prepare or update release notes
+        id: release-notes
+        uses: ./.github/actions/release-notes
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
       - name: Create new draft release
-        if: steps.release-exists.outcome == 'failure' && steps.release-exists.conclusion == 'success'
+        if: steps.release-notes.outputs.exists == 'false'
         run: |
           gh release create -d `
             "$($env:BINARY_NAME)-$($env:VERSION)" `
             -t "$($env:BINARY_NAME)-$($env:VERSION)" `
-            -F "./bin/$($env:BINARY_NAME)/changelog.md" `
+            -F "$env:RUNNER_TEMP/release-notes.md" `
             "release/$($env:BINARY_NAME)_$($env:VERSION)_windows_amd64.tar.gz#nanocl_windows_amd64.tar.gz" `
             --target "${{ github.ref_name }}"
         env:
           GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
       - name: Update draft release
-        if: steps.release-exists.outcome == 'success' && steps.release-exists.conclusion == 'success'
+        if: steps.release-notes.outputs.exists == 'true'
         run: |
           gh release delete-asset -y `
             "$($env:BINARY_NAME)-$($env:VERSION)" `
