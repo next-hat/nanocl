@@ -12,47 +12,6 @@ networks:
       com.docker.network.bridge.name: nanoclbr0
 
 services:
-  nstore:
-    container_name: system.nstore.c
-    hostname: store.nanocl.internal
-    image: docker.io/cockroachdb/cockroach:v25.4.13
-    entrypoint: /bin/sh
-    tty: true
-    networks:
-      - nanoclbr0
-    ports:
-      - 26257:26257
-      - 26258:26258
-    volumes:
-      - ${STATE_DIR:-${HOME}/.nanocl_dev/state}/store:${STATE_DIR:-${HOME}/.nanocl_dev/state}/store
-    environment:
-      - STATE_DIR=${STATE_DIR:-${HOME}/.nanocl_dev/state}/store
-    labels:
-      - io.nanocl=enabled
-      - io.nanocl.kind=cargo
-      - io.nanocl.c=system.nstore
-      - io.nanocl.n=system
-      - io.nanocl.not-init-c=true
-      - io.nanocl.cargo.replica=d5826ac7-1153-4405-a5ff-6737b16aa5f0
-      - io.nanocl.cargo.replica-ordinal=0
-      - io.nanocl.cargo.container=nstore
-      - io.nanocl.cargo.role=app
-      - io.nanocl.cargo.essential=true
-      - io.nanocl.cargo.network-mode=nanoclbr0
-      - io.nanocl.cargo.position=0
-    command:
-      - -c
-      - |
-        echo "starting cockroachdb"
-        # if [ ! -f "$$STATE_DIR/ca/ca.key" ]; then
-        #   echo "generating certs"
-        #   mkdir -p $$STATE_DIR/ca $$STATE_DIR/certs $$STATE_DIR/data
-        #   cockroach cert create-ca --certs-dir=$$STATE_DIR/certs --ca-key=$$STATE_DIR/ca/ca.key
-        #   cockroach cert create-node 127.0.0.1 store.nanocl.internal --certs-dir=$$STATE_DIR/certs --ca-key=$$STATE_DIR/ca/ca.key
-        #   cockroach cert create-client root --certs-dir=$$STATE_DIR/certs --ca-key=$$STATE_DIR/ca/ca.key
-        # fi
-        cockroach start-single-node --listen-addr=:26257 --sql-addr=:26258 --store=$$STATE_DIR/data --insecure
-
   ncproxy:
     container_name: system.ncproxy.c
     image: ghcr.io/next-hat/nanocl-dev:dev
@@ -178,43 +137,11 @@ services:
           -- \
           --hosts unix:///run/nanocl/nanocl.sock \
           --gid 1001 \
-          --store-addr postgresql://root:root@store.nanocl.internal:26258/defaultdb?options=-c%20autocommit_before_ddl%3Doff \
           --hosts tcp://0.0.0.0:9443 \
           --cert ./tests/server.crt \
           --cert-key ./tests/server.key \
           --cert-ca ./tests/ca.crt \
           --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}
-
-  dbeaver:
-    container_name: system.dbeaver.c
-    image: dbeaver/cloudbeaver:25.0
-    tty: true
-    user: root
-    hostname: dbeaver.nanocl.internal
-    networks:
-      - nanoclbr0
-    profiles:
-      - debug
-    ports:
-      - 9090:8978
-    environment:
-      - PGADMIN_DEFAULT_EMAIL=admin@admin.com
-      - PGADMIN_DEFAULT_PASSWORD=admin
-    labels:
-      - io.nanocl=enabled
-      - io.nanocl.kind=cargo
-      - io.nanocl.c=system.dbeaver
-      - io.nanocl.n=system
-      - io.nanocl.not-init-c=true
-      - io.nanocl.cargo.replica=bf3484e4-d743-4068-89af-2c18423c83dd
-      - io.nanocl.cargo.replica-ordinal=0
-      - io.nanocl.cargo.container=dbeaver
-      - io.nanocl.cargo.role=app
-      - io.nanocl.cargo.essential=true
-      - io.nanocl.cargo.network-mode=nanoclbr0
-      - io.nanocl.cargo.position=0
-    volumes:
-      - ${STATE_DIR:-${HOME}/.nanocl_dev}/dbeaver:/opt/cloudbeaver/workspace
 
   ncvpnkit:
     container_name: system.ncvpnkit.c

@@ -14,9 +14,6 @@ pub struct Cli {
   /// Docker daemon socket to connect [default: unix:///var/run/docker.sock]
   #[clap(long)]
   pub docker_host: Option<String>,
-  /// Store address to connect to
-  #[clap(long)]
-  pub store_addr: Option<String>,
   /// State directory
   /// [default: /var/lib/nanocl]
   #[clap(long)]
@@ -30,9 +27,6 @@ pub struct Cli {
   /// Hostname to use for the node automatically detected if not set
   #[clap(long)]
   pub hostname: Option<String>,
-  /// Join current node to a cluster
-  #[clap(long = "node")]
-  pub nodes: Vec<String>,
   /// Address to advertise to other nodes
   #[clap(long = "advertise-addr")]
   pub advertise_addr: Option<String>,
@@ -49,12 +43,10 @@ impl Default for Cli {
     Self {
       hosts: None,
       docker_host: None,
-      store_addr: None,
       state_dir: None,
       conf_dir: String::from("/etc/nanocl"),
       gateway: None,
       hostname: None,
-      nodes: vec![],
       advertise_addr: None,
       gid: 0,
       ssl: None,
@@ -67,6 +59,20 @@ impl Default for Cli {
 mod tests {
   use super::*;
   use clap::CommandFactory;
+
+  #[test]
+  fn daemon_rejects_external_store_and_cluster_options() {
+    for flag in ["--store-addr", "--node"] {
+      assert!(Cli::try_parse_from(["nanocld", flag, "remote"]).is_err());
+    }
+    // Do not silently create an empty local database for an old remote config.
+    assert!(
+      serde_yaml::from_str::<nanocl_stubs::config::DaemonConfigFile>(
+        "store_addr: remote"
+      )
+      .is_err()
+    );
+  }
 
   #[test]
   fn daemon_cli_has_no_offline_reconciliation_command() {

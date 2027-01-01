@@ -124,8 +124,11 @@ pub struct ProcessRow {
   /// Status of the process
   status: String,
   /// When the process was created
-  #[tabled(rename = "CREATED AT")]
-  created_at: String,
+  #[tabled(
+    rename = "CREATED AT",
+    display("super::display_optional_datetime", "<unknown>")
+  )]
+  created_at: Option<chrono::DateTime<chrono::Utc>>,
   #[tabled(skip)]
   age: String,
 }
@@ -189,21 +192,11 @@ impl From<Process> for ProcessRow {
           }
         }
       });
-    let now = chrono::Local::now();
     let created_at = container
       .created
       .as_deref()
-      .and_then(|created_at| DateTime::parse_from_rfc3339(created_at).ok());
-    let age = format_age(created_at.as_ref(), now.with_timezone(&Utc));
-    // Show exact creation timestamps in the current timezone in wide output.
-    let created_at = created_at
-      .map(|created_at| {
-        created_at
-          .with_timezone(now.offset())
-          .format("%Y-%m-%d %H:%M:%S")
-          .to_string()
-      })
-      .unwrap_or_else(|| "<unknown>".to_owned());
+      .and_then(|value| value.parse::<DateTime<Utc>>().ok());
+    let age = format_age(created_at.as_ref(), Utc::now());
     let status = container
       .state
       .unwrap_or_default()
@@ -443,8 +436,8 @@ mod tests {
   fn process_with_network(mode: &str) -> Process {
     serde_json::from_value(serde_json::json!({
       "Key": "process-id",
-      "CreatedAt": "2026-09-26T00:00:00",
-      "UpdatedAt": "2026-09-26T00:00:00",
+      "CreatedAt": "2026-09-26T00:00:00Z",
+      "UpdatedAt": "2026-09-26T00:00:00Z",
       "Name": "process",
       "Kind": "cargo",
       "NodeName": "node",
@@ -492,10 +485,7 @@ mod tests {
     for (image, expected) in [
       ("ghcr.io/next-hat/nanocld:0.20.0", "nanocld:0.20.0"),
       ("registry.local:5000/team/nested/app:dev", "app:dev"),
-      (
-        "docker.io/cockroachdb/cockroach:v25.4.13",
-        "cockroach:v25.4.13",
-      ),
+      ("docker.io/library/nginx:1.28", "nginx:1.28"),
       ("alpine", "alpine"),
       ("alpine:latest", "alpine:latest"),
       (
@@ -539,11 +529,8 @@ mod tests {
 
   #[test]
   fn ps_age_uses_compact_units_at_boundaries() {
-    let now = DateTime::parse_from_rfc3339("2026-09-26T12:00:00Z").unwrap();
-    assert_eq!(
-      format_age::<Utc>(None, now.with_timezone(&Utc)),
-      "<unknown>"
-    );
+    let now = "2026-09-26T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    assert_eq!(format_age(None, now), "<unknown>");
     for (seconds, expected) in [
       (0, "0s"),
       (59, "59s"),
@@ -555,24 +542,19 @@ mod tests {
       (172800, "2d"),
     ] {
       let created_at = now - Duration::seconds(seconds);
-      assert_eq!(
-        format_age(Some(&created_at), now.with_timezone(&Utc)),
-        expected
-      );
+      assert_eq!(format_age(Some(&created_at), now), expected);
     }
   }
 
   #[test]
   fn ps_age_handles_timezones_and_future_creation() {
-    let now = DateTime::parse_from_rfc3339("2026-09-26T12:00:00Z")
-      .unwrap()
-      .with_timezone(&Utc);
+    let now = "2026-09-26T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
     for (created_at, expected) in [
       ("2026-09-26T13:00:00+02:00", "1h"),
       ("2026-09-26T06:30:00-05:00", "30m"),
       ("2026-09-26T12:00:01Z", "0s"),
     ] {
-      let created_at = DateTime::parse_from_rfc3339(created_at).unwrap();
+      let created_at = created_at.parse::<DateTime<Utc>>().unwrap();
       assert_eq!(format_age(Some(&created_at), now), expected);
     }
   }
@@ -583,7 +565,8 @@ mod tests {
       let mut process = process_with_network("nanoclbr0");
       process.data.created = created_at.map(str::to_owned);
       let wide = ProcessRow::from(process);
-      assert_eq!(wide.created_at, "<unknown>");
+      assert!(wide.created_at.is_none());
+      assert_eq!(wide.fields()[5], "<unknown>");
       assert_eq!(wide.age, "<unknown>");
       assert_eq!(ProcessCompactRow::from(wide).age, "<unknown>");
     }

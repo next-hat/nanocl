@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.20.0] - unreleased
 
+### Breaking
+
+- Each daemon stores its state in a local SQLite database. Start with a
+  fresh state directory and reapply Statefiles. Shared database configuration,
+  cluster joins and upgrades of previous databases are unsupported.
+- All API dates carry a UTC offset. Log query bounds still use Unix seconds.
+
 ### Changed
 
 - Use the Nanocl 0.20 client.

@@ -138,8 +138,8 @@ mod tests {
       "Kind": "cargo",
       "KindKey": "global.app",
       "NodeName": node,
-      "CreatedAt": "2026-09-26T00:00:00",
-      "UpdatedAt": "2026-09-26T00:00:00",
+      "CreatedAt": "2026-09-26T00:00:00Z",
+      "UpdatedAt": "2026-09-26T00:00:00Z",
       "Data": {
         "Id": key,
         "HostConfig": {"NetworkMode": mode},

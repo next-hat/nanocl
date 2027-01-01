@@ -7,8 +7,9 @@ use super::operation::{
 };
 use crate::{
   models::{
-    AcceptedJobControl, AcceptedJobRun, DistributedMutexDb, JobDb, JobRunDb,
-    JobRunStepDb, ObjPsStatusDb, OperationDb, OperationGuard, Pool, SpecDb,
+    AcceptedJobControl, AcceptedJobRun, DbUuid, DistributedMutexDb, JobDb,
+    JobRunDb, JobRunStepDb, ObjPsStatusDb, OperationDb, OperationGuard, Pool,
+    SpecDb,
   },
   schema::{
     distributed_mutexes, job_run_steps, job_runs, jobs,
@@ -17,15 +18,12 @@ use crate::{
 };
 
 fn lock_job(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   expected: &Job,
   operation: &OperationDb,
 ) -> TransactionResult<(JobDb, SpecDb, ObjPsStatusDb)> {
   let identity = operation::lock_incarnation(conn, operation.incarnation_key)?;
-  let job = jobs::table
-    .find(&expected.spec.name)
-    .for_update()
-    .first::<JobDb>(conn)?;
+  let job = jobs::table.find(&expected.spec.name).first::<JobDb>(conn)?;
   if identity.deleted_at.is_some()
     || identity.resource_kind != "Job"
     || identity.resource_key != job.key
@@ -42,8 +40,7 @@ fn lock_job(
     ));
   }
   let mutex = distributed_mutexes::table
-    .find(operation.key)
-    .for_update()
+    .find(DbUuid(operation.key))
     .first::<DistributedMutexDb>(conn)?;
   if mutex.resource_kind != "Job"
     || mutex.resource_key != job.key
@@ -51,24 +48,24 @@ fn lock_job(
   {
     return Err(conflict("Job operation does not own its exact mutex"));
   }
-  let spec = specs::table.find(job.spec_key).first::<SpecDb>(conn)?;
+  let spec = specs::table
+    .find(DbUuid(job.spec_key))
+    .first::<SpecDb>(conn)?;
   let status = object_process_statuses::table
     .find(&job.status_key)
-    .for_update()
     .first::<ObjPsStatusDb>(conn)?;
   operation::accept_on_conn(conn, &identity, operation)?;
   Ok((job, spec, status))
 }
 
 pub(crate) fn write_status(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   job: &JobDb,
   wanted: &str,
   actual: &str,
 ) -> TransactionResult<ObjPsStatusDb> {
   let previous = object_process_statuses::table
     .find(&job.status_key)
-    .for_update()
     .first::<ObjPsStatusDb>(conn)?;
   Ok(
     diesel::update(object_process_statuses::table.find(&job.status_key))
@@ -78,19 +75,19 @@ pub(crate) fn write_status(
         object_process_statuses::actual.eq(actual),
         object_process_statuses::prev_actual.eq(previous.actual),
         object_process_statuses::health.eq("unknown"),
-        object_process_statuses::updated_at.eq(chrono::Utc::now().naive_utc()),
+        object_process_statuses::updated_at.eq(chrono::Utc::now()),
       ))
       .get_result(conn)?,
   )
 }
 
 fn require_local_runs(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   operation: &OperationDb,
 ) -> TransactionResult<()> {
   if let Some((run, node)) = job_runs::table
     .inner_join(operations::table)
-    .filter(job_runs::incarnation_key.eq(operation.incarnation_key))
+    .filter(job_runs::incarnation_key.eq(DbUuid(operation.incarnation_key)))
     .filter(operations::node_name.ne(&operation.node_name))
     .select((job_runs::key, operations::node_name))
     .first::<(uuid::Uuid, String)>(conn)
@@ -118,7 +115,7 @@ impl JobDb {
     let operation = operation.clone();
     run_query_owned(pool, guard.clone(), move |conn| {
       transaction(conn, |conn| {
-        let run = job_runs::table.find(key).first::<JobRunDb>(conn)?;
+        let run = job_runs::table.find(DbUuid(key)).first::<JobRunDb>(conn)?;
         if run.incarnation_key != operation.incarnation_key
           || run.job_name != operation.resource_key
         {
@@ -151,7 +148,7 @@ impl JobDb {
         }
         let (mut job, spec, _) = lock_job(conn, &expected, &operation)?;
         if job_runs::table
-          .filter(job_runs::incarnation_key.eq(job.incarnation_key))
+          .filter(job_runs::incarnation_key.eq(DbUuid(job.incarnation_key)))
           .filter(job_runs::finished_at.is_null())
           .select(job_runs::key)
           .first::<uuid::Uuid>(conn)
@@ -177,7 +174,7 @@ impl JobDb {
           cancellation_requested: false,
         };
         diesel::insert_into(job_runs::table)
-          .values(&run)
+          .values(run.clone())
           .execute(conn)?;
         for index in 0..definition.containers.len() {
           let step_index = i32::try_from(index)
@@ -193,19 +190,19 @@ impl JobDb {
             error: None,
           };
           diesel::insert_into(job_run_steps::table)
-            .values(&step)
+            .values(step)
             .execute(conn)?;
         }
         job = diesel::update(jobs::table.find(&job.key))
           .set((
-            jobs::current_run_key.eq(run_key),
+            jobs::current_run_key.eq(DbUuid(run_key)),
             jobs::updated_at.eq(operation.accepted_at),
           ))
           .get_result(conn)?;
         let status = write_status(conn, &job, "start", "starting")?;
         Ok(AcceptedJobRun {
           job: job.try_to_spec(&spec, &status)?,
-          operation: operation.clone(),
+          operation,
           run,
         })
       })
@@ -246,17 +243,12 @@ impl JobDb {
         }
         let mut run = job
           .current_run_key
-          .map(|key| {
-            job_runs::table
-              .find(key)
-              .for_update()
-              .first::<JobRunDb>(conn)
-          })
+          .map(|key| job_runs::table.find(DbUuid(key)).first::<JobRunDb>(conn))
           .transpose()?;
         if let Some(active) =
           run.as_mut().filter(|run| run.finished_at.is_none())
         {
-          *active = diesel::update(job_runs::table.find(active.key))
+          *active = diesel::update(job_runs::table.find(DbUuid(active.key)))
             .set((
               job_runs::cancellation_requested.eq(true),
               job_runs::state.eq("Stopping"),
@@ -271,7 +263,7 @@ impl JobDb {
         let status = write_status(conn, &job, wanted, actual)?;
         Ok(AcceptedJobControl {
           job: job.try_to_spec(&spec, &status)?,
-          operation: operation.clone(),
+          operation,
           run,
         })
       })
@@ -299,7 +291,6 @@ impl JobDb {
         if operation.action != "start"
           && let Some(job) = jobs::table
             .find(&operation.resource_key)
-            .for_update()
             .first::<JobDb>(conn)
             .optional()?
           && job.incarnation_key == operation.incarnation_key
@@ -348,7 +339,6 @@ impl JobDb {
         }
         let Some(job) = jobs::table
           .find(&operation.resource_key)
-          .for_update()
           .first::<JobDb>(conn)
           .optional()?
         else {
@@ -361,7 +351,7 @@ impl JobDb {
           return Ok(false);
         }
         let active = job_runs::table
-          .filter(job_runs::incarnation_key.eq(identity.key))
+          .filter(job_runs::incarnation_key.eq(DbUuid(identity.key)))
           .filter(job_runs::finished_at.is_null())
           .select(job_runs::key)
           .first::<uuid::Uuid>(conn)
@@ -372,11 +362,8 @@ impl JobDb {
         diesel::delete(jobs::table.find(&job.key)).execute(conn)?;
         diesel::delete(object_process_statuses::table.find(&job.status_key))
           .execute(conn)?;
-        diesel::update(resource_incarnations::table.find(identity.key))
-          .set(
-            resource_incarnations::deleted_at
-              .eq(chrono::Utc::now().naive_utc()),
-          )
+        diesel::update(resource_incarnations::table.find(DbUuid(identity.key)))
+          .set(resource_incarnations::deleted_at.eq(chrono::Utc::now()))
           .execute(conn)?;
         operation::complete_on_conn(conn, &operation, "completed", None)?;
         Ok(true)

@@ -500,7 +500,7 @@ mod tests {
         "nanocl",
         "cargo",
         "exec",
-        "system.nstore",
+        "system.ndaemon",
         "--",
         "echo",
         "hello",
@@ -508,7 +508,7 @@ mod tests {
       .is_err()
     );
     assert!(
-      Cli::try_parse_from(["nanocl", "cargo", "kill", "system.nstore"])
+      Cli::try_parse_from(["nanocl", "cargo", "kill", "system.ndaemon"])
         .is_err()
     );
   }
@@ -939,8 +939,7 @@ mod tests {
   #[ntex::test]
   async fn cargo_logs() {
     assert_cli_ok!("cargo", "logs", "system.ndaemon");
-    assert_cli_ok!("cargo", "logs", "system.nstore");
-    assert_cli_ok!("cargo", "logs", "system.nstore", "-t", "10");
+    assert_cli_ok!("cargo", "logs", "system.ndaemon", "-t", "10");
   }
 
   #[ntex::test]
@@ -1082,7 +1081,7 @@ mod tests {
   #[ntex::test]
   async fn stats() {
     ntex::rt::spawn(async {
-      assert_cli_ok!("stats", "system.nstore.c");
+      assert_cli_ok!("stats", "system.ndaemon.c");
     });
   }
 
@@ -1094,12 +1093,12 @@ mod tests {
 
   #[ntex::test]
   async fn logs() {
-    assert_cli_ok!("logs", "system.nstore.c");
-    assert_cli_ok!("logs", "system.nstore.c", "-s", "0");
+    assert_cli_ok!("logs", "system.ndaemon.c");
+    assert_cli_ok!("logs", "system.ndaemon.c", "-s", "0");
   }
 
   #[ntex::test]
   async fn inspect() {
-    assert_cli_ok!("inspect", "system.nstore.c");
+    assert_cli_ok!("inspect", "system.ndaemon.c");
   }
 }

@@ -8,6 +8,5 @@ if [ ! -f "tests/ubuntu-24.04-minimal-cloudimg-amd64.img" ]; then
 fi
 
 echo "Downloading container images.."
-docker pull docker.io/cockroachdb/cockroach:v24.3.8
 docker pull ghcr.io/next-hat/nanocl-get-started:latest
 docker buildx build --load -t ghcr.io/next-hat/nanocl-dev:dev -f ./scripts/dev.Dockerfile .

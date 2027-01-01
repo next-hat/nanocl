@@ -1,48 +1,9 @@
 ApiVersion: v0.20
 
-# This is the required component for nanocl ecosystem.
-# It is a deployment that will be parsed and used to spin up nanocl.
-# The settings may be dynamically updated when joining a cluster.
-# or when a new node is added to the cluster.
-
+# Nanocl system services. The daemon stores its database under state_dir.
 Namespace: system
 
 Cargoes:
-- Name: nstore
-  Containers:
-  - Name: nstore
-    # {% if supports_modern_cockroachdb_image %}
-    Image: docker.io/cockroachdb/cockroach:v25.4.13
-    # {% else %}
-    Image: docker.io/cockroachdb/cockroach:v23.1.30
-    # {% endif %}
-    Tty: true
-    Hostname: store.nanocl.internal
-    Entrypoint:
-    - /bin/sh
-    HostConfig:
-      Binds:
-      - ${{ state_dir }}/store:${{ state_dir }}/store
-    Env:
-    - STATE_DIR=${{ state_dir }}/store
-    Cmd:
-    - -c
-    - |
-      echo "starting cockroachdb"
-      if [ ! -f "$STATE_DIR/ca/ca.key" ]; then
-        echo "generating certs"
-        mkdir -p $STATE_DIR/ca $STATE_DIR/certs $STATE_DIR/data
-        cockroach cert create-ca --certs-dir=$STATE_DIR/certs --ca-key=$STATE_DIR/ca/ca.key
-        cockroach cert create-node 127.0.0.1 *.nanocl.internal --certs-dir=$STATE_DIR/certs --ca-key=$STATE_DIR/ca/ca.key
-        cockroach cert create-client root --certs-dir=$STATE_DIR/certs --ca-key=$STATE_DIR/ca/ca.key
-      fi
-
-      # Keep cert/key modes strict for CockroachDB and nanocld TLS checks.
-      chmod 600 $STATE_DIR/ca/*.key $STATE_DIR/certs/*.key 2>/dev/null || true
-      chmod 644 $STATE_DIR/certs/*.crt 2>/dev/null || true
-
-      cockroach start-single-node --listen-addr=:26257 --sql-addr=:26258 --certs-dir=$STATE_DIR/certs --store=$STATE_DIR/data
-
 - Name: ncproxy
   NetworkMode: host
   Containers:
@@ -124,8 +85,6 @@ Cargoes:
     - ${{ advertise_addr }}
     - --gid
     - "${{ gid }}"
-    - --store-addr
-    - postgresql://root:root@store.nanocl.internal:26258/defaultdb?sslmode=verify-full&sslcert=${{ state_dir }}/store/certs/client.root.crt&sslkey=${{ state_dir }}/store/certs/client.root.key&sslrootcert=${{ state_dir }}/store/certs/ca.crt&options=-c%20autocommit_before_ddl%3Doff
     Env:
     - NANOCL_GID=${{ gid }}
     HostConfig:

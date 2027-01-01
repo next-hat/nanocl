@@ -322,7 +322,7 @@ mod tests {
           name: name.into(),
           cargoes: 1,
           instances: 1,
-          created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+          created_at: chrono::DateTime::UNIX_EPOCH,
         }
       });
     let paths = namespace_backup_paths(&namespaces).unwrap();
@@ -346,7 +346,7 @@ mod tests {
       name: name.into(),
       cargoes: 0,
       instances: 0,
-      created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+      created_at: chrono::DateTime::UNIX_EPOCH,
     });
     let error = namespace_backup_paths(&namespaces).unwrap_err();
     assert_eq!(error.inner.kind(), std::io::ErrorKind::InvalidData);
@@ -520,7 +520,7 @@ mod export_tests {
         "msg": format!("later page failed for {collection} at offset {offset}"),
       }));
     }
-    let time = chrono::DateTime::UNIX_EPOCH.naive_utc();
+    let time = chrono::DateTime::UNIX_EPOCH;
     if collection == "namespaces" {
       let items: Vec<_> = namespace_names()
         .into_iter()

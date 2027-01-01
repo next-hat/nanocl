@@ -17,7 +17,7 @@ pub trait RepositoryCreate: super::RepositoryBase {
     diesel::query_builder::InsertStatement<
       Self::Table,
       <Self as diesel::Insertable<Self::Table>>::Values,
-    >: diesel::query_dsl::LoadQuery<'static, diesel::pg::PgConnection, Self>,
+    >: diesel::query_dsl::LoadQuery<'static, diesel::SqliteConnection, Self>,
   {
     let pool = pool.clone();
     let item = Self::from(item);
@@ -50,7 +50,7 @@ pub trait RepositoryCreate: super::RepositoryBase {
     diesel::query_builder::InsertStatement<
       Self::Table,
       <Self as diesel::Insertable<Self::Table>>::Values,
-    >: diesel::query_dsl::LoadQuery<'static, diesel::pg::PgConnection, Self>,
+    >: diesel::query_dsl::LoadQuery<'static, diesel::SqliteConnection, Self>,
   {
     let item = Self::try_from(item)?;
     Self::create_from(item, pool).await

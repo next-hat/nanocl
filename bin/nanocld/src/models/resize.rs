@@ -22,6 +22,6 @@ pub(crate) type CreationSpecs = HashMap<String, uuid::Uuid>;
 pub(crate) struct ResizeTarget {
   pub id: String,
   pub limits: ContainerLimits,
-  pub started_at: String,
+  pub started_at: chrono::DateTime<chrono::Utc>,
   pub update: bool,
 }

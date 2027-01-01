@@ -1904,8 +1904,8 @@ Jobs:
   ) -> Bytes {
     let event = serde_json::json!({
       "Key": "3e8f6eef-f03a-446d-9e7a-635728c3f565",
-      "CreatedAt": "2026-01-01T00:00:00",
-      "ExpiresAt": "2026-01-01T01:00:00",
+      "CreatedAt": "2026-01-01T00:00:00Z",
+      "ExpiresAt": "2026-01-01T01:00:00Z",
       "ReportingNode": "test",
       "ReportingController": "nanocl.io/core",
       "Kind": if failed { "error" } else { "normal" },

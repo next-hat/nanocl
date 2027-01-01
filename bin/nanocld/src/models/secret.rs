@@ -27,9 +27,9 @@ pub struct SecretDb {
   /// The key of the secret
   pub key: String,
   /// The creation date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// The last update date
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// The kind of secret
   pub kind: String,
   /// The secret cannot be updated
@@ -43,10 +43,11 @@ pub struct SecretDb {
 
 impl From<&SecretPartial> for SecretDb {
   fn from(secret: &SecretPartial) -> Self {
+    let now = chrono::Utc::now();
     Self {
       key: secret.name.clone(),
-      created_at: chrono::Utc::now().naive_utc(),
-      updated_at: chrono::Utc::now().naive_utc(),
+      created_at: now,
+      updated_at: now,
       kind: secret.kind.clone(),
       immutable: secret.immutable,
       data: secret.data.clone(),

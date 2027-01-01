@@ -369,7 +369,7 @@ mod tests {
     let incarnation_key = uuid::Uuid::from_u128(2);
     let spec_key = uuid::Uuid::from_u128(3);
     let operation_key = uuid::Uuid::from_u128(4);
-    let time = chrono::DateTime::UNIX_EPOCH.naive_utc();
+    let time = chrono::DateTime::UNIX_EPOCH;
     let fixture = Arc::new(HistoryFixture {
       requests: Mutex::new(Vec::new()),
       history: JobRunInspect {
@@ -632,7 +632,7 @@ mod tests {
   async fn job_remove_fences_inspected_run_and_propagates_conflict() {
     let incarnation_key = uuid::Uuid::from_u128(1);
     let run_key = uuid::Uuid::from_u128(2);
-    let time = chrono::DateTime::UNIX_EPOCH.naive_utc();
+    let time = chrono::DateTime::UNIX_EPOCH;
     let fixture = Arc::new(RemovalFixture {
       query: Mutex::new(None),
       job: JobInspect {

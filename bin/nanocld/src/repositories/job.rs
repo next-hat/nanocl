@@ -19,8 +19,9 @@ use nanocl_stubs::{
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
   models::{
-    ColumnType, JobDb, JobUpdateDb, ObjPsStatusDb, OperationTransactionError,
-    Pool, ProcessDb, ResourceIncarnationDb, SpecDb, SystemState,
+    ColumnType, DbUuid, JobDb, JobUpdateDb, ObjPsStatusDb,
+    OperationTransactionError, Pool, ProcessDb, ResourceIncarnationDb, SpecDb,
+    SystemState,
   },
   schema::{jobs, object_process_statuses, resource_incarnations, specs},
   utils,
@@ -69,7 +70,7 @@ impl RepositoryReadBy for JobDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = jobs::table
@@ -95,8 +96,11 @@ impl RepositoryReadBy for JobDb {
 impl RepositoryCountBy for JobDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = jobs::table
       .inner_join(specs::table)
       .inner_join(crate::schema::object_process_statuses::table)
@@ -170,7 +174,7 @@ impl JobDb {
   ) -> IoResult<Job> {
     use super::operation::{run_query_owned, transaction};
     Self::validate_partial(p)?;
-    let now = chrono::Utc::now().naive_utc();
+    let now = chrono::Utc::now();
     let identity = ResourceIncarnationDb {
       key: uuid::Uuid::new_v4(),
       resource_kind: "Job".into(),
@@ -208,19 +212,18 @@ impl JobDb {
     };
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
+        let result = job.try_to_spec(&spec, &status)?;
         diesel::insert_into(resource_incarnations::table)
-          .values(&identity)
+          .values(identity)
           .execute(conn)?;
         diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .execute(conn)?;
         diesel::insert_into(object_process_statuses::table)
           .values(&status)
           .execute(conn)?;
-        diesel::insert_into(jobs::table)
-          .values(&job)
-          .execute(conn)?;
-        Ok(job.try_to_spec(&spec, &status)?)
+        diesel::insert_into(jobs::table).values(job).execute(conn)?;
+        Ok(result)
       })
     })
     .await
@@ -240,17 +243,12 @@ impl JobDb {
     run_query_owned(pool, keepalive, move |conn| {
       transaction(conn, |conn| {
         let identity = lock_incarnation(conn, expected.incarnation_key)?;
-        let job = jobs::table
-          .find(&expected.spec.name)
-          .for_update()
-          .first::<JobDb>(conn)?;
+        let job = jobs::table.find(&expected.spec.name).first::<JobDb>(conn)?;
         let status = object_process_statuses::table
           .find(&job.status_key)
-          .for_update()
           .first::<ObjPsStatusDb>(conn)?;
         let spec = specs::table
-          .find(job.spec_key)
-          .for_update()
+          .find(DbUuid(job.spec_key))
           .first::<SpecDb>(conn)?;
         if identity.resource_kind != "Job"
           || identity.resource_key != expected.spec.name
@@ -273,8 +271,9 @@ impl JobDb {
         diesel::delete(jobs::table.find(&job.key)).execute(conn)?;
         diesel::delete(object_process_statuses::table.find(&job.status_key))
           .execute(conn)?;
-        diesel::delete(specs::table.find(job.spec_key)).execute(conn)?;
-        diesel::delete(resource_incarnations::table.find(identity.key))
+        diesel::delete(specs::table.find(DbUuid(job.spec_key)))
+          .execute(conn)?;
+        diesel::delete(resource_incarnations::table.find(DbUuid(identity.key)))
           .execute(conn)?;
         Ok(())
       })
@@ -316,7 +315,7 @@ impl JobDb {
     let name = name.to_owned();
     super::operation::run_query_owned(pool, (), move |conn| {
       let spec = specs::table
-        .find(key)
+        .find(DbUuid(key))
         .filter(specs::kind_name.eq("Job"))
         .filter(specs::kind_key.eq(name))
         .first::<SpecDb>(conn)
@@ -346,7 +345,7 @@ impl JobDb {
     run_query_owned(pool, (), move |conn| {
       use crate::schema::{job_run_steps, processes};
       let ids = job_run_steps::table
-        .filter(job_run_steps::run_key.eq(run))
+        .filter(job_run_steps::run_key.eq(DbUuid(run)))
         .select(job_run_steps::container_id)
         .load::<Option<String>>(conn)
         .map_err(crate::models::OperationTransactionError::from)?
@@ -516,11 +515,11 @@ mod tests {
             .count()
             .get_result::<i64>(conn)?,
           specs::table
-            .find(removed.spec_key)
+            .find(DbUuid(removed.spec_key))
             .count()
             .get_result::<i64>(conn)?,
           resource_incarnations::table
-            .find(removed.incarnation_key)
+            .find(DbUuid(removed.incarnation_key))
             .count()
             .get_result::<i64>(conn)?,
         ))
@@ -567,11 +566,9 @@ mod tests {
         diesel::delete(object_process_statuses::table.find(&deleted.spec.name))
           .execute(conn)?;
         diesel::update(
-          resource_incarnations::table.find(deleted.incarnation_key),
+          resource_incarnations::table.find(DbUuid(deleted.incarnation_key)),
         )
-        .set(
-          resource_incarnations::deleted_at.eq(chrono::Utc::now().naive_utc()),
-        )
+        .set(resource_incarnations::deleted_at.eq(chrono::Utc::now()))
         .execute(conn)?;
         Ok(())
       })
@@ -629,9 +626,10 @@ mod tests {
     assert_eq!(history[0].key, previous.spec_key);
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
-        diesel::delete(specs::table.find(previous.spec_key)).execute(conn)?;
+        diesel::delete(specs::table.find(DbUuid(previous.spec_key)))
+          .execute(conn)?;
         diesel::delete(
-          resource_incarnations::table.find(previous.incarnation_key),
+          resource_incarnations::table.find(DbUuid(previous.incarnation_key)),
         )
         .execute(conn)?;
         Ok(())

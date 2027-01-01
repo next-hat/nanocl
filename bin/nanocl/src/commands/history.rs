@@ -182,7 +182,7 @@ mod tests {
     SpecHistoryRow {
       id: item.key.to_string(),
       version: item.version,
-      created_at: "2026-10-27 12:00:00".into(),
+      created_at: "2026-10-27T12:00:00Z".parse().unwrap(),
     }
   }
 
@@ -257,7 +257,7 @@ mod tests {
       key: opts.id.unwrap(),
       job_key: "backup".into(),
       version: "v0.19".into(),
-      created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+      created_at: chrono::DateTime::UNIX_EPOCH,
       name: "backup".into(),
       metadata: Some(serde_json::json!({"nested": {"value": null}})),
       ..Default::default()
@@ -352,7 +352,7 @@ mod tests {
         .map(|index| ResourceSpec {
           key: Uuid::from_u128(index),
           version: "v1".into(),
-          created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+          created_at: chrono::DateTime::UNIX_EPOCH,
           resource_key: "web-route".into(),
           data: serde_json::json!({"Revision": index}),
           metadata: Some(serde_json::json!({"Owner": "routing"})),

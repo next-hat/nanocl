@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.20.0] - unreleased
 
+### Breaking
+
+- Install the daemon with embedded SQLite. Export Statefiles and back up
+  workload data before recreating an installation with a fresh state directory.
+- Use UTC timestamps throughout the client. Wide tables show local time
+  using the offset at the displayed instant.
+
 ### Changed
 
 - Use the Nanocl 0.20 client.

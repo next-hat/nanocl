@@ -84,11 +84,12 @@ pub(crate) struct NetworkMetric<'a> {
 #[diesel(table_name = metrics)]
 pub struct MetricDb {
   /// The key of the metric in the database `UUID`
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub key: Uuid,
   /// When the metric was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the metric will expire
-  pub expires_at: chrono::NaiveDateTime,
+  pub expires_at: chrono::DateTime<chrono::Utc>,
   /// The node who saved the metric
   pub node_name: String,
   /// The kind of the metric
@@ -126,11 +127,11 @@ impl MetricNodePartial {
 
 impl From<&MetricNodePartial> for MetricDb {
   fn from(p: &MetricNodePartial) -> Self {
+    let now = chrono::Utc::now();
     MetricDb {
       key: Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
-      expires_at: chrono::Utc::now().naive_utc()
-        + chrono::Duration::try_days(30).unwrap(),
+      created_at: now,
+      expires_at: now + chrono::Duration::days(30),
       node_name: p.node_name.clone(),
       kind: p.kind.clone(),
       data: p.data.clone(),
@@ -139,11 +140,15 @@ impl From<&MetricNodePartial> for MetricDb {
   }
 }
 
-/// Result of the query to find the best node to run workload
-#[derive(Debug, Selectable, Queryable, QueryableByName)]
-#[diesel(table_name = crate::schema::metrics)]
-pub struct MetricNodeDb {
+/// Most recent sample and placement labels for one registered node.
+#[derive(diesel::QueryableByName)]
+pub(crate) struct MetricNodeDb {
+  #[diesel(sql_type = diesel::sql_types::Text)]
   pub node_name: String,
+  #[diesel(sql_type = diesel::sql_types::Jsonb)]
+  pub data: serde_json::Value,
+  #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
+  pub metadata: Option<serde_json::Value>,
 }
 
 /// Weights used by the balanced node selection strategy

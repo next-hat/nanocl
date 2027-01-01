@@ -208,7 +208,7 @@ async fn run(
     .map_err(partial_failure)?;
   if changed {
     spec.key = uuid::Uuid::new_v4();
-    spec.created_at = chrono::Utc::now().naive_utc();
+    spec.created_at = chrono::Utc::now();
     spec.data = data;
     op.spec_key = spec.key;
   }
