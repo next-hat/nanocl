@@ -21,14 +21,15 @@ info:
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0
-  version: v0.16.0
+  version: v0.17.0
 servers:
 - url: /{Version}
   variables:
     Version:
-      default: v0.16
+      default: v0.17
       description: API version
       enum:
+      - v0.17
       - v0.13
 paths:
   /health:
