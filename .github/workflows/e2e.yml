@@ -74,7 +74,7 @@ jobs:
       # Build nightly image and install nanocl
       - name: Prepare CI
         run: |
-          ./tests/e2e_prepare_ci.sh
+          bash scripts/with_ci_proxy.sh ./tests/e2e_prepare_ci.sh
       # Run E2E tests
       - name: E2E
         env:
