@@ -233,7 +233,6 @@ if [ "$dns_ready" -ne 1 ]; then
 fi
 
 # Capacity placement requires a persisted sample, not only listening sockets.
-# metrsd publishes periodically and does not replay a sample on subscription.
 metrics_ready=0
 metrics_since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 metrics_filter="$(printf '{"where":{"kind":{"eq":"nanocl.io/metrs"},"node_name":{"eq":"%s"},"created_at":{"ge":"%s"}}}' "$(hostname)" "$metrics_since")"
@@ -254,8 +253,8 @@ while [ "$p" -lt 60 ]; do
   if [ $((p % 10)) -eq 0 ]; then
     echo "readiness: waiting for a fresh local capacity metric"
   fi
-  if ! system_app_id nmetrics >/dev/null; then
-    echo "system.nmetrics application container exited unexpectedly" >&2
+  if ! system_app_id ndaemon >/dev/null; then
+    echo "system.ndaemon application container exited unexpectedly" >&2
     exit 1
   fi
   p=$((p + 1))

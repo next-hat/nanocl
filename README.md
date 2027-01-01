@@ -124,12 +124,13 @@ The `nanocl` CLI sends requests to `nanocld`, which manages workloads through Do
 
 ![Nanocl single-node architecture: CLI and Statefile, orchestration daemon, state store, metrics, Docker workloads, and networking controllers](./doc/architecture_diagram.png)
 
+The diagram shows v0.19. In v0.20, `nanocld` collects CPU, memory, swap, disk, and network metrics directly every 10 seconds.
+
 | Component | Role |
 | --- | --- |
 | `nanocl` | CLI for deploying and managing workloads |
-| `nanocld` (`ndaemon`) | REST API and orchestration daemon |
+| `nanocld` (`ndaemon`) | REST API, orchestration, and node metrics |
 | `nstore` | Persistent cluster state in CockroachDB |
-| `nmetrics` | Resource usage collection |
 | `ncproxy` | Proxy controller with an embedded NGINX data plane |
 | `ncdns` | DNS controller with an embedded dnsmasq data plane |
 
