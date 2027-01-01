@@ -868,7 +868,7 @@ async fn refresh_slot_observations(
     let inspected = inspect_process(&slot.process.key, state).await?;
     let data = serde_json::to_value(&inspected)
       .map_err(|error| error.map_err_context(|| "ObserveCargoProcess"))?;
-    let updated_at = chrono::Utc::now().naive_utc();
+    let updated_at = chrono::Utc::now();
     ProcessDb::update_owned(
       &slot.process.key,
       ProcessUpdateDb {
@@ -1583,7 +1583,7 @@ async fn rename_old_slots(
         &slot.process.key,
         ProcessUpdateDb {
           name: Some(slot.process.name.clone()),
-          updated_at: Some(chrono::Utc::now().naive_utc()),
+          updated_at: Some(chrono::Utc::now()),
           ..Default::default()
         },
         Some(state.operation.owner()),
@@ -1612,7 +1612,7 @@ async fn rename_old_slots(
       &slot.process.key,
       ProcessUpdateDb {
         name: Some(name.clone()),
-        updated_at: Some(chrono::Utc::now().naive_utc()),
+        updated_at: Some(chrono::Utc::now()),
         ..Default::default()
       },
       Some(state.operation.owner()),
@@ -1663,7 +1663,7 @@ async fn set_candidate_marker(
       &slot.process.key,
       ProcessUpdateDb {
         name: Some(name),
-        updated_at: Some(chrono::Utc::now().naive_utc()),
+        updated_at: Some(chrono::Utc::now()),
         ..Default::default()
       },
       Some(state.operation.owner()),
@@ -2298,7 +2298,7 @@ async fn snapshot_prepared_candidate_readiness(
     }
     let data = serde_json::to_value(&inspected)
       .map_err(|error| error.map_err_context(|| "ObserveCargoProcess"))?;
-    let updated_at = chrono::Utc::now().naive_utc();
+    let updated_at = chrono::Utc::now();
     ProcessDb::update_owned(
       &slot.process.key,
       ProcessUpdateDb {
@@ -3004,8 +3004,8 @@ mod tests {
     });
     Process {
       key: uuid::Uuid::new_v4().to_string(),
-      created_at: chrono::Utc::now().naive_utc(),
-      updated_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
+      updated_at: chrono::Utc::now(),
       name: process_name.to_owned(),
       kind: ProcessKind::Cargo,
       node_name: "node-a".to_owned(),

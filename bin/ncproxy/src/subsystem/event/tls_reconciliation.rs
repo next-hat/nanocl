@@ -112,7 +112,7 @@ impl Fixture {
       vm.spec.vm_key = format!("global.{name}");
       vm.instances.push(serde_json::from_value(json!({
         "Key": name, "Name": name, "Kind": "vm", "KindKey": vm.spec.vm_key,
-        "NodeName": node, "CreatedAt": "2026-01-01T00:00:00", "UpdatedAt": "2026-01-01T00:00:00",
+        "NodeName": node, "CreatedAt": "2026-01-01T00:00:00Z", "UpdatedAt": "2026-01-01T00:00:00Z",
         "Data": {"State": {"Status": "running"}, "HostConfig": {"NetworkMode": "host"}}
       })).unwrap());
       fixture.reply(path, StatusCode::OK, json!(vm));
@@ -196,7 +196,7 @@ impl Fixture {
 fn tls_secret(name: &str, data: &Value) -> Value {
   json!({
     "Name": name, "Kind": "nanocl.io/tls", "Immutable": false,
-    "CreatedAt": "2026-01-01T00:00:00", "UpdatedAt": "2026-01-01T00:00:00", "Data": data
+    "CreatedAt": "2026-01-01T00:00:00Z", "UpdatedAt": "2026-01-01T00:00:00Z", "Data": data
   })
 }
 
@@ -210,8 +210,8 @@ fn declaration(ssl: Option<&str>) -> ResourceProxyRule {
 
 fn event(action: NativeEventAction, key: &str) -> Event {
   serde_json::from_value(json!({
-    "Key": "00000000-0000-0000-0000-000000000000", "CreatedAt": "2026-01-01T00:00:00",
-    "ExpiresAt": "2026-01-01T00:00:00", "ReportingNode": "node", "ReportingController": "nanocl.io/core",
+    "Key": "00000000-0000-0000-0000-000000000000", "CreatedAt": "2026-01-01T00:00:00Z",
+    "ExpiresAt": "2026-01-01T00:00:00Z", "ReportingNode": "node", "ReportingController": "nanocl.io/core",
     "Kind": "normal", "Action": action.to_string(), "Reason": action.to_string(),
     "Actor": {"Kind": EventActorKind::Secret, "Key": key}
   })).unwrap()

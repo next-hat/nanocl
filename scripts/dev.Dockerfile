@@ -20,8 +20,6 @@ RUN apk add --update \
   dnsmasq \
   git \
   libgcc \
-  libpq \
-  libpq-dev \
   musl-dev \
   nginx \
   nginx-mod-http-headers-more \

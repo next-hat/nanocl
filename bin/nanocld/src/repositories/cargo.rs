@@ -17,7 +17,7 @@ use nanocl_stubs::{
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
   models::{
-    CargoDb, CargoUpdateDb, ColumnType, NamespaceDb, ObjPsStatusDb,
+    CargoDb, CargoUpdateDb, ColumnType, DbUuid, NamespaceDb, ObjPsStatusDb,
     OperationTransactionError, Pool, ProcessDb, ResourceIncarnationDb, SpecDb,
     SystemState,
   },
@@ -86,7 +86,7 @@ impl RepositoryReadBy for CargoDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   >
   where
@@ -113,8 +113,11 @@ impl RepositoryReadBy for CargoDb {
 impl RepositoryCountBy for CargoDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = cargoes::table
       .inner_join(crate::schema::specs::table)
       .inner_join(crate::schema::object_process_statuses::table)
@@ -208,7 +211,7 @@ impl CargoDb {
       key: uuid::Uuid::new_v4(),
       resource_kind: "Cargo".into(),
       resource_key: key.into(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       deleted_at: None,
       current_operation_key: None,
     };
@@ -239,11 +242,11 @@ impl CargoDb {
           ));
         }
         diesel::insert_into(resource_incarnations::table)
-          .values(&identity)
+          .values(identity)
           .execute(conn)
           .map_err(map_create_error)?;
         let spec = diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .get_result::<SpecDb>(conn)
           .map_err(map_create_error)?;
         let status = diesel::insert_into(object_process_statuses::table)
@@ -251,7 +254,7 @@ impl CargoDb {
           .get_result::<ObjPsStatusDb>(conn)
           .map_err(map_create_error)?;
         let cargo = diesel::insert_into(cargoes::table)
-          .values(&cargo)
+          .values(cargo)
           .get_result::<CargoDb>(conn)
           .map_err(map_create_error)?;
         Ok(Self::transform((cargo, spec, status))?)
@@ -277,7 +280,7 @@ impl CargoDb {
       specs::table
         .filter(specs::kind_name.eq("Cargo"))
         .filter(specs::kind_key.eq(&cargo.key))
-        .filter(specs::incarnation_key.eq(cargo.incarnation_key))
+        .filter(specs::incarnation_key.eq(DbUuid(cargo.incarnation_key)))
         .order((specs::created_at.desc(), specs::key.desc()))
         .load::<SpecDb>(conn)
         .map_err(OperationTransactionError::from)?
@@ -297,7 +300,7 @@ impl CargoDb {
     super::operation::run_query_owned(pool, (), move |conn| {
       use crate::{models::OperationTransactionError, schema::specs};
       let stored = specs::table
-        .find(revision)
+        .find(DbUuid(revision))
         .first::<SpecDb>(conn)
         .optional()
         .map_err(OperationTransactionError::from)?
@@ -340,13 +343,10 @@ impl CargoDb {
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
         let identity = lock_incarnation(conn, expected.incarnation_key)?;
-        let cargo = cargoes::table
-          .find(&expected.key)
-          .for_update()
-          .first::<CargoDb>(conn)?;
+        let cargo =
+          cargoes::table.find(&expected.key).first::<CargoDb>(conn)?;
         let status = object_process_statuses::table
           .find(&cargo.status_key)
-          .for_update()
           .first::<ObjPsStatusDb>(conn)?;
         if identity.deleted_at.is_some()
           || identity.resource_kind != "Cargo"
@@ -361,10 +361,13 @@ impl CargoDb {
           ));
         }
         let spec = diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .get_result::<SpecDb>(conn)?;
         let cargo = diesel::update(cargoes::table.find(&cargo.key))
-          .set((cargoes::spec_key.eq(spec.key), cargoes::name.eq(&name)))
+          .set((
+            cargoes::spec_key.eq(DbUuid(spec.key)),
+            cargoes::name.eq(&name),
+          ))
           .get_result::<CargoDb>(conn)?;
         Ok(Self::transform((cargo, spec, status))?)
       })
@@ -506,7 +509,6 @@ impl CargoDb {
         let identity = lock_incarnation(conn, expected.incarnation_key)?;
         let Some(cargo) = cargoes::table
           .find(&expected.key)
-          .for_update()
           .first::<CargoDb>(conn)
           .optional()?
         else {
@@ -517,8 +519,7 @@ impl CargoDb {
         }
         if let Some(key) = identity.current_operation_key
           && operations::table
-            .find(key)
-            .for_update()
+            .find(DbUuid(key))
             .first::<crate::models::OperationDb>(conn)?
             .outcome
             .is_none()
@@ -530,11 +531,8 @@ impl CargoDb {
         diesel::delete(cargoes::table.find(&cargo.key)).execute(conn)?;
         diesel::delete(object_process_statuses::table.find(&cargo.status_key))
           .execute(conn)?;
-        diesel::update(resource_incarnations::table.find(identity.key))
-          .set(
-            resource_incarnations::deleted_at
-              .eq(chrono::Utc::now().naive_utc()),
-          )
+        diesel::update(resource_incarnations::table.find(DbUuid(identity.key)))
+          .set(resource_incarnations::deleted_at.eq(chrono::Utc::now()))
           .execute(conn)?;
         Ok(())
       })
@@ -560,9 +558,9 @@ mod tests {
   }
 
   #[test]
-  fn cargo_creation_preserves_database_errors_for_transaction_retry() {
+  fn cargo_creation_preserves_database_constraint_errors() {
     for kind in [
-      diesel::result::DatabaseErrorKind::SerializationFailure,
+      diesel::result::DatabaseErrorKind::CheckViolation,
       diesel::result::DatabaseErrorKind::ForeignKeyViolation,
     ] {
       let error = map_create_error(diesel::result::Error::DatabaseError(

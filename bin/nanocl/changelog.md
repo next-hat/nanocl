@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.20.0] - unreleased
 
+### Breaking
+
+- `nanocl install` now installs a daemon with embedded SQLite and omits the
+  `nstore` container. Before upgrading, export Statefiles with your current
+  CLI and back up workload data separately. Install 0.20 with a fresh state
+  directory and reapply your Statefiles.
+- Use the 0.20 CLI with `nanocld` 0.20. The client now expects timestamps
+  with a UTC offset. Log bounds still accept signed Unix seconds.
+
 ### Changed
 
-- Use the Nanocl 0.20 client.
+- Wide tables use the local time zone offset at the displayed instant,
+  including past daylight saving transitions.
 - Install the daemon with built-in node metrics and omit the separate metrics container.
 
 ## [0.19.0] - 2026-12-31

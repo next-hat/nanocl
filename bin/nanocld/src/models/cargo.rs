@@ -17,16 +17,18 @@ pub struct CargoDb {
   /// The key of the cargo generated with `namespace_name` and `name`
   pub key: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// The name of the cargo
   pub name: String,
   /// The spec key reference
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: uuid::Uuid,
   /// The status key reference
   pub status_key: String,
   /// The namespace name
   pub namespace_name: String,
   /// Immutable identity retained after this live definition is deleted.
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub incarnation_key: uuid::Uuid,
 }
 
@@ -83,7 +85,7 @@ pub(crate) struct CargoReadinessVersion {
   pub incarnation: uuid::Uuid,
   pub spec: uuid::Uuid,
   pub operation: Option<uuid::Uuid>,
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// An unreadable row must not discard a batch or let a new, unverified
@@ -150,6 +152,7 @@ pub struct CargoUpdateDb {
   /// The namespace name
   pub namespace_name: Option<String>,
   /// The spec key reference
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: Option<uuid::Uuid>,
 }
 

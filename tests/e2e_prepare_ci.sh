@@ -97,15 +97,6 @@ fi
 
 nanocl install -t installer.yml
 
-if [ -d /var/lib/nanocl/store/certs ]; then
-  sudo find /var/lib/nanocl/store/certs -type f -name '*.key' -exec chmod 600 {} \; || true
-  sudo find /var/lib/nanocl/store/certs -type f -name '*.crt' -exec chmod 644 {} \; || true
-fi
-
-if [ -d /var/lib/nanocl/store/ca ]; then
-  sudo find /var/lib/nanocl/store/ca -type f -name '*.key' -exec chmod 600 {} \; || true
-fi
-
 daemon_ready=0
 i=0
 while [ "$i" -lt 240 ]; do

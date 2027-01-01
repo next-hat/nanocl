@@ -7,9 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.17.0] - unreleased
 
-### Changed
+### Breaking
 
-- Use the Nanocl 0.20 client.
+- Run `ncproxy` with `nanocld` 0.20. The 0.20 client requires timestamps with
+  a UTC offset when reading events, resources and workload status.
 
 ## [0.16.0] - 2026-12-31
 

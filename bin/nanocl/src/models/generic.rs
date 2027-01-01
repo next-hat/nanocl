@@ -44,18 +44,46 @@ fn unsupported_list_filter(_: &str) -> Result<String, String> {
   Err("--filters is not supported; use dedicated command filter options where available".into())
 }
 
+/// Keep times in UTC until rendering, then apply the local offset at that instant.
+pub(super) fn display_datetime(time: &chrono::DateTime<chrono::Utc>) -> String {
+  time
+    .with_timezone(&chrono::Local)
+    .format("%Y-%m-%d %H:%M:%S")
+    .to_string()
+}
+
+pub(super) fn display_optional_datetime(
+  time: &Option<chrono::DateTime<chrono::Utc>>,
+  missing: &str,
+) -> String {
+  time
+    .as_ref()
+    .map(display_datetime)
+    .unwrap_or_else(|| missing.to_owned())
+}
+
+pub(super) fn parse_log_time(
+  value: &str,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+  value
+    .parse::<i64>()
+    .ok()
+    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+    .ok_or_else(|| {
+      "expected a Unix timestamp in seconds within the supported date range"
+        .to_owned()
+    })
+}
+
 /// Format a creation timestamp using the compact units shared by list commands.
-pub(super) fn format_age<Tz: chrono::TimeZone>(
-  created_at: Option<&chrono::DateTime<Tz>>,
+pub(super) fn format_age(
+  created_at: Option<&chrono::DateTime<chrono::Utc>>,
   now: chrono::DateTime<chrono::Utc>,
 ) -> String {
   let Some(created_at) = created_at else {
     return "<unknown>".to_owned();
   };
-  let seconds = now
-    .signed_duration_since(created_at.clone())
-    .num_seconds()
-    .max(0);
+  let seconds = now.signed_duration_since(*created_at).num_seconds().max(0);
   match seconds {
     0..60 => format!("{seconds}s"),
     60..3600 => format!("{}m", seconds / 60),
@@ -161,6 +189,32 @@ mod tests {
     MetricCommand, NamespaceCommand, NodeCommand, ResourceCommand,
     SecretCommand, VmCommand,
   };
+
+  #[test]
+  fn log_boundaries_are_utc_instants_in_signed_unix_seconds() {
+    let args = super::super::LogsOpts::try_parse_from([
+      "logs",
+      "-s",
+      "-1",
+      "-u",
+      "2147483648",
+      "process",
+    ])
+    .unwrap();
+    assert_eq!(
+      args.since.unwrap().to_rfc3339(),
+      "1969-12-31T23:59:59+00:00"
+    );
+    assert_eq!(args.until.unwrap().timestamp(), 2147483648);
+    for invalid in ["9223372036854775807", "tomorrow"] {
+      assert!(
+        super::super::LogsOpts::try_parse_from([
+          "logs", "-s", invalid, "process"
+        ])
+        .is_err()
+      );
+    }
+  }
 
   fn history_options(cli: Cli) -> GenericHistoryOpts {
     match cli.command {

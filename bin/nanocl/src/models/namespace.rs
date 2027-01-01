@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
@@ -55,8 +54,8 @@ pub struct NamespaceRow {
   pub cargoes: usize,
   /// Number of instances
   pub instances: usize,
-  #[tabled(rename = "CREATED AT")]
-  pub created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub created_at: chrono::DateTime<chrono::Utc>,
   #[tabled(skip)]
   pub age: String,
 }
@@ -85,20 +84,12 @@ impl From<NamespaceRow> for NamespaceCompactRow {
 /// Convert a NamespaceSummary to a NamespaceRow
 impl From<NamespaceSummary> for NamespaceRow {
   fn from(item: NamespaceSummary) -> Self {
-    let age =
-      super::format_age(Some(&item.created_at.and_utc()), chrono::Utc::now());
-    let binding = chrono::Local::now();
-    let tz = binding.offset();
-    // Convert the created_at and updated_at to the current timezone
-    let created_at = tz
-      .timestamp_opt(item.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
+    let age = super::format_age(Some(&item.created_at), chrono::Utc::now());
     Self {
       name: item.name,
       cargoes: item.cargoes,
       instances: item.instances,
-      created_at: created_at.to_string(),
+      created_at: item.created_at,
       age,
     }
   }
@@ -111,8 +102,7 @@ mod tests {
 
   #[test]
   fn namespace_list_compact_wide_and_quiet() {
-    let created_at =
-      (chrono::Utc::now() - chrono::Duration::days(3)).naive_utc();
+    let created_at = chrono::Utc::now() - chrono::Duration::days(3);
     let fixture = || NamespaceSummary {
       name: "production".to_owned(),
       cargoes: 7,
@@ -121,7 +111,7 @@ mod tests {
     };
     let row = NamespaceRow::from(fixture());
     assert_eq!(row.age, "3d");
-    let exact_created_at = row.created_at.clone();
+    let exact_created_at = super::super::display_datetime(&row.created_at);
     let mut opts =
       GenericListOpts::<super::super::GenericDefaultOpts>::default();
     let compact = NamespaceArg::render_list(&opts, vec![row]);

@@ -20,14 +20,16 @@ pub struct VmDb {
   /// The name of the vm
   pub name: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// The namespace name reference
   pub namespace_name: String,
   /// The status key
   pub status_key: String,
   /// The spec key reference
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: uuid::Uuid,
   /// Immutable identity retained after this live definition is deleted.
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub incarnation_key: uuid::Uuid,
 }
 
@@ -58,6 +60,7 @@ pub struct VmUpdateDb {
   /// The name of the vm
   pub name: Option<String>,
   /// The spec key reference
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: Option<uuid::Uuid>,
 }
 
@@ -127,12 +130,12 @@ pub(crate) struct VmObservationTarget {
 pub(crate) enum VmRuntimeIdentity {
   Present {
     id: String,
-    started_at: String,
+    started_at: chrono::DateTime<chrono::Utc>,
   },
   Absent(
     std::collections::HashMap<
       String,
-      (chrono::NaiveDateTime, chrono::NaiveDateTime),
+      (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
     >,
   ),
 }

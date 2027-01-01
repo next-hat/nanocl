@@ -50,9 +50,9 @@ pub struct Secret {
   /// The name of the secret
   pub name: String,
   /// The creation date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// The last update date
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// The kind of secret
   pub kind: String,
   /// The secret cannot be updated

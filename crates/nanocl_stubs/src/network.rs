@@ -24,9 +24,9 @@ pub struct Network {
   /// Stable key in the form `{node_name}.{network_name}`.
   pub key: String,
   /// When this network was first recorded.
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the Docker inspection snapshot was last refreshed.
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// Docker network name.
   pub name: String,
   /// Node whose Docker daemon owns this network.

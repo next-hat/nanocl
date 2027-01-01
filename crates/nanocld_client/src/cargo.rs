@@ -413,7 +413,7 @@ mod tests {
     );
     fields.insert("CargoKey".to_owned(), json!("global.client-wire"));
     fields.insert("Version".to_owned(), json!("v0.18.0"));
-    fields.insert("CreatedAt".to_owned(), json!("1970-01-01T00:00:00"));
+    fields.insert("CreatedAt".to_owned(), json!("1970-01-01T00:00:00Z"));
     spec
   }
 
@@ -426,9 +426,9 @@ mod tests {
     recorder.record("POST", body.clone());
     web::HttpResponse::Created().json(&json!({
       "NamespaceName": "global",
-      "CreatedAt": "1970-01-01T00:00:00",
+      "CreatedAt": "1970-01-01T00:00:00Z",
       "Status": {
-        "UpdatedAt": "1970-01-01T00:00:00",
+        "UpdatedAt": "1970-01-01T00:00:00Z",
         "Wanted": "create",
         "PrevWanted": "create",
         "Actual": "create",

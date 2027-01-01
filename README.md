@@ -120,19 +120,20 @@ Browse [all examples](./examples), the [CLI reference][cli_reference], or the [d
 
 ## How it works
 
-The `nanocl` CLI sends requests to `nanocld`, which manages workloads through Docker and stores their configuration in `nstore`. Networking controllers provide proxy and DNS configuration.
+The `nanocl` CLI sends requests to `nanocld`, which manages workloads through Docker and stores their configuration in a local SQLite database. Networking controllers provide proxy and DNS configuration.
 
 ![Nanocl single-node architecture: CLI and Statefile, orchestration daemon, state store, metrics, Docker workloads, and networking controllers](./doc/architecture_diagram.png)
 
-The diagram shows v0.19. In v0.20, `nanocld` collects CPU, memory, swap, disk, and network metrics directly every 10 seconds.
+The diagram shows v0.19. In v0.20, `nanocld` embeds SQLite and collects CPU, memory, swap, disk, and network metrics directly every 10 seconds.
 
 | Component | Role |
 | --- | --- |
 | `nanocl` | CLI for deploying and managing workloads |
-| `nanocld` (`ndaemon`) | REST API, orchestration, and node metrics |
-| `nstore` | Persistent cluster state in CockroachDB |
+| `nanocld` (`ndaemon`) | REST API, orchestration, local storage, and node metrics |
 | `ncproxy` | Proxy controller with an embedded NGINX data plane |
 | `ncdns` | DNS controller with an embedded dnsmasq data plane |
+
+**Storage in v0.20** requires a fresh state directory on a local filesystem. Each daemon owns its database at `<state-dir>/store/nanocl.sqlite3`. There is no shared database across nodes or automatic upgrade from v0.19. Export your configuration before upgrading and reapply your Statefiles on the new installation. Back up workload data separately.
 
 ## Project status
 

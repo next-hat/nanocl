@@ -9,9 +9,10 @@ use crate::schema::specs;
 #[diesel(primary_key(key))]
 pub struct SpecDb {
   /// The related resource kind reference
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub key: uuid::Uuid,
   /// When the resource kind version have been created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Kind of kind key
   pub kind_name: String,
   /// Relation to the kind object
@@ -23,5 +24,6 @@ pub struct SpecDb {
   /// Metadata (user defined) of the resource kind version
   pub metadata: Option<serde_json::Value>,
   /// Consumer incarnation when adopted by shared operation bookkeeping.
+  #[diesel(serialize_as = crate::models::OptionalUuid)]
   pub incarnation_key: Option<uuid::Uuid>,
 }

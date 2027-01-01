@@ -65,7 +65,6 @@ To build and run `Nanocl` you will need these dependencies
 
 * gcc
 * make
-* libpq-dev
 * openssl-dev
 
 ### Ubuntu
@@ -120,10 +119,7 @@ Then spin up `Nanocl` services using `docker compose`.
 docker compose up
 ```
 
-This will start the following services:
-
-- `nstore` - Nanocl Store
-- `ndaemon` - Nanocl Daemon with built-in node metrics
+This starts the daemon with built-in node metrics and bundled SQLite. Use a fresh local state directory. The default development database is `~/.nanocl_dev/state/store/nanocl.sqlite3`.
 
 If you need to work with the proxy or the dns, you can start them with:
 
@@ -155,7 +151,7 @@ Once started, a swagger should be available on [http://localhost:8585/explorer](
 </div>
 
 To build just the CLI, run `cargo build --locked -p nanocl` from the repository root.
-Selecting the package keeps the daemon’s Diesel and PostgreSQL features out of the build.
+Selecting the package keeps the daemon’s Diesel and SQLite features out of the build.
 Add `--features man-pages` to generate the manuals under `bin/nanocl/target/man`.
 The packaging and documentation scripts use their own temporary output directories.
 
@@ -178,14 +174,7 @@ To run tests, make sure all `Nanocl` services are running with `docker compose u
 You also need theses entries in your `/etc/hosts`
 
 ```
-127.0.0.1 store.nanocl.internal
 127.0.0.1 nanocl.internal
-```
-
-Then you need to chown the state directory to be able to read SSL/TLS certificate to connect to the database
-
-```sh
-sudo chown $USER:$USER -R ~/.nanocl_dev
 ```
 
 - Run all tests

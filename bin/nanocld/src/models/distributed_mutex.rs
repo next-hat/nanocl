@@ -6,6 +6,7 @@ use crate::schema::distributed_mutexes;
 #[diesel(primary_key(key))]
 #[diesel(table_name = distributed_mutexes)]
 pub struct DistributedMutexDb {
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub key: uuid::Uuid,
   pub action: String,
   pub resource_kind: String,
@@ -27,6 +28,7 @@ pub struct DistributedMutexPartial {
 
 impl From<DistributedMutexPartial> for DistributedMutexDb {
   fn from(value: DistributedMutexPartial) -> Self {
+    let now = chrono::Utc::now();
     Self {
       key: uuid::Uuid::new_v4(),
       action: value.action,
@@ -34,8 +36,8 @@ impl From<DistributedMutexPartial> for DistributedMutexDb {
       resource_key: value.resource_key,
       node_key: value.node_key,
       acquired_by: value.acquired_by,
-      acquired_at: chrono::Utc::now(),
-      expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+      acquired_at: now,
+      expires_at: now + chrono::Duration::minutes(5),
     }
   }
 }

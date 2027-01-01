@@ -248,8 +248,8 @@ Entries:
     let mut network: super::Network =
       serde_json::from_value(serde_json::json!({
         "Key": "node.private",
-        "CreatedAt": "2026-01-01T00:00:00",
-        "UpdatedAt": "2026-01-01T00:00:00",
+        "CreatedAt": "2026-01-01T00:00:00Z",
+        "UpdatedAt": "2026-01-01T00:00:00Z",
         "Name": "private",
         "NodeName": "node",
         "Data": {}

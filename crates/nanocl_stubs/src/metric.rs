@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -12,9 +12,9 @@ pub struct Metric {
   /// The key of the metric in the database `UUID`
   pub key: uuid::Uuid,
   /// When the metric was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the metric will expire
-  pub expires_at: chrono::NaiveDateTime,
+  pub expires_at: chrono::DateTime<chrono::Utc>,
   /// The node where the metric come from
   pub node_name: String,
   /// The kind of the metric
@@ -102,7 +102,7 @@ where
 #[cfg_attr(feature = "serde", serde(rename_all(serialize = "PascalCase")))]
 pub struct HttpMetric {
   /// The date gmt of the metric
-  pub date_gmt: DateTime<FixedOffset>,
+  pub date_gmt: DateTime<Utc>,
   /// The target uri of the request
   pub uri: String,
   /// The target host of the request
@@ -226,7 +226,7 @@ pub struct HttpMetric {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all(serialize = "PascalCase")))]
 pub struct StreamMetric {
-  pub date_gmt: DateTime<FixedOffset>,
+  pub date_gmt: DateTime<Utc>,
   pub remote_addr: String,
   pub upstream_addr: String,
   #[cfg_attr(

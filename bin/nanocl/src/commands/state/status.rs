@@ -7,7 +7,7 @@ use std::{
 };
 
 use bollard_next::models::{ContainerState, HealthStatusEnum};
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use dialoguer::console::measure_text_width;
 use futures::{StreamExt, stream};
 use nanocl_error::{
@@ -172,7 +172,7 @@ fn set_runtime(
 fn failure_filter(
   kind: &EventActorKind,
   key: &str,
-  since: NaiveDateTime,
+  since: DateTime<Utc>,
   job: Option<&JobInspect>,
 ) -> GenericFilter {
   let mut alternatives = Vec::new();
@@ -192,10 +192,7 @@ fn failure_filter(
           GenericClause::Contains(json!({"Key": key, "Kind": kind})),
         ),
         (field.into(), clause),
-        (
-          "created_at".into(),
-          GenericClause::Ge(since.and_utc().to_rfc3339()),
-        ),
+        ("created_at".into(), GenericClause::Ge(since.to_rfc3339())),
       ]);
       if let Some(job) = job {
         if let Some(run) = job.current_run_key {
@@ -238,8 +235,8 @@ async fn recent_event(
 
 fn failure_detail(
   event: Option<Event>,
-  observed: Option<(NaiveDateTime, String)>,
-) -> Option<(NaiveDateTime, String)> {
+  observed: Option<(DateTime<Utc>, String)>,
+) -> Option<(DateTime<Utc>, String)> {
   let Some(event) = event else {
     return observed;
   };
@@ -279,23 +276,27 @@ fn failure_detail(
 // Docker reuses a VM container ID across restarts. Only the run observed by
 // the die event can contribute a cause to that event.
 fn same_vm_exit(metadata: &serde_json::Value, state: &ContainerState) -> bool {
-  let nanos = |value: &str| {
-    chrono::DateTime::parse_from_rfc3339(value)
+  let instant = |value: &str| {
+    value
+      .parse::<DateTime<Utc>>()
       .ok()
-      .and_then(|t| t.timestamp_nanos_opt())
+      .filter(|time| time.timestamp_nanos_opt().is_some())
   };
   let (Some(event), Some(start)) = (
-    metadata["DockerEventTimeNano"].as_i64(),
-    metadata["StartedAt"].as_str().and_then(nanos),
+    metadata["DockerEventTimeNano"]
+      .as_i64()
+      .map(DateTime::from_timestamp_nanos),
+    metadata["StartedAt"].as_str().and_then(instant),
   ) else {
     return false;
   };
-  if start > event || state.started_at.as_deref().and_then(nanos) != Some(start)
+  if start > event
+    || state.started_at.as_deref().and_then(instant) != Some(start)
   {
     return false;
   }
-  let finished = state.finished_at.as_deref().and_then(nanos);
-  let event_finished = metadata["FinishedAt"].as_str().and_then(nanos);
+  let finished = state.finished_at.as_deref().and_then(instant);
+  let event_finished = metadata["FinishedAt"].as_str().and_then(instant);
   finished.is_none_or(|end| (start..=event).contains(&end))
     && event_finished.is_none_or(|end| {
       (start..=event).contains(&end) && finished.is_none_or(|seen| seen == end)
@@ -353,8 +354,8 @@ fn matching_exit(event: &Event, processes: &[Process]) -> Option<usize> {
 fn status_failure(
   mut event: Option<Event>,
   mut processes: Vec<Process>,
-  since: NaiveDateTime,
-) -> Option<(NaiveDateTime, String)> {
+  since: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, String)> {
   if let Some(event) = &mut event
     && let Some(index) = matching_exit(event, &processes)
   {
@@ -385,8 +386,8 @@ fn status_failure(
 /// Latest observed process failure without exposing health-check log output.
 fn recent_failure(
   processes: &[Process],
-  since: chrono::NaiveDateTime,
-) -> Option<(chrono::NaiveDateTime, String)> {
+  since: chrono::DateTime<chrono::Utc>,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
   processes
     .iter()
     .filter(|process| process.updated_at >= since)
@@ -464,8 +465,8 @@ async fn inspect_target(
   kind: &EventActorKind,
   key: &str,
   row: &mut StateStatusRow,
-  since: NaiveDateTime,
-) -> Result<(NaiveDateTime, GenericFilter, Vec<Process>), String> {
+  since: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, GenericFilter, Vec<Process>), String> {
   let history = |created_at, job: Option<&JobInspect>| {
     let since = since.max(created_at);
     (since, failure_filter(kind, key, since, job))
@@ -507,7 +508,7 @@ async fn collect_row(
   client: &NanocldClient,
   kind: &EventActorKind,
   key: &str,
-  since: NaiveDateTime,
+  since: DateTime<Utc>,
 ) -> StateStatusRow {
   let mut row = empty_row(kind, key);
   let (since, filter, instances) = match ntex::time::timeout(
@@ -583,7 +584,7 @@ fn display_text(value: &str) -> String {
 
 fn render_wide(
   rows: &[StateStatusRow],
-  now: NaiveDateTime,
+  now: DateTime<Utc>,
   watch: bool,
 ) -> String {
   let mut output = format!(
@@ -614,7 +615,7 @@ fn render_wide(
   output
 }
 
-fn failure_age(time: NaiveDateTime, now: NaiveDateTime) -> String {
+fn failure_age(time: DateTime<Utc>, now: DateTime<Utc>) -> String {
   let seconds = (now - time).num_seconds().max(0);
   if seconds < 60 {
     format!("{seconds}s")
@@ -638,7 +639,7 @@ fn append_wrapped(
 fn append_details(
   output: &mut String,
   row: &StateStatusRow,
-  now: NaiveDateTime,
+  now: DateTime<Utc>,
   width: usize,
 ) {
   if let Some(wanted) = &row.wanted {
@@ -669,7 +670,7 @@ fn padded(value: &str, width: usize) -> String {
 
 fn render(
   rows: &[StateStatusRow],
-  now: NaiveDateTime,
+  now: DateTime<Utc>,
   watch: bool,
   wide: bool,
   width: usize,
@@ -806,7 +807,7 @@ pub(super) async fn exec_state_status(
   let terminal = io::stdout().is_terminal()
     && std::env::var("TERM").as_deref() != Ok("dumb");
   loop {
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
     let since = now - chrono::Duration::hours(24);
     // Apply uses the configured daemon for runtime objects, even when a
     // Statefile selects another API endpoint for template lookups.
@@ -856,10 +857,8 @@ mod tests {
 
   use super::*;
 
-  fn time(seconds: i64) -> NaiveDateTime {
-    chrono::DateTime::from_timestamp(seconds, 0)
-      .unwrap()
-      .naive_utc()
+  fn time(seconds: i64) -> DateTime<Utc> {
+    chrono::DateTime::from_timestamp(seconds, 0).unwrap()
   }
 
   fn state_ref(namespace: Option<&str>, location: &str) -> StateRef<Statefile> {
@@ -925,9 +924,7 @@ mod tests {
   }
 
   fn process(name: &str, seconds: i64, state: ContainerState) -> Process {
-    let updated_at = chrono::DateTime::from_timestamp(seconds, 0)
-      .unwrap()
-      .naive_utc();
+    let updated_at = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
     Process {
       key: name.to_owned(),
       created_at: updated_at,
@@ -1006,7 +1003,7 @@ mod tests {
     for branch in branches {
       assert_eq!(branch.len(), 3);
       assert!(
-        matches!(branch.get("created_at"), Some(GenericClause::Ge(value)) if value == &since.and_utc().to_rfc3339())
+        matches!(branch.get("created_at"), Some(GenericClause::Ge(value)) if value == &since.to_rfc3339())
       );
       let relation = if branch.contains_key("actor") {
         "actor"
