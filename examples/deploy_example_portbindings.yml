@@ -1,6 +1,6 @@
 # syntax=nanocl/Statefile
 
-ApiVersion: v0.16
+ApiVersion: v0.20
 
 Resources:
 - Name: deploy-example.com

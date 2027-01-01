@@ -1,4 +1,4 @@
-ApiVersion: v0.15.0
+ApiVersion: v0.20
 Secrets:
 - Name: test-client
   Kind: nanocl.io/tls

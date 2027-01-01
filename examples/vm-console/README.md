@@ -42,7 +42,7 @@ CA, and `NANOCL_TLS_CERT`/`NANOCL_TLS_KEY` supply client credentials when requir
 by the daemon. The browser never receives daemon credentials. The bridge's
 loopback token, Host, and Origin checks apply with every upstream transport.
 
-The API is `GET /v0.19.0/vms/{namespace.name}/console`, with RFC6455 binary
+The API is `GET /v0.20.0/vms/{namespace.name}/console`, with RFC6455 binary
 frames containing raw RFB bytes (64 KiB per frame). Native clients can call
 `NanocldClient::console_vm`; HTTPS requires the client crate's `openssl`
 feature. Direct browser clients can use noVNC through the daemon's configured

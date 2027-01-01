@@ -1,4 +1,4 @@
-ApiVersion: v0.19
+ApiVersion: v0.20
 # Ttl removes the live Job; nanocl job runs job-autoremove remains available.
 
 Jobs:

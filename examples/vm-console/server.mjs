@@ -21,7 +21,7 @@ export function isConsoleRequest(request, origin, token) {
 
 export function consoleUpstream(key, host, tls = {}) {
   if (!/^[^\s/?#%\\]+\.[^\s./?#%\\]+$/.test(key)) throw new Error('Supply the canonical namespace.name VM key');
-  const upstreamPath = `/v0.19.0/vms/${encodeURIComponent(key)}/console`;
+  const upstreamPath = `/v0.20.0/vms/${encodeURIComponent(key)}/console`;
   let upstreamUrl;
   let upstreamOptions;
   if (host.startsWith('unix://')) {
