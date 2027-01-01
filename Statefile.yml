@@ -32,19 +32,6 @@ Cargoes:
        echo "starting cockroachdb"
        cockroach start-single-node --insecure --store=$STATE_DIR/data
 
-- Name: nmetrics
-  Containers:
-  - Name: nmetrics
-    Image: ghcr.io/next-hat/metrsd:0.5.4
-    Tty: true
-    Env: [LOG_LEVEL=metrsd=info]
-    Cmd:
-      - --hosts
-      - unix:///run/nanocl/metrics.sock
-    HostConfig:
-      Binds:
-        - //run/guest-services/nanocl:/run/nanocl
-
 - Name: ncproxy
   NetworkMode: host
   Containers:

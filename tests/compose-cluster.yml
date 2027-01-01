@@ -13,25 +13,6 @@ networks:
       com.docker.network.bridge.name: nanoclbr0
 
 services:
-  nmetrics:
-    container_name: system.nmetrics.c
-    image: ghcr.io/next-hat/metrsd:0.5.4
-    tty: true
-    networks:
-      - nanoclbr0
-    environment:
-      - LOG_LEVEL=metrsd=info
-    command:
-      - --hosts
-      - unix:///run/nanocl/metrics.sock
-    labels:
-      - io.nanocl=enabled
-      - io.nanocl.kind=cargo
-      - io.nanocl.c=system.nmetrics
-      - io.nanocl.n=system
-    volumes:
-      - //run/guest-services/nanocl:/run/nanocl
-
   nanocld:
     container_name: system.ndaemon.c
     image: ghcr.io/next-hat/nanocl-dev:dev

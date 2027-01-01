@@ -123,8 +123,7 @@ docker compose up
 This will start the following services:
 
 - `nstore` - Nanocl Store
-- `nmetrics` - Nanocl Metrics
-- `ndaemon` - Nanocl Daemon
+- `ndaemon` - Nanocl Daemon with built-in node metrics
 
 If you need to work with the proxy or the dns, you can start them with:
 

@@ -393,7 +393,11 @@ mod tests {
     assert!(error.to_string().to_ascii_lowercase().contains("denied"));
   }
 
-  fn nstore_image(supports_modern_cockroachdb_image: bool) -> String {
+  fn render_installer(
+    channel: &str,
+    is_docker_desktop: bool,
+    supports_modern_cockroachdb_image: bool,
+  ) -> Statefile {
     let data = liquid::object!({
       "docker_host": "unix:///var/run/docker.sock",
       "state_dir": "/tmp/state",
@@ -401,11 +405,11 @@ mod tests {
       "gateway": "127.0.0.1",
       "hostname": "localhost",
       "advertise_addr": "127.0.0.1",
-      "is_docker_desktop": false,
+      "is_docker_desktop": is_docker_desktop,
       "supports_modern_cockroachdb_image": supports_modern_cockroachdb_image,
       "gid": 0,
       "home_dir": "/tmp/home",
-      "channel": "nightly",
+      "channel": channel,
       "docker_uds_path": "/var/run/docker.sock",
       "docker_uds_host_path": "/var/run/docker.sock",
     });
@@ -415,7 +419,27 @@ mod tests {
       StateRoot::None,
     )
     .unwrap();
-    let deployment = serde_yaml::from_str::<Statefile>(&installer).unwrap();
+    serde_yaml::from_str(&installer).unwrap()
+  }
+
+  #[test]
+  fn installer_uses_built_in_node_metrics() {
+    for channel in ["nightly", "stable"] {
+      for desktop in [false, true] {
+        let cargoes = render_installer(channel, desktop, true).cargoes.unwrap();
+        let names = cargoes.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+        let mut expected = vec!["nstore", "ncproxy", "ncdns", "ndaemon"];
+        if desktop {
+          expected.push("ncvpnkit");
+        }
+        assert_eq!(names, expected);
+      }
+    }
+  }
+
+  fn nstore_image(supports_modern_cockroachdb_image: bool) -> String {
+    let deployment =
+      render_installer("nightly", false, supports_modern_cockroachdb_image);
     let nstore = deployment
       .cargoes
       .unwrap()

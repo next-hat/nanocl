@@ -43,26 +43,6 @@ Cargoes:
 
       cockroach start-single-node --listen-addr=:26257 --sql-addr=:26258 --certs-dir=$STATE_DIR/certs --store=$STATE_DIR/data
 
-- Name: nmetrics
-  Containers:
-  - Name: nmetrics
-    # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/metrsd:0.5.8
-    # {% else %}
-    Image: ghcr.io/next-hat/metrsd:0.5.8
-    # {% endif %}
-    Tty: true
-    Cmd:
-    - --hosts
-    - unix:///run/nanocl/metrics.sock
-    HostConfig:
-      Binds:
-      # {% if is_docker_desktop %}
-      - //run/guest-services/nanocl:/run/nanocl
-      # {% else %}
-      - /run/nanocl:/run/nanocl
-      # {% endif %}
-
 - Name: ncproxy
   NetworkMode: host
   Containers:
@@ -125,7 +105,7 @@ Cargoes:
     # {% if channel == "nightly" %}
     Image: ghcr.io/next-hat/nanocld:0.20.0-nightly
     # {% else %}
-    Image: ghcr.io/next-hat/nanocld:0.19.0
+    Image: ghcr.io/next-hat/nanocld:0.20.0
     # {% endif %}
     Tty: true
     Hostname: nanocl.internal

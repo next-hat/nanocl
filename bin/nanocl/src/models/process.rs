@@ -490,7 +490,7 @@ mod tests {
   #[test]
   fn ps_compact_row_preserves_process_name_and_image_tag_or_digest() {
     for (image, expected) in [
-      ("ghcr.io/next-hat/metrsd:0.5.8", "metrsd:0.5.8"),
+      ("ghcr.io/next-hat/nanocld:0.20.0", "nanocld:0.20.0"),
       ("registry.local:5000/team/nested/app:dev", "app:dev"),
       (
         "docker.io/cockroachdb/cockroach:v25.4.13",

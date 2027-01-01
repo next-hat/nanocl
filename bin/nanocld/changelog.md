@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Use the Nanocl 0.20 client.
+- Collect CPU, memory, swap, disk, and network metrics directly in `nanocld`
+  every 10 seconds, preserving the `nanocl.io/metrs` format.
 
 ## [0.19.0] - 2026-12-31
 

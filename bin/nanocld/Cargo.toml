@@ -76,7 +76,7 @@ chrono = { version = "0.4.46", default-features = false, features = [
 ] }
 jsonschema = { version = "0.67.0", default-features = false }
 nanocld_client = { version = "0.20", features = ["tokio"] }
-metrsd_client = "0.6.0"
+sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk", "network"] }
 nanocl_stubs = { version = "0.20", features = ["serde", "clap"] }
 nanocl_utils = { version = "0.10", features = ["unix", "ntex", "logger"] }
 utoipa = { version = "6.0.0", features = ["yaml"], optional = true }

@@ -8,6 +8,70 @@ use nanocl_stubs::metric::MetricPartial;
 
 use crate::{schema::metrics, utils};
 
+/// Persisted node sample. The API and placement queries use these field names.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct NodeMetrics<'a> {
+  pub cpus: Vec<CpuMetric<'a>>,
+  pub memory: MemoryMetric,
+  pub disks: Vec<DiskMetric<'a>>,
+  pub networks: Vec<NetworkMetric<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct CpuMetric<'a> {
+  pub name: &'a str,
+  pub vendor_id: &'a str,
+  pub brand: &'a str,
+  pub frequency: u64,
+  pub usage: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct MemoryMetric {
+  pub total: u64,
+  pub free: u64,
+  pub used: u64,
+  pub swap_total: u64,
+  pub swap_free: u64,
+  pub swap_used: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub(crate) enum DiskMetricKind {
+  Hdd,
+  Ssd,
+  Unknown(isize),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct DiskMetric<'a> {
+  pub kind: DiskMetricKind,
+  pub device_name: &'a str,
+  pub file_system: &'a str,
+  pub mount_point: String,
+  pub total_space: u64,
+  pub available_space: u64,
+  pub is_removable: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct NetworkMetric<'a> {
+  pub name: &'a str,
+  pub mac_addr: String,
+  pub received: u64,
+  pub transmitted: u64,
+  pub packets_received: u64,
+  pub packets_transmitted: u64,
+  pub error_received: u64,
+  pub error_transmitted: u64,
+}
+
 /// This structure represent a metric in the database.
 /// A metric is a data point that can be used to monitor the system.
 /// It is stored as a json object in the database.

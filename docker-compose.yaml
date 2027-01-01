@@ -53,33 +53,6 @@ services:
         # fi
         cockroach start-single-node --listen-addr=:26257 --sql-addr=:26258 --store=$$STATE_DIR/data --insecure
 
-  nmetrics:
-    container_name: system.nmetrics.c
-    image: ghcr.io/next-hat/metrsd:0.5.8
-    tty: true
-    environment:
-      - LOG_LEVEL=metrsd=info
-    networks:
-      - nanoclbr0
-    command:
-      - --hosts
-      - unix:///run/nanocl/metrics.sock
-    labels:
-      - io.nanocl=enabled
-      - io.nanocl.kind=cargo
-      - io.nanocl.c=system.nmetrics
-      - io.nanocl.n=system
-      - io.nanocl.not-init-c=true
-      - io.nanocl.cargo.replica=08e65023-afcb-40cb-a4be-b8e030a12aa1
-      - io.nanocl.cargo.replica-ordinal=0
-      - io.nanocl.cargo.container=nmetrics
-      - io.nanocl.cargo.role=app
-      - io.nanocl.cargo.essential=true
-      - io.nanocl.cargo.network-mode=nanoclbr0
-      - io.nanocl.cargo.position=0
-    volumes:
-      - //run/guest-services/nanocl:/run/nanocl
-
   ncproxy:
     container_name: system.ncproxy.c
     image: ghcr.io/next-hat/nanocl-dev:dev

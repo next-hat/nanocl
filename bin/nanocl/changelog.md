@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Use the Nanocl 0.20 client.
+- Install the daemon with built-in node metrics and omit the separate metrics container.
 
 ## [0.19.0] - 2026-12-31
 

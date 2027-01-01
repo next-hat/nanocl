@@ -284,6 +284,21 @@ teardown_file() {
   [ "$status" -eq 0 ]
 }
 
+@test "nanocld persists a complete local node sample" {
+  local filter
+  filter="$(jq -cn --arg node "$(hostname)" \
+    '{where:{kind:{eq:"nanocl.io/metrs"},node_name:{eq:$node}},limit:1}')"
+  curl --unix-socket /run/nanocl/nanocl.sock --fail --silent --show-error \
+    --max-time 5 --get --data-urlencode "filter=$filter" \
+    http://localhost/v0.0/metrics | jq -e '
+      .[0].Data |
+      (.Cpus | length > 0 and all(.[]; .Usage | type == "number")) and
+      (.Memory | .Total > 0 and has("Used") and has("SwapTotal")) and
+      (.Disks | length > 0 and all(.[]; has("MountPoint") and has("AvailableSpace"))) and
+      (.Networks | length > 0 and all(.[]; has("Received") and has("Transmitted")))
+    '
+}
+
 @test "nanocl lists Cargo resources" {
   run nanocl cargo ls
   [ "$status" -eq 0 ]

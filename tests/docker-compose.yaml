@@ -32,23 +32,3 @@ services:
       - |
         echo "starting cockroachdb"
         cockroach start-single-node --listen-addr=:26257 --sql-addr=:26258 --insecure --store=$$STORE_DIR/data
-
-  nmetrics:
-    container_name: system.nmetrics.c
-    image: ghcr.io/next-hat/metrsd:0.5.4
-    tty: true
-    networks:
-      - nanoclbr0
-    environment:
-      - TZ=Europe/Paris
-      - LOG_LEVEL=metrsd=info
-    command:
-      - --hosts
-      - unix:///run/nanocl/metrics.sock
-    labels:
-      - io.nanocl=enabled
-      - io.nanocl.kind=cargo
-      - io.nanocl.c=system.nmetrics
-      - io.nanocl.n=system
-    volumes:
-      - /run/nanocl:/run/nanocl
