@@ -85,12 +85,13 @@ async fn desired_ports(
 
 /// Compare the desired ports with VPNKit on every subscription. Keep track
 /// of successful changes even if another port fails during the same pass.
+/// Only a complete pass returns the full set to check while idle.
 async fn reconcile_ports(
   managed: &mut BTreeSet<ProxyPort>,
   desired: BTreeSet<ProxyPort>,
   current: &BTreeSet<ProxyPort>,
   mut change: impl AsyncFnMut(ProxyPort, bool) -> std::io::Result<()>,
-) -> IoResult<()> {
+) -> IoResult<BTreeSet<ProxyPort>> {
   let mut failure = None;
   let candidates = managed.union(&desired).copied().collect::<Vec<_>>();
   for port in candidates {
@@ -117,7 +118,7 @@ async fn reconcile_ports(
   }
   match failure {
     Some(err) => Err(err.into()),
-    None => Ok(()),
+    None => Ok(desired),
   }
 }
 
@@ -129,13 +130,22 @@ fn socket_present(forwards: &[VpnKitPort], socket: &VpnKitPort) -> bool {
   })
 }
 
+// A forward supplied by another application can satisfy a rule without
+// being ours to remove. Idle checks must still notice if it disappears.
+fn intact_forwards(
+  last_desired: Option<BTreeSet<ProxyPort>>,
+  current: &BTreeSet<ProxyPort>,
+) -> Option<BTreeSet<ProxyPort>> {
+  last_desired.filter(|ports| ports.is_subset(current))
+}
+
 async fn sync_forwards(
   client: &NanocldClient,
   vpnkit: &VpnKitRc,
   socket: &VpnKitPort,
   managed: &mut BTreeSet<ProxyPort>,
-  idle_check: bool,
-) -> IoResult<()> {
+  last_desired: Option<BTreeSet<ProxyPort>>,
+) -> IoResult<BTreeSet<ProxyPort>> {
   // Keep the daemon socket independent of proxy state, even when listing
   // forwards or loading the proxy rules fails.
   let forwards = vpnkit.list().await;
@@ -151,22 +161,23 @@ async fn sync_forwards(
     .iter()
     .filter_map(ProxyPort::from_forward)
     .collect();
-  // A quiet stream only needs a local VPNKit check while all owned ports
-  // are intact. An event or a reconnect always refreshes the declaration.
-  if idle_check && managed.is_subset(&current) {
-    return Ok(socket_result?);
+  if let Some(ports) = intact_forwards(last_desired, &current) {
+    socket_result?;
+    return Ok(ports);
   }
   let desired = desired_ports(client).await?;
-  reconcile_ports(managed, desired, &current, async |port, enable| {
-    let forward = port.into();
-    if enable {
-      vpnkit.expose_port(&forward).await
-    } else {
-      vpnkit.unexpose_port(&forward).await
-    }
-  })
-  .await?;
-  Ok(socket_result?)
+  let verified =
+    reconcile_ports(managed, desired, &current, async |port, enable| {
+      let forward = port.into();
+      if enable {
+        vpnkit.expose_port(&forward).await
+      } else {
+        vpnkit.unexpose_port(&forward).await
+      }
+    })
+    .await?;
+  socket_result?;
+  Ok(verified)
 }
 
 fn is_proxy_rule(actor: &EventActor) -> bool {
@@ -218,7 +229,7 @@ async fn main() -> std::io::Result<()> {
         log::warn!("Unable to subscribe to nanocl daemon events: {err}")
       }
       Ok(stream) => {
-        let mut idle_check = false;
+        let mut last_desired = None;
         let mut events = stream.filter(|result| {
           ready(match result {
             Ok(event) => event
@@ -234,19 +245,21 @@ async fn main() -> std::io::Result<()> {
             &vpnkit_client,
             &nanocld_unix_default,
             &mut managed,
-            idle_check,
+            last_desired.take(),
           )
           .await;
           let delay = match &result {
-            Ok(()) => FORWARD_CHECK_INTERVAL,
+            Ok(_) => FORWARD_CHECK_INTERVAL,
             Err(err) => {
               log::warn!("Unable to synchronize VPNKit forwards: {err}");
               RETRY_DELAY
             }
           };
           match ntex::time::timeout(delay, events.next()).await {
-            Err(_) => idle_check = result.is_ok(),
-            Ok(Some(Ok(_))) => idle_check = false,
+            // Only reuse a successful declaration on quiet intervals.
+            // Events, failures and resubscriptions reload the proxy rules.
+            Err(_) => last_desired = result.ok(),
+            Ok(Some(Ok(_))) => {}
             Ok(Some(Err(err))) => {
               log::warn!("Unable to read daemon events: {err}");
               break;
@@ -402,6 +415,35 @@ mod tests {
     .unwrap();
     assert_eq!(changes, [(Tcp(443), true), (Tcp(443), false)]);
     assert!(managed.is_empty());
+  }
+
+  #[ntex::test]
+  async fn a_missing_external_forward_is_repaired_on_idle_check() {
+    let mut managed = BTreeSet::new();
+    let desired = BTreeSet::from([Tcp(80), Udp(9000)]);
+    let verified =
+      reconcile_ports(&mut managed, desired.clone(), &desired, async |_, _| {
+        panic!("both ports are already forwarded")
+      })
+      .await
+      .unwrap();
+    assert!(managed.is_empty());
+    assert_eq!(verified, desired);
+
+    let remaining = BTreeSet::from([Udp(9000)]);
+    assert!(intact_forwards(None, &desired).is_none());
+    let intact = intact_forwards(Some(verified), &desired);
+    assert_eq!(intact.as_ref(), Some(&desired));
+    assert!(intact_forwards(intact, &remaining).is_none());
+    let mut changes = Vec::new();
+    reconcile_ports(&mut managed, desired, &remaining, async |port, enable| {
+      changes.push((port, enable));
+      Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(changes, [(Tcp(80), true)]);
+    assert_eq!(managed, BTreeSet::from([Tcp(80)]));
   }
 
   #[ntex::test]
