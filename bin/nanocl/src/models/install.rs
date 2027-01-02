@@ -3,6 +3,37 @@ use indicatif::{MultiProgress, ProgressBar};
 
 use super::StateOutput;
 
+/// Plugins shipped alongside the installer in a NanoCL release.
+pub struct InstallPlugin {
+  pub name: &'static str,
+  pub description: &'static str,
+  pub recommended: bool,
+  pub socket: &'static str,
+}
+
+pub(crate) const INSTALL_PLUGINS: &[InstallPlugin] = &[
+  InstallPlugin {
+    name: "ncproxy",
+    description: "HTTP, HTTPS and stream proxy",
+    recommended: true,
+    socket: "/run/nanocl/proxy.sock",
+  },
+  InstallPlugin {
+    name: "ncdns",
+    description: "DNS server",
+    recommended: true,
+    socket: "/run/nanocl/dns.sock",
+  },
+];
+
+fn plugin_values() -> clap::builder::PossibleValuesParser {
+  clap::builder::PossibleValuesParser::new(
+    INSTALL_PLUGINS
+      .iter()
+      .map(|p| clap::builder::PossibleValue::new(p.name).help(p.description)),
+  )
+}
+
 /// Progress display and output context for a direct Docker image pull.
 pub struct ImagePullProgress<'a> {
   pub progress: &'a MultiProgress,
@@ -45,6 +76,15 @@ pub struct InstallOpts {
   /// Installation template to use for nanocl by default it's detected
   #[clap(short, long)]
   pub(crate) template: Option<String>,
+  /// Install only the named plugins alongside the core services
+  #[clap(long, value_name = "NAME", num_args = 1.., value_parser = plugin_values())]
+  pub(crate) plugins: Vec<String>,
+  /// Install only the core services, leaving existing plugins untouched
+  #[clap(long, conflicts_with = "plugins")]
+  pub(crate) minimal: bool,
+  /// Accept the recommended plugins without prompting
+  #[clap(short = 'y', long)]
+  pub(crate) yes: bool,
   /// Force re pull of the nanocl components
   #[clap(short = 'p', long)]
   pub(crate) force_pull: bool,

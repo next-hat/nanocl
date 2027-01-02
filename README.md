@@ -52,6 +52,12 @@ Open a new terminal and complete the socket-access setup in the [post-installati
 nanocl install
 ```
 
+In v0.20, the installer preselects the recommended `ncproxy` and `ncdns`
+plugins. Use Space to toggle a plugin and Enter to confirm. For scripts,
+`nanocl install -y` accepts both, `nanocl install --minimal` installs the
+core services alone, and `nanocl install --plugins ncproxy` adds just the
+proxy. See the [install command](doc/man/nanocl-install.md) for local templates.
+
 For platform requirements and other installation methods, see the [installation guide][install]. Windows users should follow the [Windows guide][windows_install]; native Windows support is experimental and WSL is recommended.
 
 ### 2. Describe your application

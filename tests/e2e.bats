@@ -960,7 +960,7 @@ assert_no_secret_refresh_starts() {
   [ "$status" -eq 0 ]
   [[ "$output" == *'"Name":"e2e-private"'* ]]
 
-  ncproxy_container="$(running_installer_cargo system.ncproxy)"
+  ncproxy_container="$(running_cargo_container system.ncproxy app ncproxy)"
   node_name="$(docker inspect --format \
     '{{range .Config.Env}}{{println .}}{{end}}' "$ncproxy_container" | \
     sed -n 's/^NANOCL_NODE=//p' | head -n 1)"
@@ -1087,8 +1087,8 @@ assert_no_secret_refresh_starts() {
   done
 
   E2E_RECOVERY_DAEMON="$(running_installer_cargo system.ndaemon)"
-  E2E_RECOVERY_PROXY="$(running_installer_cargo system.ncproxy)"
-  E2E_RECOVERY_DNS="$(running_installer_cargo system.ncdns)"
+  E2E_RECOVERY_PROXY="$(running_cargo_container system.ncproxy app ncproxy)"
+  E2E_RECOVERY_DNS="$(running_cargo_container system.ncdns app ncdns)"
   E2E_RECOVERY_DAEMON_POLICY="$(docker inspect --format \
     '{{.HostConfig.RestartPolicy.Name}}{{if eq .HostConfig.RestartPolicy.Name "on-failure"}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}{{end}}' \
     "$E2E_RECOVERY_DAEMON")"

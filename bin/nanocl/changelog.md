@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Start the daemon and Docker Desktop helper directly, then apply the
+  selected `ncproxy` and `ncdns` Statefiles as managed Cargoes. Use
+  `--plugins` to select plugins, `--minimal` for core services only or
+  `-y` to accept the recommended plugins. Uninstall removes managed
+  plugins before the daemon.
 - Wide tables use the local time zone offset at the displayed instant,
   including past daylight saving transitions.
 - Install the daemon with built-in node metrics and omit the separate metrics container.

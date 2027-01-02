@@ -25,6 +25,12 @@ pub fn generate(
     host if host.starts_with("unix://") => {
       let path = host.trim_start_matches("unix://");
       server = server.bind_uds(path, ntex::SharedCfg::default())?;
+      // Share the plugin socket with the daemon group. Preserve custom listeners.
+      #[cfg(unix)]
+      if path == "/run/nanocl/dns.sock" {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+      }
     }
     host if host.starts_with("tcp://") => {
       let host = host.trim_start_matches("tcp://");

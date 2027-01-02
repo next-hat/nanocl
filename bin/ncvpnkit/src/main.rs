@@ -2,16 +2,21 @@ use std::str::FromStr;
 
 use futures_util::StreamExt;
 
-use nanocl_error::io::{FromIo, IoError, IoResult};
+use nanocl_error::{
+  http_client::HttpClientError,
+  io::{FromIo, IoError, IoResult},
+};
 
 use vpnkitrc::stubs::*;
 
 use nanocl_utils::logger;
 use nanocld_client::NanocldClient;
 use nanocld_client::stubs::resource::Resource;
-use nanocld_client::stubs::system::{Event, EventActorKind, NativeEventAction};
+use nanocld_client::stubs::system::{
+  Event, EventActor, EventActorKind, NativeEventAction, ObjPsStatusKind,
+};
 use nanocld_client::stubs::{
-  generic::NetworkKind,
+  generic::{GenericClause, GenericFilter, NetworkKind},
   proxy::{ProxyRule, ProxyRuleStream, ProxyStreamProtocol, ResourceProxyRule},
 };
 
@@ -99,56 +104,130 @@ fn rule_stream_to_vpnkit_port(rule_stream: &ProxyRuleStream) -> VpnKitPort {
   }
 }
 
-/// Handle event from the nanocl daemon.
-/// It's watching for ProxyRule events and apply the rules to vpnkit.
+const PROXY_KEY: &str = "system.ncproxy";
+const PROXY_KIND: &str = "ncproxy.io/rule";
+
+fn proxy_running(status: ObjPsStatusKind, running: usize) -> bool {
+  running > 0
+    && matches!(status, ObjPsStatusKind::Start | ObjPsStatusKind::Updating)
+}
+
+async fn forward_streams(
+  rules: ResourceProxyRule,
+  enable: bool,
+  vpnkit_client: &VpnKitRc,
+) {
+  for rule in rules.rules {
+    if let ProxyRule::Stream(stream) = rule
+      && matches!(stream.network, NetworkKind::All | NetworkKind::Public)
+    {
+      let port = rule_stream_to_vpnkit_port(&stream);
+      if enable {
+        apply_rule(&port, vpnkit_client).await;
+      } else {
+        remove_rule(&port, vpnkit_client).await;
+      }
+    }
+  }
+}
+
+/// The daemon socket is independent of the optional proxy. Refresh the
+/// forwarding rules on subscription and when the proxy starts or stops.
+async fn sync_proxy(
+  nanocl_client: &NanocldClient,
+  vpnkit_client: &VpnKitRc,
+  defaults: &[VpnKitPort],
+  active: &mut bool,
+) -> IoResult<()> {
+  let running = match nanocl_client.inspect_cargo(PROXY_KEY).await {
+    Ok(cargo) => proxy_running(cargo.status.actual, cargo.instance_running),
+    Err(HttpClientError::HttpError(err)) if err.status.as_u16() == 404 => false,
+    Err(err) => return Err(err.into()),
+  };
+  if running == *active {
+    return Ok(());
+  }
+  for port in defaults {
+    if running {
+      apply_rule(port, vpnkit_client).await;
+    } else {
+      remove_rule(port, vpnkit_client).await;
+    }
+  }
+  let mut filter = GenericFilter::new()
+    .r#where("kind", GenericClause::Eq(PROXY_KIND.into()))
+    .limit(100);
+  filter.order_by = Some(vec!["key asc".to_owned()]);
+  loop {
+    let resources = nanocl_client.list_resource(Some(&filter)).await?;
+    for resource in &resources {
+      forward_streams(
+        resource_to_proxy_rule(resource)?,
+        running,
+        vpnkit_client,
+      )
+      .await;
+    }
+    if resources.len() < 100 {
+      break;
+    }
+    filter = filter.r#where(
+      "key",
+      GenericClause::Gt(resources.last().unwrap().spec.resource_key.clone()),
+    );
+  }
+  *active = running;
+  Ok(())
+}
+
+fn is_proxy_rule(actor: &EventActor) -> bool {
+  actor.kind == EventActorKind::Resource
+    && actor
+      .attributes
+      .as_ref()
+      .and_then(|a| a.get("Kind"))
+      .and_then(|v| v.as_str())
+      == Some(PROXY_KIND)
+}
+
 async fn on_event(
   event: &Event,
   nanocl_client: &NanocldClient,
   vpnkit_client: &VpnKitRc,
+  defaults: &[VpnKitPort],
+  active: &mut bool,
 ) -> IoResult<()> {
-  let action = NativeEventAction::from_str(&event.action)?;
-  let Some(actor) = event.actor.clone() else {
+  let Some(actor) = &event.actor else {
     return Ok(());
   };
-  let actor_kind = &actor.kind;
-  if actor_kind != &EventActorKind::Resource {
+  if actor.kind == EventActorKind::Cargo
+    && actor.key.as_deref() == Some(PROXY_KEY)
+  {
+    return sync_proxy(nanocl_client, vpnkit_client, defaults, active).await;
+  }
+  if !*active || !is_proxy_rule(actor) {
     return Ok(());
   }
-  match action {
+  match NativeEventAction::from_str(&event.action)? {
     NativeEventAction::Create | NativeEventAction::Update => {
-      let key = actor.key.unwrap_or_default();
-      let resource = nanocl_client.inspect_resource(&key).await?;
-      let r_proxy_rule = resource_to_proxy_rule(&resource)?;
-      for rule in r_proxy_rule.rules.into_iter() {
-        if let ProxyRule::Stream(stream) = rule {
-          match stream.network {
-            NetworkKind::All | NetworkKind::Public => {}
-            _ => continue,
-          }
-          let port = rule_stream_to_vpnkit_port(&stream);
-          apply_rule(&port, vpnkit_client).await;
-        }
-      }
+      let key = actor.key.as_deref().unwrap_or_default();
+      let resource = nanocl_client.inspect_resource(key).await?;
+      forward_streams(resource_to_proxy_rule(&resource)?, true, vpnkit_client)
+        .await;
     }
     NativeEventAction::Destroy => {
-      let attributes = actor.attributes.unwrap_or_default();
-      let spec = attributes.get("Spec").cloned().ok_or_else(|| {
-        IoError::invalid_data("Resource spec", "attribute not found")
-      })?;
+      let spec = actor
+        .attributes
+        .as_ref()
+        .and_then(|a| a.get("Spec"))
+        .cloned()
+        .ok_or_else(|| {
+          IoError::invalid_data("Resource spec", "attribute not found")
+        })?;
       let resource = serde_json::from_value::<ResourceProxyRule>(spec)
-        .map_err(|err| err.map_err_context(|| "ncproxy.io/rule"))?;
-      for rule in resource.rules.into_iter() {
-        if let ProxyRule::Stream(stream) = rule {
-          match stream.network {
-            NetworkKind::All | NetworkKind::Public => {}
-            _ => continue,
-          }
-          let port = rule_stream_to_vpnkit_port(&stream);
-          remove_rule(&port, vpnkit_client).await;
-        }
-      }
+        .map_err(|err| err.map_err_context(|| PROXY_KIND))?;
+      forward_streams(resource, false, vpnkit_client).await;
     }
-    // Ignore other events
     _ => {}
   }
   Ok(())
@@ -197,6 +276,7 @@ async fn main() -> std::io::Result<()> {
     in_path: Some("/run/guest-services/nanocl/nanocl.sock".into()),
     ..Default::default()
   };
+  let mut proxy_active = false;
   loop {
     log::info!("Subscribing to nanocl daemon events..");
     match nanocl_client.watch_events(None).await {
@@ -205,10 +285,17 @@ async fn main() -> std::io::Result<()> {
       }
       Ok(mut stream) => {
         log::info!("Subscribed to nanocl daemon events");
-        for port in proxy_default.iter() {
-          apply_rule(port, &vpnkit_client).await;
-        }
         apply_rule(&nanocld_unix_default, &vpnkit_client).await;
+        if let Err(err) = sync_proxy(
+          &nanocl_client,
+          &vpnkit_client,
+          &proxy_default,
+          &mut proxy_active,
+        )
+        .await
+        {
+          log::error!("{err}");
+        }
         while let Some(event) = stream.next().await {
           let event = match event {
             Err(err) => {
@@ -217,8 +304,14 @@ async fn main() -> std::io::Result<()> {
             }
             Ok(event) => event,
           };
-          if let Err(err) =
-            on_event(&event, &nanocl_client, &vpnkit_client).await
+          if let Err(err) = on_event(
+            &event,
+            &nanocl_client,
+            &vpnkit_client,
+            &proxy_default,
+            &mut proxy_active,
+          )
+          .await
           {
             log::error!("{err}");
           }
@@ -227,5 +320,30 @@ async fn main() -> std::io::Result<()> {
     }
     log::warn!("Retrying to subscribe in 2 seconds");
     ntex::time::sleep(std::time::Duration::from_secs(2)).await;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn desktop_forwarding_requires_a_running_proxy_and_proxy_rules() {
+    assert!(!proxy_running(ObjPsStatusKind::Create, 0));
+    assert!(!proxy_running(ObjPsStatusKind::Start, 0));
+    assert!(proxy_running(ObjPsStatusKind::Start, 1));
+    assert!(proxy_running(ObjPsStatusKind::Updating, 2));
+    assert!(!proxy_running(ObjPsStatusKind::Stop, 1));
+    assert!(!proxy_running(ObjPsStatusKind::Destroy, 0));
+    let mut actor = EventActor {
+      kind: EventActorKind::Resource,
+      key: Some("example".into()),
+      attributes: Some(serde_json::json!({"Kind": "ncdns.io/rule"})),
+    };
+    assert!(!is_proxy_rule(&actor));
+    actor.attributes = Some(serde_json::json!({"Kind": "ncproxy.io/rule"}));
+    assert!(is_proxy_rule(&actor));
+    actor.kind = EventActorKind::Cargo;
+    assert!(!is_proxy_rule(&actor));
   }
 }
