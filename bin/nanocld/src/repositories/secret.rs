@@ -53,7 +53,7 @@ impl RepositoryReadBy for SecretDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::pg::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = secrets::table.into_boxed();
@@ -74,8 +74,11 @@ impl RepositoryReadBy for SecretDb {
 impl RepositoryCountBy for SecretDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = secrets::table.into_boxed();
     let columns = Self::get_columns();
     gen_sql_query!(query, filter, columns).count()

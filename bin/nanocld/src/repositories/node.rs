@@ -19,7 +19,7 @@ impl RepositoryBase for NodeDb {
   fn get_columns<'a>() -> HashMap<&'a str, (ColumnType, &'a str)> {
     HashMap::from([
       ("name", (ColumnType::Text, "nodes.name")),
-      ("ip_address", (ColumnType::Text, "nodes.ip_address")),
+      ("endpoint", (ColumnType::Text, "nodes.endpoint")),
       ("created_at", (ColumnType::Timestamptz, "nodes.created_at")),
     ])
   }
@@ -41,7 +41,7 @@ impl RepositoryReadBy for NodeDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::pg::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = nodes::table.into_boxed();
@@ -62,7 +62,8 @@ impl RepositoryReadBy for NodeDb {
 impl RepositoryCountBy for NodeDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::LoadQuery<'static, diesel::PgConnection, i64> {
+  ) -> impl diesel::query_dsl::LoadQuery<'static, diesel::SqliteConnection, i64>
+  {
     let mut query = nodes::table.into_boxed();
     let columns = Self::get_columns();
     gen_sql_query!(query, filter, columns).count()
@@ -84,7 +85,7 @@ impl NodeDb {
     let node = NodeDb {
       name: state.inner.config.hostname.clone(),
       endpoint: state.inner.config.advertise_addr.clone(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       version: vars::VERSION.to_owned(),
       metadata: None,
     };

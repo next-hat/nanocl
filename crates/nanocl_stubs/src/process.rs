@@ -97,7 +97,7 @@ pub struct ProcessPartial {
     feature = "serde",
     serde(skip_serializing_if = "Option::is_none")
   )]
-  pub created_at: Option<chrono::NaiveDateTime>,
+  pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Represents a process (Vm, Job, Cargo)
@@ -110,9 +110,9 @@ pub struct Process {
   /// The key of the process
   pub key: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Last time the instance was updated
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// Name of the process
   pub name: String,
   /// Kind of the process (Job, Vm, Cargo)
@@ -374,15 +374,23 @@ pub struct ProcessLogQuery {
   /// Only include logs since unix timestamp
   #[cfg_attr(
     feature = "serde",
-    serde(skip_serializing_if = "Option::is_none")
+    serde(
+      default,
+      with = "chrono::serde::ts_seconds_option",
+      skip_serializing_if = "Option::is_none"
+    )
   )]
-  pub since: Option<i64>,
+  pub since: Option<chrono::DateTime<chrono::Utc>>,
   /// Only include logs until unix timestamp
   #[cfg_attr(
     feature = "serde",
-    serde(skip_serializing_if = "Option::is_none")
+    serde(
+      default,
+      with = "chrono::serde::ts_seconds_option",
+      skip_serializing_if = "Option::is_none"
+    )
   )]
-  pub until: Option<i64>,
+  pub until: Option<chrono::DateTime<chrono::Utc>>,
   /// Bool, if set include timestamp to ever log line
   #[cfg_attr(
     feature = "serde",
@@ -415,14 +423,14 @@ pub struct ProcessLogQuery {
   pub stdout: Option<bool>,
 }
 
-/// Preserve Docker's signed 64-bit log timestamps.
+/// Docker expects signed Unix timestamps in whole seconds.
 impl From<ProcessLogQuery> for LogsOptions {
   fn from(query: ProcessLogQuery) -> Self {
     Self {
       follow: query.follow.unwrap_or_default(),
       timestamps: query.timestamps.unwrap_or_default(),
-      since: query.since.unwrap_or_default(),
-      until: query.until.unwrap_or_default(),
+      since: query.since.map_or(0, |time| time.timestamp()),
+      until: query.until.map_or(0, |time| time.timestamp()),
       tail: query.tail.to_owned().unwrap_or("all".to_string()),
       stdout: query.stdout.unwrap_or(true),
       stderr: query.stdout.unwrap_or(true),
@@ -612,7 +620,7 @@ mod tests {
   }
 
   #[test]
-  fn process_log_timestamps_preserve_signed_64_bit_values() {
+  fn process_log_dates_use_utc_and_serialize_as_unix_seconds() {
     use bollard_next::query_parameters::LogsOptions;
 
     let defaults = LogsOptions::from(ProcessLogQuery::default());
@@ -621,23 +629,31 @@ mod tests {
     assert_eq!(defaults.tail, "all");
     assert!(defaults.stdout && defaults.stderr);
     for timestamp in [
-      i64::MIN,
+      chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp(),
       i64::from(i32::MIN) - 1,
       i64::from(i32::MIN),
       -1,
       0,
       i64::from(i32::MAX),
       i64::from(i32::MAX) + 1,
-      i64::MAX,
+      chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp(),
     ] {
-      let options = LogsOptions::from(ProcessLogQuery {
-        since: Some(timestamp),
-        until: Some(timestamp),
+      let time = chrono::DateTime::from_timestamp(timestamp, 0).unwrap();
+      let query = ProcessLogQuery {
+        since: Some(time),
+        until: Some(time),
         follow: Some(true),
         timestamps: Some(true),
         tail: Some("25".to_owned()),
         ..Default::default()
-      });
+      };
+      let wire = serde_json::to_value(&query).unwrap();
+      assert_eq!(wire["since"], timestamp);
+      assert_eq!(wire["until"], timestamp);
+      let query: ProcessLogQuery = serde_json::from_value(wire).unwrap();
+      assert_eq!(query.since, Some(time));
+      assert_eq!(query.until, Some(time));
+      let options = LogsOptions::from(query);
       assert_eq!(options.since, timestamp);
       assert_eq!(options.until, timestamp);
       let wire = serde_json::to_value(&options).unwrap();
@@ -669,11 +685,11 @@ mod tests {
   }
 
   #[test]
-  fn process_ip_address_preserves_wire_compatibility() {
+  fn process_normalizes_dates_to_utc_and_round_trips_optional_ip() {
     let value = serde_json::json!({
       "Key": "process-id",
-      "CreatedAt": "2026-09-26T00:00:00",
-      "UpdatedAt": "2026-09-26T00:00:00",
+      "CreatedAt": "2026-09-26T02:00:00.123456789+02:00",
+      "UpdatedAt": "2026-09-26T00:00:00Z",
       "Name": "process",
       "Kind": "cargo",
       "NodeName": "node",
@@ -684,11 +700,15 @@ mod tests {
         }
       }
     });
-    let mut process: Process = serde_json::from_value(value)
-      .expect("older process responses must deserialize");
+    let mut process: Process = serde_json::from_value(value).unwrap();
     assert_eq!(process.ip_address, None);
     let without_ip = serde_json::to_value(&process).unwrap();
     assert!(without_ip.get("IpAddress").is_none());
+    assert_eq!(without_ip["CreatedAt"], "2026-09-26T00:00:00.123456789Z");
+    assert_eq!(without_ip["UpdatedAt"], "2026-09-26T00:00:00Z");
+    let mut invalid = without_ip.clone();
+    invalid["UpdatedAt"] = serde_json::json!("2026-09-26T00:00:00");
+    assert!(serde_json::from_value::<Process>(invalid).is_err());
 
     process.ip_address = Some("10.88.0.12".to_owned());
     let with_ip = serde_json::to_value(&process).unwrap();

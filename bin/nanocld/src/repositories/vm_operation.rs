@@ -13,9 +13,9 @@ use super::{
 };
 use crate::{
   models::{
-    AcceptedVmOperation, DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate,
-    OperationDb, Pool, SpecDb, SystemState, VmDb, VmObservationTarget,
-    VmRuntimeIdentity, VmRuntimeWatch,
+    AcceptedVmOperation, DbUuid, DistributedMutexDb, ObjPsStatusDb,
+    ObjPsStatusUpdate, OperationDb, Pool, SpecDb, SystemState, VmDb,
+    VmObservationTarget, VmRuntimeIdentity, VmRuntimeWatch,
   },
   schema::{
     distributed_mutexes, nodes, object_process_statuses, operations, processes,
@@ -36,34 +36,31 @@ fn phase(action: &str) -> TransactionResult<&'static str> {
 }
 
 fn accept_on_conn<F>(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   expected: &Vm,
-  replacement: Option<&SpecDb>,
-  operation: &OperationDb,
-  write_pending: &mut F,
+  replacement: Option<SpecDb>,
+  operation: OperationDb,
+  write_pending: F,
 ) -> TransactionResult<AcceptedVmOperation>
 where
-  F: FnMut(
-    &mut PgConnection,
+  F: FnOnce(
+    &mut SqliteConnection,
     &str,
     ObjPsStatusUpdate,
   ) -> diesel::QueryResult<ObjPsStatusDb>,
 {
   // Identity is always first: ownership-file maintenance uses the same fence.
   let identity = operation::lock_incarnation(conn, operation.incarnation_key)?;
-  let mut vm = vms::table
-    .find(&expected.spec.vm_key)
-    .for_update()
-    .first::<VmDb>(conn)?;
+  let mut vm = vms::table.find(&expected.spec.vm_key).first::<VmDb>(conn)?;
   let status = object_process_statuses::table
     .find(&vm.status_key)
-    .for_update()
     .first::<ObjPsStatusDb>(conn)?;
   if vm.incarnation_key != identity.key
     || vm.spec_key != expected.spec.key
     || operation.resource_kind != "Vm"
     || operation.resource_key != vm.key
-    || operation.spec_key != replacement.map_or(vm.spec_key, |spec| spec.key)
+    || operation.spec_key
+      != replacement.as_ref().map_or(vm.spec_key, |spec| spec.key)
   {
     return Err(conflict(
       "VM incarnation or specification changed during acceptance",
@@ -74,8 +71,7 @@ where
   }
   let pending = phase(&operation.action)?;
   let mutex = distributed_mutexes::table
-    .find(operation.key)
-    .for_update()
+    .find(DbUuid(operation.key))
     .first::<DistributedMutexDb>(conn)?;
   if mutex.resource_kind != "Vm"
     || mutex.resource_key != vm.key
@@ -84,7 +80,7 @@ where
     return Err(conflict("VM operation does not own its exact mutex"));
   }
   let spec = match replacement {
-    Some(spec) => {
+    Some(mut spec) => {
       if spec.kind_name != "Vm"
         || spec.kind_key != vm.key
         || spec
@@ -96,22 +92,26 @@ where
         ));
       }
       let revision = spec.try_to_vm_spec()?;
-      let mut spec = spec.clone();
       spec.incarnation_key = Some(vm.incarnation_key);
       let spec = diesel::insert_into(specs::table)
-        .values(&spec)
+        .values(spec)
         .get_result::<SpecDb>(conn)?;
       vm = diesel::update(vms::table.find(&vm.key))
-        .set((vms::spec_key.eq(spec.key), vms::name.eq(revision.name)))
+        .set((
+          vms::spec_key.eq(DbUuid(spec.key)),
+          vms::name.eq(revision.name),
+        ))
         .get_result(conn)?;
       spec
     }
-    None => specs::table.find(vm.spec_key).first::<SpecDb>(conn)?,
+    None => specs::table
+      .find(DbUuid(vm.spec_key))
+      .first::<SpecDb>(conn)?,
   };
   if spec.incarnation_key != Some(vm.incarnation_key) {
     return Err(conflict("Accepted specification has another incarnation"));
   }
-  operation::accept_on_conn(conn, &identity, operation)?;
+  operation::accept_on_conn(conn, &identity, &operation)?;
   let wanted = if operation.action == "delete" {
     ObjPsStatusKind::Destroy
   } else {
@@ -130,14 +130,14 @@ where
   )?;
   Ok(AcceptedVmOperation {
     vm: VmDb::transform((vm, spec, status))?,
-    operation: operation.clone(),
+    operation,
   })
 }
 
 /// Lock the canonical name and every inspected ID. A present run needs a
 /// matching Process. Only a confirmed absence can survive deletion of a row.
 fn runtime_is_current(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   vm: &VmDb,
   node: &str,
   actual: &str,
@@ -145,43 +145,37 @@ fn runtime_is_current(
   watch: &VmRuntimeWatch,
 ) -> TransactionResult<bool> {
   // Health probes can change updated_at without changing the Docker run.
-  let (ids, expected_run) = match runtime {
-    VmRuntimeIdentity::Present { id, started_at } => (
-      vec![id],
-      serde_json::json!({"State": {"StartedAt": started_at, "Running": actual == "start"}}),
-    ),
-    VmRuntimeIdentity::Absent(missing) => {
-      (missing.keys().collect(), serde_json::json!({}))
-    }
+  let ids = match runtime {
+    VmRuntimeIdentity::Present { id, .. } => vec![id],
+    VmRuntimeIdentity::Absent(missing) => missing.keys().collect(),
   };
   let name = format!("{}.v", vm.key);
   let owners = processes::table
     .filter(processes::kind_key.eq(&vm.key))
     .filter(processes::name.eq(&name))
     .or_filter(processes::key.eq_any(ids))
-    .select((
-      processes::key,
-      processes::created_at,
-      processes::updated_at,
-      processes::node_name
-        .eq(node)
-        .and(processes::kind.eq("vm"))
-        .and(processes::kind_key.eq(&vm.key))
-        .and(processes::name.eq(&name))
-        .and(processes::data.contains(expected_run)),
-    ))
-    .for_update()
-    .load::<(String, chrono::NaiveDateTime, chrono::NaiveDateTime, bool)>(
-      conn,
-    )?;
+    .load::<crate::models::ProcessDb>(conn)?;
   if matches!(runtime, VmRuntimeIdentity::Present { .. }) && owners.is_empty() {
     return Ok(false);
   }
-  for (id, created, updated, owned) in owners {
+  for process in owners {
+    let owned = process.node_name == node
+      && process.kind == "vm"
+      && process.kind_key == vm.key
+      && process.name == name;
     let matches = match runtime {
-      VmRuntimeIdentity::Present { id: expected, .. } => &id == expected,
+      VmRuntimeIdentity::Present { id, started_at } => {
+        let state = &process.data["State"];
+        // Docker can spell the same instant with a different fractional precision.
+        &process.key == id
+          && state["Running"].as_bool() == Some(actual == "start")
+          && state["StartedAt"].as_str().and_then(|s| s.parse().ok())
+            == Some(*started_at)
+      }
       VmRuntimeIdentity::Absent(missing) => {
-        missing.get(&id) == Some(&(created, updated))
+        process.data.is_object()
+          && missing.get(&process.key)
+            == Some(&(process.created_at, process.updated_at))
       }
     };
     if !owned || !matches {
@@ -221,12 +215,12 @@ impl VmDb {
     operation: OperationDb,
     keepalive: G,
     pool: &Pool,
-    mut write_pending: F,
+    write_pending: F,
   ) -> IoResult<AcceptedVmOperation>
   where
     G: Send + 'static,
-    F: FnMut(
-        &mut PgConnection,
+    F: FnOnce(
+        &mut SqliteConnection,
         &str,
         ObjPsStatusUpdate,
       ) -> diesel::QueryResult<ObjPsStatusDb>
@@ -236,13 +230,7 @@ impl VmDb {
     let expected = expected.clone();
     run_query_owned(pool, keepalive, move |conn| {
       transaction(conn, |conn| {
-        accept_on_conn(
-          conn,
-          &expected,
-          replacement.as_ref(),
-          &operation,
-          &mut write_pending,
-        )
+        accept_on_conn(conn, &expected, replacement, operation, write_pending)
       })
     })
     .await
@@ -275,7 +263,6 @@ impl VmDb {
       }
       let Some(vm) = vms::table
         .find(&expected.spec.vm_key)
-        .for_update()
         .first::<VmDb>(conn)
         .optional()?
       else {
@@ -283,12 +270,10 @@ impl VmDb {
       };
       let status = object_process_statuses::table
         .find(&vm.status_key)
-        .for_update()
         .first::<ObjPsStatusDb>(conn)?;
       if let Some(key) = identity.current_operation_key
         && operations::table
-          .find(key)
-          .for_update()
+          .find(DbUuid(key))
           .first::<OperationDb>(conn)?
           .outcome
           .is_none()
@@ -395,7 +380,6 @@ impl VmDb {
         }
         let Some(vm) = vms::table
           .find(&operation.resource_key)
-          .for_update()
           .first::<VmDb>(conn)
           .optional()?
         else {
@@ -408,7 +392,6 @@ impl VmDb {
         }
         let status = object_process_statuses::table
           .find(&vm.status_key)
-          .for_update()
           .first::<ObjPsStatusDb>(conn)?;
         if let Some((runtime, watch)) = &observed
           && !runtime_is_current(
@@ -462,7 +445,6 @@ impl VmDb {
         }
         let Some(vm) = vms::table
           .find(&operation.resource_key)
-          .for_update()
           .first::<VmDb>(conn)
           .optional()?
         else {
@@ -475,7 +457,6 @@ impl VmDb {
         }
         let status = object_process_statuses::table
           .find(&vm.status_key)
-          .for_update()
           .first::<ObjPsStatusDb>(conn)?;
         if pending_phase(&status.actual) {
           return Ok(false);
@@ -525,7 +506,6 @@ impl VmDb {
         }
         let Some(vm) = vms::table
           .find(&operation.resource_key)
-          .for_update()
           .first::<VmDb>(conn)
           .optional()?
         else {
@@ -539,11 +519,8 @@ impl VmDb {
         diesel::delete(vms::table.find(&vm.key)).execute(conn)?;
         diesel::delete(object_process_statuses::table.find(&vm.status_key))
           .execute(conn)?;
-        diesel::update(resource_incarnations::table.find(identity.key))
-          .set(
-            resource_incarnations::deleted_at
-              .eq(chrono::Utc::now().naive_utc()),
-          )
+        diesel::update(resource_incarnations::table.find(DbUuid(identity.key)))
+          .set(resource_incarnations::deleted_at.eq(chrono::Utc::now()))
           .execute(conn)?;
         operation::complete_on_conn(conn, &operation, "completed", None)?;
         Ok(true)
@@ -766,21 +743,21 @@ mod tests {
         );
         assert_eq!(
           operations::table
-            .find(operation_key)
+            .find(DbUuid(operation_key))
             .select(operations::spec_key)
             .first::<uuid::Uuid>(conn)?,
           revision
         );
         assert_eq!(
           resource_incarnations::table
-            .find(incarnation)
+            .find(DbUuid(incarnation))
             .select(resource_incarnations::current_operation_key)
             .first::<Option<uuid::Uuid>>(conn)?,
           Some(operation_key)
         );
         assert_eq!(update.actual.as_deref(), Some("updating"));
         diesel::sql_query(
-          "UPDATE object_process_statuses SET actual = NULL WHERE key = $1",
+          "UPDATE object_process_statuses SET actual = NULL WHERE key = ?",
         )
         .bind::<diesel::sql_types::Text, _>(key)
         .execute(conn)?;
@@ -854,7 +831,7 @@ mod tests {
         .unwrap();
     assert_eq!(current.spec.key, accepted.vm.spec.key);
     assert_eq!(current.status, accepted.vm.status);
-    // Stored PostgreSQL timestamps and the returned accepted identity are exact.
+    // Stored UTC timestamps and the returned accepted identity are exact.
     assert_eq!(accepted.operation, operation);
     assert_eq!(fixture.current().await, accepted.operation);
     assert_eq!(
@@ -1122,7 +1099,7 @@ mod tests {
         ObjPsStatusKind::Start,
         VmRuntimeIdentity::Present {
           id: "running-without-process-row".into(),
-          started_at: "2026-01-01T00:00:01Z".into(),
+          started_at: "2026-01-01T00:00:01Z".parse().unwrap(),
         },
         Vec::new(),
         (),

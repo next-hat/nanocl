@@ -20,14 +20,16 @@ pub struct ResourceKindDb {
   /// Name of the kind
   pub name: String,
   /// When the kind have been created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Last version
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, AsChangeset)]
 #[diesel(table_name = resource_kinds)]
 pub struct ResourceKindDbUpdate {
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: uuid::Uuid,
 }
 
@@ -79,7 +81,7 @@ impl TryFrom<&ResourceKindPartial> for SpecDb {
     }
     Ok(SpecDb {
       key: uuid::Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       kind_name: "ResourceKind".to_owned(),
       incarnation_key: None,
       kind_key: p.name.clone(),

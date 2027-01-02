@@ -10,7 +10,7 @@ Resources:
       - Domain: deploy-example.com
         Network: Local
         # Reference a nanocl.io/tls secret. Its PEM values are persisted in
-        # CockroachDB; ncproxy materializes them only for Nginx at runtime.
+        # SQLite. ncproxy materializes them only for Nginx at runtime.
         Ssl: tls.secret
         Locations:
           - Path: /

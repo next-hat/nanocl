@@ -40,7 +40,7 @@ impl RepositoryDelBy for SpecDb {
     filter: &GenericFilter,
   ) -> diesel::query_builder::BoxedDeleteStatement<
     'static,
-    diesel::pg::Pg,
+    diesel::sqlite::Sqlite,
     <Self as diesel::associations::HasTable>::Table,
   >
   where
@@ -64,7 +64,7 @@ impl RepositoryReadBy for SpecDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::pg::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = specs::table.into_boxed();
@@ -123,7 +123,7 @@ impl SpecDb {
   ) -> IoResult<Self> {
     Ok(Self {
       key: uuid::Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       kind_name: "Cargo".to_owned(),
       incarnation_key: None,
       kind_key: key.to_owned(),
@@ -140,7 +140,7 @@ impl SpecDb {
   ) -> IoResult<Self> {
     Ok(Self {
       key: uuid::Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       kind_name: "Vm".to_owned(),
       incarnation_key: None,
       kind_key: key.to_owned(),
@@ -253,7 +253,7 @@ mod tests {
     };
     let stored = SpecDb {
       key: uuid::Uuid::from_u128(1),
-      created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+      created_at: chrono::DateTime::UNIX_EPOCH,
       kind_name: "Job".into(),
       kind_key: desired.name.clone(),
       version: "v0.19".into(),

@@ -12,16 +12,19 @@ pub struct JobDb {
   /// The key of the job generated with the name
   pub key: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// The updated at data
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// The status key
   pub status_key: String,
   /// Immutable authored definition.
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: uuid::Uuid,
   /// Retained identity, distinct for each same-name recreation.
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub incarnation_key: uuid::Uuid,
   /// Most recently accepted execution, including its retained terminal state.
+  #[diesel(serialize_as = crate::models::OptionalUuid)]
   pub current_run_key: Option<uuid::Uuid>,
 }
 
@@ -36,5 +39,5 @@ pub struct JobObjCreateIn {
 #[derive(Clone, AsChangeset)]
 #[diesel(table_name = jobs)]
 pub struct JobUpdateDb {
-  pub updated_at: Option<chrono::NaiveDateTime>,
+  pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }

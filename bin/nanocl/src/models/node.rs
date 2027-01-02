@@ -29,8 +29,8 @@ pub struct NodeRow {
   pub endpoint: String,
   /// Version of the node
   pub version: String,
-  #[tabled(rename = "CREATED AT")]
-  created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  created_at: chrono::DateTime<chrono::Utc>,
   #[tabled(skip)]
   pub age: String,
 }
@@ -57,14 +57,12 @@ impl From<NodeRow> for NodeCompactRow {
 /// Convert a Node to a NodeRow
 impl From<Node> for NodeRow {
   fn from(node: Node) -> Self {
-    let age =
-      super::format_age(Some(&node.created_at.and_utc()), chrono::Utc::now());
-    let created_at = node.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
+    let age = super::format_age(Some(&node.created_at), chrono::Utc::now());
     Self {
       name: node.name,
       endpoint: node.endpoint,
       version: node.version,
-      created_at,
+      created_at: node.created_at,
       age,
     }
   }
@@ -77,8 +75,7 @@ mod tests {
 
   #[test]
   fn node_list_compact_wide_and_quiet() {
-    let created_at =
-      (chrono::Utc::now() - chrono::Duration::days(3)).naive_utc();
+    let created_at = chrono::Utc::now() - chrono::Duration::days(3);
     let fixture = || Node {
       name: "worker-long-name".to_owned(),
       created_at,
@@ -88,7 +85,7 @@ mod tests {
     };
     let row = NodeRow::from(fixture());
     assert_eq!(row.age, "3d");
-    let exact_created_at = row.created_at.clone();
+    let exact_created_at = super::super::display_datetime(&row.created_at);
     let mut opts =
       GenericListOpts::<super::super::GenericDefaultOpts>::default();
     let compact = NodeArg::render_list(&opts, vec![row]);

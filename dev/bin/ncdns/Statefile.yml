@@ -1,0 +1,40 @@
+ApiVersion: v0.20
+Namespace: system
+Group: system.ncdns
+
+Args:
+- Name: compose
+  Kind: Boolean
+- Name: docker_desktop
+  Kind: Boolean
+
+Cargoes:
+- Name: ncdns
+  NetworkMode: host
+  Containers:
+  - Name: ncdns
+    Image: ghcr.io/next-hat/nanocl-dev:dev
+    User: "0:${{ Config.gid }}"
+    Tty: true
+    Env:
+    - RUST_BACKTRACE=1
+    - STATE_DIR=${{ Config.state_dir }}/dns
+    Cmd:
+    - watch
+    - -w
+    - /project/bin/ncdns/src
+    - -x
+    - run --no-default-features --features dev -p ncdns -- --state-dir "${{ Config.state_dir }}/dns"
+    HostConfig:
+      ExtraHosts:
+      - nanocl.internal:127.0.0.1
+      Binds:
+      - ./:/project
+      - nanocl-deps:/project/target
+      - rust-cache:/usr/local/cargo/registry
+      # {% if Args.docker_desktop or Args.compose %}
+      - //run/guest-services/nanocl:/run/nanocl
+      # {% else %}
+      - /run/nanocl:/run/nanocl
+      # {% endif %}
+      - ${{ Config.state_dir }}/dns:${{ Config.state_dir }}/dns

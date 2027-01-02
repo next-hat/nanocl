@@ -17,7 +17,7 @@ pub struct Namespace {
   /// The name as primary key of the namespace
   pub name: String,
   /// When the namespace was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// User defined metadata
   #[cfg_attr(
     feature = "serde",
@@ -62,7 +62,7 @@ pub struct NamespaceSummary {
   /// Number of instances
   pub instances: usize,
   /// When the namespace was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// A Namespace Inspect is a detailed view of a namespace

@@ -31,7 +31,7 @@ use nanocl_stubs::{
 use crate::{
   models::{
     CargoDb, CargoLifecycleGuard, CargoReplicaDb, CargoReplicaProcessDb,
-    CargoReplicaProcessRole, NamespaceDb, NewCargoReplicaDb,
+    CargoReplicaProcessRole, DbUuid, NamespaceDb, NewCargoReplicaDb,
     NewCargoReplicaProcessDb, ObjPsStatusDb, OperationDb, ProcessDb,
     ProcessObservationUpdate, ProcessUpdateDb, RuntimeInventory, SpecDb,
     SystemState,
@@ -62,7 +62,7 @@ use cargo_bootstrap::{
 };
 
 fn reattach_cargo_process(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   cargo_key: &str,
   process_key: &str,
   process_name: &str,
@@ -139,15 +139,17 @@ fn reattach_cargo_process(
         ),
       )
     })?;
+  let now = chrono::Utc::now();
   let replica = match cargo_replicas::table
-    .find(replica_key)
-    .for_update()
+    .find(DbUuid(replica_key))
     .first::<CargoReplicaDb>(conn)
     .optional()?
   {
     Some(replica) => replica,
     None => diesel::insert_into(cargo_replicas::table)
       .values(NewCargoReplicaDb {
+        created_at: now,
+        updated_at: now,
         key: replica_key,
         cargo_key: cargo_key.to_owned(),
         ordinal,
@@ -167,10 +169,9 @@ fn reattach_cargo_process(
     ).into());
   }
   let mapping = match cargo_replica_processes::table
-    .filter(cargo_replica_processes::replica_key.eq(replica_key))
+    .filter(cargo_replica_processes::replica_key.eq(DbUuid(replica_key)))
     .filter(cargo_replica_processes::role.eq(role))
     .filter(cargo_replica_processes::container_name.eq(container_name))
-    .for_update()
     .first::<CargoReplicaProcessDb>(conn)
     .optional()?
   {
@@ -202,24 +203,23 @@ fn reattach_cargo_process(
   {
     return Ok(());
   }
-  diesel::update(cargo_replica_processes::table.find(mapping.key))
+  diesel::update(cargo_replica_processes::table.find(DbUuid(mapping.key)))
     .set((
       cargo_replica_processes::process_key.eq(Some(process_key)),
       cargo_replica_processes::essential.eq(essential),
-      cargo_replica_processes::updated_at.eq(chrono::Utc::now().naive_utc()),
+      cargo_replica_processes::updated_at.eq(chrono::Utc::now()),
     ))
     .execute(conn)?;
   Ok(())
 }
 
 fn sync_cargo_status(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   cargo_key: &str,
   actual: ObjPsStatusKind,
 ) -> TransactionResult<()> {
   let status = object_process_statuses::table
     .find(cargo_key)
-    .for_update()
     .first::<ObjPsStatusDb>(conn)?;
   if status.wanted == "start" && status.actual == actual.to_string() {
     return Ok(());
@@ -230,14 +230,14 @@ fn sync_cargo_status(
       object_process_statuses::prev_wanted.eq(status.wanted),
       object_process_statuses::actual.eq(actual.to_string()),
       object_process_statuses::prev_actual.eq(status.actual),
-      object_process_statuses::updated_at.eq(chrono::Utc::now().naive_utc()),
+      object_process_statuses::updated_at.eq(chrono::Utc::now()),
     ))
     .execute(conn)?;
   Ok(())
 }
 
 fn persist_reconstructed_mappings(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   cargo_key: &str,
   reconstructed: &ReconstructedCargo,
   node_name: &str,
@@ -250,7 +250,6 @@ fn persist_reconstructed_mappings(
   let mut replicas = cargo_replicas::table
     .filter(cargo_replicas::cargo_key.eq(cargo_key))
     .order(cargo_replicas::ordinal.asc())
-    .for_update()
     .load::<CargoReplicaDb>(conn)?;
   for (ordinal, replica_key) in observed_replicas {
     let by_key = replicas
@@ -266,8 +265,11 @@ fn persist_reconstructed_mappings(
         by_key
       }
       (None, None) => {
+        let now = chrono::Utc::now();
         let replica = diesel::insert_into(cargo_replicas::table)
           .values(NewCargoReplicaDb {
+            created_at: now,
+            updated_at: now,
             key: replica_key,
             cargo_key: cargo_key.to_owned(),
             ordinal,
@@ -300,12 +302,13 @@ fn persist_reconstructed_mappings(
 
   for process in &reconstructed.processes {
     let mapping = match cargo_replica_processes::table
-      .filter(cargo_replica_processes::replica_key.eq(process.replica_key))
+      .filter(
+        cargo_replica_processes::replica_key.eq(DbUuid(process.replica_key)),
+      )
       .filter(cargo_replica_processes::role.eq(process.role))
       .filter(
         cargo_replica_processes::container_name.eq(&process.container_name),
       )
-      .for_update()
       .first::<CargoReplicaProcessDb>(conn)
       .optional()?
     {
@@ -344,11 +347,11 @@ fn persist_reconstructed_mappings(
     if mapping.process_key.is_some() {
       continue;
     }
-    diesel::update(cargo_replica_processes::table.find(mapping.key))
+    diesel::update(cargo_replica_processes::table.find(DbUuid(mapping.key)))
       .set((
         cargo_replica_processes::process_key.eq(Some(&process.process_key)),
         cargo_replica_processes::essential.eq(process.essential),
-        cargo_replica_processes::updated_at.eq(chrono::Utc::now().naive_utc()),
+        cargo_replica_processes::updated_at.eq(chrono::Utc::now()),
       ))
       .execute(conn)?;
   }
@@ -412,10 +415,10 @@ async fn persist_bootstrap_observations(
       let key = &expected.spec.cargo_key;
       if let Some(spec) = &replacement {
         diesel::insert_into(specs::table)
-          .values(spec)
+          .values(spec.clone())
           .execute(conn)?;
         diesel::update(cargoes::table.find(key))
-          .set(cargoes::spec_key.eq(spec.key))
+          .set(cargoes::spec_key.eq(DbUuid(spec.key)))
           .execute(conn)?;
       }
       if let Some(reconstructed) = &reconstructed {
@@ -523,11 +526,12 @@ fn new_process_observation(
     node_name: state.inner.config.hostname.clone(),
     kind_key: key.to_owned(),
     created_at: Some(
-      chrono::NaiveDateTime::parse_from_str(
-        instance.created.as_deref().unwrap_or_default(),
-        "%Y-%m-%dT%H:%M:%S%.fZ",
-      )
-      .map_err(|err| IoError::invalid_data("ProcessDb", &err.to_string()))?,
+      instance
+        .created
+        .as_deref()
+        .unwrap_or_default()
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .map_err(|err| IoError::invalid_data("ProcessDb", &err.to_string()))?,
     ),
   })
 }
@@ -553,7 +557,7 @@ pub async fn sync_process(
       }
       let new_instance = ProcessUpdateDb {
         name: Some(name.to_owned()),
-        updated_at: Some(chrono::Utc::now().naive_utc()),
+        updated_at: Some(chrono::Utc::now()),
         data: Some(
           serde_json::to_value(instance)
             .map_err(|err| err.map_err_context(|| "Process"))?,
@@ -1433,7 +1437,7 @@ mod tests {
         data,
         node_name: state.inner.config.hostname.clone(),
         kind_key: cargo_key.to_owned(),
-        created_at: Some(chrono::Utc::now().naive_utc()),
+        created_at: Some(chrono::Utc::now()),
       },
       &state.inner.pool,
     )

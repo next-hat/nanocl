@@ -174,11 +174,29 @@ mod tests {
 
   use super::*;
 
+  #[test]
+  fn process_log_query_parses_signed_seconds_as_utc() {
+    let query = web::types::Query::<ProcessLogQuery>::from_query(
+      "since=-1&until=2147483648&follow=true",
+    )
+    .unwrap();
+    assert_eq!(query.since.unwrap().timestamp(), -1);
+    assert_eq!(query.until.unwrap().timestamp(), 2147483648);
+    let empty = web::types::Query::<ProcessLogQuery>::from_query("").unwrap();
+    assert!(empty.since.is_none() && empty.until.is_none());
+    assert!(
+      web::types::Query::<ProcessLogQuery>::from_query(
+        "until=9223372036854775807"
+      )
+      .is_err()
+    );
+  }
+
   fn process(id: &str, kind: ProcessKind) -> Process {
     Process {
       key: id.into(),
-      created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
-      updated_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+      created_at: chrono::DateTime::UNIX_EPOCH,
+      updated_at: chrono::DateTime::UNIX_EPOCH,
       name: format!("backup-{id}"),
       kind,
       kind_key: "backup".into(),

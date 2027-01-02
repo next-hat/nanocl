@@ -108,7 +108,7 @@ async fn observe_runtime(
     .state
     .as_ref()
     .and_then(|state| state.started_at.as_deref())
-    .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+    .and_then(|value| value.parse::<chrono::DateTime<chrono::Utc>>().ok())
     .ok_or_else(|| conflict("Runtime current-run identity is unknown"))?;
   let id = super::owned_runtime_id(vm, &runtime)?;
   let confirmed = state
@@ -126,6 +126,7 @@ async fn observe_runtime(
       .state
       .as_ref()
       .and_then(|state| state.started_at.as_deref())
+      .and_then(|value| value.parse().ok())
       != Some(started_at)
   {
     return Err(conflict(
@@ -144,12 +145,9 @@ async fn observe_runtime(
       "Specification": generation,
       "AcceptedSpecification": vm.spec.key,
       "AcceptedGenerationObserved": generation == vm.spec.key,
-      "StartedAt": runtime.state.as_ref().and_then(|state| state.started_at.clone()),
+      "StartedAt": started_at,
     }),
-    VmRuntimeIdentity::Present {
-      id,
-      started_at: started_at.to_owned(),
-    },
+    VmRuntimeIdentity::Present { id, started_at },
   ))
 }
 
@@ -808,7 +806,8 @@ pub(crate) mod tests {
           guard.clone(),
           move |conn| {
             diesel::update(
-              crate::schema::distributed_mutexes::table.find(operation_key),
+              crate::schema::distributed_mutexes::table
+                .find(crate::models::DbUuid(operation_key)),
             )
             .set(
               crate::schema::distributed_mutexes::expires_at
@@ -899,7 +898,7 @@ pub(crate) mod tests {
           .min_idle(Some(0))
           .max_size(1)
           .connection_timeout(Duration::from_millis(50))
-          .build_unchecked(ConnectionManager::<diesel::PgConnection>::new(
+          .build_unchecked(ConnectionManager::<diesel::SqliteConnection>::new(
             "invalid-recovery-test-connection-string",
           ));
         let unavailable_db = test_state(
@@ -1275,7 +1274,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
       let inspect = docker.inspect_container(&created.id, None).await.unwrap();
-      let now = chrono::Utc::now().naive_utc();
+      let now = chrono::Utc::now();
       ProcessDb::create_from(
         ProcessDb {
           key: created.id.clone(),

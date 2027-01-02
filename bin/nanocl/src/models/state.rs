@@ -126,11 +126,11 @@ pub struct StateLogsOpts {
   #[clap(last = true, raw = true)]
   pub args: Vec<String>,
   /// Only include logs since unix timestamp
-  #[clap(long)]
-  pub since: Option<i64>,
+  #[clap(long, value_parser = super::parse_log_time, allow_negative_numbers = true)]
+  pub since: Option<chrono::DateTime<chrono::Utc>>,
   /// Only include logs until unix timestamp
-  #[clap(short = 'u')]
-  pub until: Option<i64>,
+  #[clap(short = 'u', value_parser = super::parse_log_time, allow_negative_numbers = true)]
+  pub until: Option<chrono::DateTime<chrono::Utc>>,
   /// If integer only return last n logs, if "all" returns all logs
   #[clap(short = 't')]
   pub tail: Option<String>,

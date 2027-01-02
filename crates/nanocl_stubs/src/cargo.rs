@@ -24,7 +24,7 @@ pub struct Cargo {
   /// Name of the namespace
   pub namespace_name: String,
   /// When the cargo was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Status of the cargo
   pub status: ObjPsStatus,
   /// Specification of the cargo
@@ -60,7 +60,7 @@ pub struct CargoSummary {
   /// Status of the cargo
   pub status: ObjPsStatus,
   /// When the cargo was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Number of instances
   pub instance_total: usize,
   /// Number of running instances
@@ -81,7 +81,7 @@ pub struct CargoInspect {
   /// Name of the namespace
   pub namespace_name: String,
   /// When the cargo was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Number of instances
   pub instance_total: usize,
   /// Number of running instances

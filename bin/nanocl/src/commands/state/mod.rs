@@ -40,6 +40,8 @@ mod status;
 mod stop;
 
 use apply::exec_state_apply;
+#[cfg(not(target_os = "windows"))]
+pub(super) use apply::{apply_cargo, insert_nanocl_group, optional_read};
 use logs::exec_state_logs;
 use man::execute_man;
 use remove::exec_state_remove;

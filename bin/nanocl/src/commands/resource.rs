@@ -107,7 +107,7 @@ mod tests {
   use super::*;
 
   fn reverted_resource(data: serde_json::Value) -> Resource {
-    let created_at = chrono::DateTime::UNIX_EPOCH.naive_utc();
+    let created_at = chrono::DateTime::UNIX_EPOCH;
     Resource {
       kind: "test".into(),
       created_at,

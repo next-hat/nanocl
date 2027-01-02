@@ -80,7 +80,7 @@ pub struct ResourceSpec {
   /// Version of the resource
   pub version: String,
   /// The creation date of the resource
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Resource key associated with the data
   pub resource_key: String,
   /// The data of the resource as a json object
@@ -107,7 +107,7 @@ pub struct Resource {
   /// The kind of the resource
   pub kind: String,
   /// The creation date of the resource
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Specification of the resource
   pub spec: ResourceSpec,
 }
