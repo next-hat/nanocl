@@ -155,6 +155,15 @@ pub(in crate::commands) fn is_managed(
     == Some(key)
 }
 
+/// Pulling images does not require a rollout before the first Start.
+/// A previously created plugin has no replica assignments to replace.
+pub(super) fn should_reload(
+  force_pull: bool,
+  actual: Option<&ObjPsStatusKind>,
+) -> bool {
+  force_pull && actual.is_some_and(|status| *status != ObjPsStatusKind::Create)
+}
+
 /// Always address the local bootstrap socket, independently of CLI context.
 pub(in crate::commands) fn daemon_url(desktop: bool, home: &str) -> String {
   if desktop {
@@ -355,6 +364,15 @@ mod tests {
 
   const PROXY: &str = include_str!("../../../../ncproxy/Statefile.yml");
   const DNS: &str = include_str!("../../../../ncdns/Statefile.yml");
+
+  #[test]
+  fn forced_pull_allows_the_first_plugin_start() {
+    assert!(!should_reload(true, None));
+    assert!(!should_reload(true, Some(&ObjPsStatusKind::Create)));
+    assert!(should_reload(true, Some(&ObjPsStatusKind::Start)));
+    assert!(should_reload(true, Some(&ObjPsStatusKind::Stop)));
+    assert!(!should_reload(false, Some(&ObjPsStatusKind::Start)));
+  }
 
   #[ntex::test]
   async fn cleanup_retries_only_when_the_daemon_is_needed() {

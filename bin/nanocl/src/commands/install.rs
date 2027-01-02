@@ -296,7 +296,6 @@ pub async fn exec_install(args: &InstallOpts) -> IoResult<()> {
   let daemon_url =
     plugins::daemon_url(is_docker_desktop, &nanocld_args.home_dir);
   if is_docker_desktop {
-    Context::ensure()?;
     std::fs::create_dir_all(format!("{}/.nanocl/run", nanocld_args.home_dir))?;
   }
   let client = NanocldClient::connect_to(&ConnectOpts {
@@ -455,14 +454,12 @@ pub async fn exec_install(args: &InstallOpts) -> IoResult<()> {
           let message = |phase: &str| {
             utils::progress::set_state_message(&pg, summary, phase, output)
           };
-          let status = state::apply_cargo(
-            client,
-            key,
-            namespace,
-            &cargo,
-            existing,
+          let reload = plugins::should_reload(
             args.force_pull,
-            message,
+            existing.as_ref().map(|cargo| &cargo.status.actual),
+          );
+          let status = state::apply_cargo(
+            client, key, namespace, &cargo, existing, reload, message,
           )
           .await?;
           message("Waiting for plugin")?;

@@ -24,6 +24,7 @@ use models::ProxyPort;
 const PROXY_KEY: &str = "system.ncproxy";
 const PROXY_KIND: &str = "ncproxy.io/rule";
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+const FORWARD_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 fn proxy_running(status: ObjPsStatusKind, running: usize) -> bool {
   running > 0
@@ -94,9 +95,16 @@ async fn reconcile_ports(
   let candidates = managed.union(&desired).copied().collect::<Vec<_>>();
   for port in candidates {
     let enable = desired.contains(&port);
-    if enable != current.contains(&port)
-      && let Err(err) = change(port, enable).await
-    {
+    let present = current.contains(&port);
+    if !present {
+      managed.remove(&port);
+    }
+    // An identical forward can already belong to another application.
+    // Only a successful expose by this helper establishes ownership.
+    if enable == present {
+      continue;
+    }
+    if let Err(err) = change(port, enable).await {
       log::error!("Unable to set forwarding for {port:?} to {enable}: {err}");
       failure.get_or_insert(err);
       continue;
@@ -113,21 +121,42 @@ async fn reconcile_ports(
   }
 }
 
-async fn sync_proxy(
+fn socket_present(forwards: &[VpnKitPort], socket: &VpnKitPort) -> bool {
+  forwards.iter().any(|port| {
+    matches!(port.proto, Some(VpnKitProtocol::UNIX))
+      && port.in_path == socket.in_path
+      && port.out_path == socket.out_path
+  })
+}
+
+async fn sync_forwards(
   client: &NanocldClient,
   vpnkit: &VpnKitRc,
+  socket: &VpnKitPort,
   managed: &mut BTreeSet<ProxyPort>,
+  idle_check: bool,
 ) -> IoResult<()> {
-  let desired = desired_ports(client).await?;
-  if desired.is_empty() && managed.is_empty() {
-    return Ok(());
-  }
-  let current = vpnkit
-    .list()
-    .await?
+  // Keep the daemon socket independent of proxy state, even when listing
+  // forwards or loading the proxy rules fails.
+  let forwards = vpnkit.list().await;
+  let socket_result = if forwards
+    .as_ref()
+    .is_ok_and(|ports| socket_present(ports, socket))
+  {
+    Ok(())
+  } else {
+    vpnkit.expose_pipe_path(socket).await
+  };
+  let current = forwards?
     .iter()
     .filter_map(ProxyPort::from_forward)
     .collect();
+  // A quiet stream only needs a local VPNKit check while all owned ports
+  // are intact. An event or a reconnect always refreshes the declaration.
+  if idle_check && managed.is_subset(&current) {
+    return Ok(socket_result?);
+  }
+  let desired = desired_ports(client).await?;
   reconcile_ports(managed, desired, &current, async |port, enable| {
     let forward = port.into();
     if enable {
@@ -136,7 +165,8 @@ async fn sync_proxy(
       vpnkit.unexpose_port(&forward).await
     }
   })
-  .await
+  .await?;
+  Ok(socket_result?)
 }
 
 fn is_proxy_rule(actor: &EventActor) -> bool {
@@ -154,23 +184,6 @@ fn affects_proxy(actor: &EventActor, action: &str) -> bool {
     && actor.key.as_deref() == Some(PROXY_KEY))
     || (is_proxy_rule(actor)
       && matches!(action, "create" | "update" | "destroy"))
-}
-
-async fn ensure_socket(
-  vpnkit: &VpnKitRc,
-  socket: &VpnKitPort,
-) -> std::io::Result<()> {
-  if let Err(err) = vpnkit.expose_pipe_path(socket).await {
-    // A daemon resubscription can leave the original socket in place.
-    if !vpnkit.list().await?.iter().any(|port| {
-      matches!(port.proto, Some(VpnKitProtocol::UNIX))
-        && port.in_path == socket.in_path
-        && port.out_path == socket.out_path
-    }) {
-      return Err(err);
-    }
-  }
-  Ok(())
 }
 
 #[ntex::main]
@@ -205,7 +218,7 @@ async fn main() -> std::io::Result<()> {
         log::warn!("Unable to subscribe to nanocl daemon events: {err}")
       }
       Ok(stream) => {
-        let mut socket_ready = false;
+        let mut idle_check = false;
         let mut events = stream.filter(|result| {
           ready(match result {
             Ok(event) => event
@@ -216,37 +229,29 @@ async fn main() -> std::io::Result<()> {
           })
         });
         loop {
-          // Keep the daemon socket available independently of proxy state.
-          if !socket_ready {
-            match ensure_socket(&vpnkit_client, &nanocld_unix_default).await {
-              Ok(()) => socket_ready = true,
-              Err(err) => {
-                log::warn!("Unable to forward the daemon socket: {err}")
-              }
-            }
-          }
-          // A failed pass must not suppress rule changes or require the
-          // proxy to stop and start again. Retry even on a quiet stream.
-          let result =
-            sync_proxy(&nanocl_client, &vpnkit_client, &mut managed).await;
-          if let Err(err) = &result {
-            log::warn!("Unable to synchronize proxy forwards: {err}");
-          }
-          let event = if socket_ready && result.is_ok() {
-            events.next().await
-          } else {
-            match ntex::time::timeout(RETRY_DELAY, events.next()).await {
-              Ok(event) => event,
-              Err(_) => continue,
+          let result = sync_forwards(
+            &nanocl_client,
+            &vpnkit_client,
+            &nanocld_unix_default,
+            &mut managed,
+            idle_check,
+          )
+          .await;
+          let delay = match &result {
+            Ok(()) => FORWARD_CHECK_INTERVAL,
+            Err(err) => {
+              log::warn!("Unable to synchronize VPNKit forwards: {err}");
+              RETRY_DELAY
             }
           };
-          match event {
-            Some(Ok(_)) => {}
-            Some(Err(err)) => {
+          match ntex::time::timeout(delay, events.next()).await {
+            Err(_) => idle_check = result.is_ok(),
+            Ok(Some(Ok(_))) => idle_check = false,
+            Ok(Some(Err(err))) => {
               log::warn!("Unable to read daemon events: {err}");
               break;
             }
-            None => break,
+            Ok(None) => break,
           }
         }
       }
@@ -259,6 +264,27 @@ async fn main() -> std::io::Result<()> {
 mod tests {
   use super::*;
   use ProxyPort::{Tcp, Udp};
+
+  #[test]
+  fn daemon_socket_check_requires_both_unix_paths() {
+    let socket = VpnKitPort {
+      proto: Some(VpnKitProtocol::UNIX),
+      in_path: Some("/guest/nanocl.sock".into()),
+      out_path: Some("/host/nanocl.sock".into()),
+      ..Default::default()
+    };
+    assert!(!socket_present(&[], &socket));
+    assert!(socket_present(std::slice::from_ref(&socket), &socket));
+    let mut other = socket.clone();
+    other.in_path = Some("/guest/other.sock".into());
+    assert!(!socket_present(&[other], &socket));
+    let mut other = socket.clone();
+    other.out_path = Some("/host/other.sock".into());
+    assert!(!socket_present(&[other], &socket));
+    let mut other = socket.clone();
+    other.proto = Some(VpnKitProtocol::TCP);
+    assert!(!socket_present(&[other], &socket));
+  }
 
   #[test]
   fn desktop_forwarding_requires_a_running_proxy_and_proxy_rules() {
@@ -343,6 +369,39 @@ mod tests {
     })
     .await
     .unwrap();
+  }
+
+  #[ntex::test]
+  async fn existing_forwards_are_not_claimed_or_released() {
+    let mut managed = BTreeSet::new();
+    let existing = BTreeSet::from([Tcp(80), Udp(9000)]);
+    let desired = BTreeSet::from([Tcp(80), Tcp(443), Udp(9000)]);
+    let mut changes = Vec::new();
+    reconcile_ports(
+      &mut managed,
+      desired.clone(),
+      &existing,
+      async |port, enable| {
+        changes.push((port, enable));
+        Ok(())
+      },
+    )
+    .await
+    .unwrap();
+    assert_eq!(managed, BTreeSet::from([Tcp(443)]));
+    reconcile_ports(
+      &mut managed,
+      BTreeSet::new(),
+      &desired,
+      async |port, enable| {
+        changes.push((port, enable));
+        Ok(())
+      },
+    )
+    .await
+    .unwrap();
+    assert_eq!(changes, [(Tcp(443), true), (Tcp(443), false)]);
+    assert!(managed.is_empty());
   }
 
   #[ntex::test]

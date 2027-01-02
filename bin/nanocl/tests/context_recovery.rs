@@ -33,6 +33,11 @@ impl ContextFixture {
       .env_remove("CERT_CA")
       .env_remove("COMPLETE")
       .env_remove("NANOCL_HOST")
+      // Docker discovery must use the fixture's configuration, even if
+      // the developer normally selects another host or context.
+      .env_remove("DOCKER_CONTEXT")
+      .env_remove("DOCKER_HOST")
+      .env_remove("DOCKER_CONFIG")
       .output()
       .unwrap()
   }
