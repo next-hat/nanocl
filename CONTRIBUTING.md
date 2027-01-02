@@ -11,7 +11,8 @@ Note: `Nanocl` heavily utilizes [ntex](https://ntex.rs) as **client** and **serv
   * [Ubuntu](#ubuntu)
   * [Rust](#rust)
 * [Running](#running)
-  * [Docker Desktop](#docker-desktop)
+  * [Docker Compose](#docker-compose)
+  * [CLI only](#cli-only)
 * [Testing](#testing)
 * [Useful Command](#useful-command)
 
@@ -97,85 +98,80 @@ Afterwards install rust devtools required to run `Nanocl`
 
 ## Running
 
-Make sure your are in docker group, if not then you can add yourself:
+Run these commands from the repository root. Use a local Docker engine
+without an existing NanoCL installation. The installer reuses any NanoCL
+system containers on that engine.
 
-```sh
-sudo usermod -aG docker $USER
-newgrp docker
+On Linux, make sure your user can run Docker without `sudo`. Add this entry
+to `/etc/hosts` for the development CLI and tests.
+
+```text
+127.0.0.1 nanocl.internal
 ```
 
-Before running `Nanocl` we will need to download and build some docker images:
+Build the development image and compile the services once, then start the stack.
 
 ```sh
 ./scripts/install_dev_image.sh
+cargo make dev
 ```
 
-Then spin up `Nanocl` services using `docker compose`.
+For subsequent starts, run **`cargo make dev`**. It runs `nanocl install`
+with [the local installer](./dev/installer.yml). Docker starts `nanocld` and,
+on Docker Desktop, `ncvpnkit`. The daemon manages `ncproxy` and `ncdns` as
+Cargoes. Each service runs `cargo watch` on its source directory.
 
-> [!NOTE]
-> You need use `vpnkit` profile for docker desktop [see below](#docker-desktop)
+Use `cargo make dev --minimal` to skip plugins or
+`cargo make dev --plugins ncproxy` to install only the proxy.
+Both commands leave previously installed plugins in place.
+
+Open the [API explorer](http://localhost:8585/explorer/) or run
+`cargo make run-cli version`. The development database lives in
+`~/.nanocl_dev/state/store/nanocl.sqlite3`.
+
+To remove the development containers and keep the state directory, run
 
 ```sh
-docker compose up
+cargo make run-cli uninstall -t ./dev/installer.yml
 ```
 
-This starts the daemon with built-in node metrics and bundled SQLite. Use a fresh local state directory. The default development database is `~/.nanocl_dev/state/store/nanocl.sqlite3`.
+### Docker Compose
 
-If you need to work with the proxy or the dns, you can start them with:
+You can also start the daemon with Compose after building the development
+image. Choose one startup method per Docker engine. On Docker Desktop use
+`docker compose --profile vpnkit up -d`.
 
 ```sh
-docker compose --profile proxy --profile dns up
+docker compose up -d
 ```
 
-### Docker Desktop
-
-> [!IMPORTANT]
-> With Docker Desktop you'll need an additional container, to enable it run docker compose with `vpnkit` profile
-> ```sh
-> docker compose --profile vpnkit up
-> ```
-
-If you can have Docker installed normally with his default socket on `/var/run/docker.sock` you can also change the context:
+Once the API explorer opens, you can add both plugins. The root
+[Statefile](./Statefile.yml) uses the same development manifests as
+`cargo make dev`. Target the local daemon even if another CLI context is active.
 
 ```sh
-docker context ls
-docker context use default
+HOST=http://127.0.0.1:8585 cargo make run-cli state apply
 ```
 
-In case you want to be using Docker desktop, you will not be able to reach services that aren't public.
+If you applied the plugins, remove them while the daemon is running.
+Then stop Compose.
 
-Once started, a swagger should be available on [http://localhost:8585/explorer](http://localhost:8585/explorer).
+```sh
+HOST=http://127.0.0.1:8585 cargo make run-cli state remove
+docker compose --profile vpnkit down
+```
 
-<div align="center">
-  <img src="./doc/swagger.png" />
-</div>
+### CLI only
 
 To build just the CLI, run `cargo build --locked -p nanocl` from the repository root.
 Selecting the package keeps the daemon’s Diesel and SQLite features out of the build.
 Add `--features man-pages` to generate the manuals under `bin/nanocl/target/man`.
 The packaging and documentation scripts use their own temporary output directories.
 
-Now you can run the CLI using cargo make
-
-  ```sh
-  cargo make run-cli version
-  ```
-
-> [!IMPORTANT]
-> If you run into a permission deny error with `cargo make run-cli`
-> Be sure to chown your `target` directory, this error occur because it have been mounted by a docker container at first
-> ```sh
-> sudo chown $USER:$USER -R target
-> ```
-
 ## Testing
 
-To run tests, make sure all `Nanocl` services are running with `docker compose up`.<br/>
-You also need theses entries in your `/etc/hosts`
-
-```
-127.0.0.1 nanocl.internal
-```
+Start the full development stack with `cargo make dev` and check the
+`nanocl.internal` entry described under [Running](#running).
 
 - Run all tests
 

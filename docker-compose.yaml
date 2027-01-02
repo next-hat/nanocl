@@ -12,90 +12,11 @@ networks:
       com.docker.network.bridge.name: nanoclbr0
 
 services:
-  ncproxy:
-    container_name: system.ncproxy.c
-    image: ghcr.io/next-hat/nanocl-dev:dev
-    tty: true
-    profiles:
-      - proxy
-    network_mode: host
-    environment:
-      - RUST_BACKTRACE=1
-      - STATE_DIR=${STATE_DIR:-${HOME}/.nanocl_dev/state}/proxy
-      - NANOCL_NODE=nanocl.internal
-    command:
-      - watch
-      - -w
-      - /project/bin/ncproxy/src
-      - -x
-      - run --no-default-features --features dev -p ncproxy -- --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}/proxy
-    labels:
-      - io.nanocl=enabled
-      - io.nanocl.kind=cargo
-      - io.nanocl.c=system.ncproxy
-      - io.nanocl.n=system
-      - io.nanocl.not-init-c=true
-      - io.nanocl.cargo.replica=8939e8d5-8ca1-4fee-9ff2-d8b20c89df4e
-      - io.nanocl.cargo.replica-ordinal=0
-      - io.nanocl.cargo.container=ncproxy
-      - io.nanocl.cargo.role=app
-      - io.nanocl.cargo.essential=true
-      - io.nanocl.cargo.network-mode=host
-      - io.nanocl.cargo.position=0
-    volumes:
-      - type: bind
-        source: .
-        target: /project
-      - nanocl-deps:/project/target
-      - rust-cache:/usr/local/cargo/registry
-      - //run/guest-services/nanocl:/run/nanocl
-      - ${STATE_DIR:-${HOME}/.nanocl_dev/state}/proxy:${STATE_DIR:-${HOME}/.nanocl_dev/state}/proxy
-
-  ncdns:
-    container_name: system.ncdns.c
-    image: ghcr.io/next-hat/nanocl-dev:dev
-    tty: true
-    profiles:
-      - dns
-    network_mode: host
-    environment:
-      - RUST_BACKTRACE=1
-      - STATE_DIR=${STATE_DIR:-${HOME}/.nanocl_dev/state}/dns
-      - NANOCL_NODE=nanocl.internal
-    command:
-      - watch
-      - -w
-      - /project/bin/ncdns/src
-      - -x
-      - run --no-default-features --features dev -p ncdns -- --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}/dns
-    labels:
-      - io.nanocl=enabled
-      - io.nanocl.kind=cargo
-      - io.nanocl.c=system.ncdns
-      - io.nanocl.n=system
-      - io.nanocl.not-init-c=true
-      - io.nanocl.cargo.replica=9318217b-d461-4f5f-a0bb-d73446fdb93b
-      - io.nanocl.cargo.replica-ordinal=0
-      - io.nanocl.cargo.container=ncdns
-      - io.nanocl.cargo.role=app
-      - io.nanocl.cargo.essential=true
-      - io.nanocl.cargo.network-mode=host
-      - io.nanocl.cargo.position=0
-    volumes:
-      - type: bind
-        source: .
-        target: /project
-      - nanocl-deps:/project/target
-      - rust-cache:/usr/local/cargo/registry
-      - //run/guest-services/nanocl:/run/nanocl
-      - ${STATE_DIR:-${HOME}/.nanocl_dev/state}/dns:${STATE_DIR:-${HOME}/.nanocl_dev/state}/dns
-
   nanocld:
     container_name: system.ndaemon.c
     image: ghcr.io/next-hat/nanocl-dev:dev
     tty: true
     hostname: nanocl.internal
-    # network_mode: host
     ports:
       - 8585:8585
       - 9443:9443
@@ -130,18 +51,15 @@ services:
       - -w
       - /project/bin/nanocld/src
       - -x
-      - |
-        run --no-default-features \
-          --features dev \
-          -p nanocld \
-          -- \
-          --hosts unix:///run/nanocl/nanocl.sock \
-          --gid 1001 \
-          --hosts tcp://0.0.0.0:9443 \
-          --cert ./tests/server.crt \
-          --cert-key ./tests/server.key \
-          --cert-ca ./tests/ca.crt \
-          --state-dir ${STATE_DIR:-${HOME}/.nanocl_dev/state}
+      - >-
+        run --no-default-features --features dev -p nanocld --
+        --hosts unix:///run/nanocl/nanocl.sock
+        --gid 1001
+        --hosts tcp://0.0.0.0:9443
+        --cert ./tests/server.crt
+        --cert-key ./tests/server.key
+        --cert-ca ./tests/ca.crt
+        --state-dir "${STATE_DIR:-${HOME}/.nanocl_dev/state}"
 
   ncvpnkit:
     container_name: system.ncvpnkit.c

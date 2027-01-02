@@ -594,7 +594,13 @@ mod tests {
     assert!(error.to_string().to_ascii_lowercase().contains("denied"));
   }
 
-  fn render_installer(channel: &str, is_docker_desktop: bool) -> Statefile {
+  const INSTALLER: &str = include_str!("../../../../installer.yml");
+
+  fn render_installer(
+    template: &str,
+    channel: &str,
+    is_docker_desktop: bool,
+  ) -> Statefile {
     let socket = "/var/run/docker.sock";
     let data = liquid::object!({
       "docker_host": "unix:///var/run/docker.sock",
@@ -610,12 +616,8 @@ mod tests {
       "docker_uds_path": socket,
       "docker_uds_host_path": utils::docker::socket_host_path(socket, is_docker_desktop),
     });
-    let installer = utils::state::compile(
-      include_str!("../../../../installer.yml"),
-      &data,
-      StateRoot::None,
-    )
-    .unwrap();
+    let installer =
+      utils::state::compile(template, &data, StateRoot::None).unwrap();
     serde_yaml::from_str(&installer).unwrap()
   }
 
@@ -623,7 +625,9 @@ mod tests {
   fn installer_uses_embedded_storage_and_metrics() {
     for channel in ["nightly", "stable"] {
       for desktop in [false, true] {
-        let cargoes = render_installer(channel, desktop).cargoes.unwrap();
+        let cargoes = render_installer(INSTALLER, channel, desktop)
+          .cargoes
+          .unwrap();
         assert!(plugins::targets_daemon("system", &cargoes).unwrap());
         assert!(!plugins::targets_daemon("global", &cargoes).unwrap());
         let names = cargoes.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
@@ -644,6 +648,69 @@ mod tests {
             let host = container.container_config.host_config.as_ref().unwrap();
             assert!(host.binds.as_ref().unwrap().iter().any(|b| b == socket));
           }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn dev_installer_bootstraps_only_the_watched_core() {
+    let compose: serde_yaml::Value =
+      serde_yaml::from_str(include_str!("../../../../docker-compose.yaml"))
+        .unwrap();
+    let services = compose["services"].as_mapping().unwrap();
+    assert_eq!(services.len(), 2);
+    for desktop in [false, true] {
+      let state = render_installer(
+        include_str!("../../../../dev/installer.yml"),
+        "nightly",
+        desktop,
+      );
+      let cargoes = state.cargoes.unwrap();
+      assert!(
+        plugins::targets_daemon(state.namespace.as_deref().unwrap(), &cargoes)
+          .unwrap()
+      );
+      let names = cargoes.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+      assert_eq!(
+        names,
+        if desktop {
+          vec!["ndaemon", "ncvpnkit"]
+        } else {
+          vec!["ndaemon"]
+        }
+      );
+      for cargo in &cargoes {
+        let config = &utils::docker::single_application_container(cargo)
+          .unwrap()
+          .container_config;
+        let binary = if cargo.name == "ndaemon" {
+          "nanocld"
+        } else {
+          "ncvpnkit"
+        };
+        let service = &services[binary];
+        assert_eq!(service["image"].as_str(), config.image.as_deref());
+        let compose_cmd: Vec<String> =
+          serde_yaml::from_value(service["command"].clone()).unwrap();
+        let cmd = config.cmd.as_ref().unwrap();
+        assert_eq!(&cmd[..4], &compose_cmd[..4]);
+        assert_eq!(cmd[0], "watch");
+        assert!(cmd[4].contains(&format!("--features dev -p {binary}")));
+        let binds =
+          config.host_config.as_ref().unwrap().binds.as_ref().unwrap();
+        let socket = if desktop {
+          "//run/guest-services/nanocl"
+        } else {
+          "/run/nanocl"
+        };
+        assert!(binds.contains(&format!("{socket}:/run/nanocl")));
+        if cargo.name == "ndaemon" {
+          let ports = cargo.port_bindings.as_ref().unwrap();
+          assert!(
+            ports.contains_key("8585/tcp") && ports.contains_key("9443/tcp")
+          );
+          assert!(binds.iter().any(|b| b == "/tmp/state:/tmp/state"));
         }
       }
     }
@@ -730,7 +797,9 @@ mod tests {
 
   #[test]
   fn system_plugins_cannot_be_bootstrapped_inline() {
-    let mut cargoes = render_installer("nightly", false).cargoes.unwrap();
+    let mut cargoes = render_installer(INSTALLER, "nightly", false)
+      .cargoes
+      .unwrap();
     let mut inline = cargoes[0].clone();
     for plugin in crate::models::INSTALL_PLUGINS {
       inline.name = plugin.name.into();

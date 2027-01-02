@@ -432,6 +432,89 @@ mod tests {
   }
 
   #[test]
+  fn dev_plugins_work_with_the_installer_and_compose() {
+    use nanocld_client::stubs::statefile::{StatefileArgsValue, SubState};
+
+    let root: Statefile =
+      serde_yaml::from_str(include_str!("../../../../../Statefile.yml"))
+        .unwrap();
+    assert!(root.cargoes.is_none());
+    let children = root.sub_states.unwrap();
+    assert_eq!(children.len(), 2);
+    for (plugin, raw, dir) in [
+      (
+        &INSTALL_PLUGINS[0],
+        include_str!("../../../../../dev/bin/ncproxy/Statefile.yml"),
+        "proxy",
+      ),
+      (
+        &INSTALL_PLUGINS[1],
+        include_str!("../../../../../dev/bin/ncdns/Statefile.yml"),
+        "dns",
+      ),
+    ] {
+      let path = format!("./dev/bin/{}/Statefile.yml", plugin.name);
+      let child = children
+        .iter()
+        .find_map(|child| match child {
+          SubState::Definition(def) if def.path == path => Some(def),
+          _ => None,
+        })
+        .unwrap();
+      assert!(child.args.iter().flatten().any(|arg| {
+        arg.name == "compose"
+          && matches!(arg.value, StatefileArgsValue::Boolean(true))
+      }));
+      // State apply reads the YAML before injecting the daemon configuration.
+      serde_yaml::from_str::<Statefile>(raw).unwrap();
+      let data = liquid::object!({
+        "Config": { "state_dir": "/tmp/dev", "gid": 1250 },
+        "Args": { "compose": true },
+      });
+      let yaml = utils::state::compile(raw, &data, StateRoot::None).unwrap();
+      let state: Statefile = serde_yaml::from_str(&yaml).unwrap();
+      assert_eq!(state.group.unwrap(), format!("system.{}", plugin.name));
+      let [declared] = state.cargoes.as_deref().unwrap() else {
+        panic!("expected a single plugin Cargo");
+      };
+      let from_compose = utils::docker::hook_binds(declared).unwrap();
+      for desktop in [false, true] {
+        let cargo =
+          render(plugin, raw, "/tmp/dev", 1250, desktop, "nightly").unwrap();
+        let config = &utils::docker::single_application_container(&cargo)
+          .unwrap()
+          .container_config;
+        assert_eq!(
+          config.image.as_deref(),
+          Some("ghcr.io/next-hat/nanocl-dev:dev")
+        );
+        let cmd = config.cmd.as_ref().unwrap();
+        assert_eq!(
+          &cmd[..4],
+          [
+            "watch",
+            "-w",
+            &format!("/project/bin/{}/src", plugin.name),
+            "-x"
+          ]
+        );
+        assert!(cmd[4].contains(&format!("/tmp/dev/{dir}")));
+        let binds =
+          config.host_config.as_ref().unwrap().binds.as_ref().unwrap();
+        let socket = if desktop {
+          "//run/guest-services/nanocl"
+        } else {
+          "/run/nanocl"
+        };
+        assert!(binds.contains(&format!("{socket}:/run/nanocl")));
+        if desktop {
+          assert_eq!(from_compose.containers, cargo.containers);
+        }
+      }
+    }
+  }
+
+  #[test]
   fn plugin_statefiles_support_both_channels_and_desktop() {
     for (plugin, raw, version, dir) in [
       (&INSTALL_PLUGINS[0], PROXY, "0.17.0", "proxy"),
