@@ -11,7 +11,7 @@ use nanocld_client::{
   stubs::{
     generic::{GenericClause, GenericFilter, NetworkKind},
     proxy::{ProxyRule, ProxyStreamProtocol, ResourceProxyRule},
-    system::{EventActor, EventActorKind, ObjPsStatusKind},
+    system::{Event, EventActor, EventActorKind, ObjPsStatusKind},
   },
 };
 use vpnkitrc::stubs::{VpnKitPort, VpnKitProtocol, VpnKitRc};
@@ -197,6 +197,16 @@ fn affects_proxy(actor: &EventActor, action: &str) -> bool {
       && matches!(action, "create" | "update" | "destroy"))
 }
 
+fn should_sync(event: &Event) -> bool {
+  // An inventory refresh can restore the running instance count without
+  // changing the Cargo status or emitting another Cargo event.
+  event.is_process_inventory_sync()
+    || event
+      .actor
+      .as_ref()
+      .is_some_and(|actor| affects_proxy(actor, &event.action))
+}
+
 #[ntex::main]
 async fn main() -> std::io::Result<()> {
   logger::enable_logger("ncvpnkit");
@@ -232,10 +242,7 @@ async fn main() -> std::io::Result<()> {
         let mut last_desired = None;
         let mut events = stream.filter(|result| {
           ready(match result {
-            Ok(event) => event
-              .actor
-              .as_ref()
-              .is_some_and(|actor| affects_proxy(actor, &event.action)),
+            Ok(event) => should_sync(event),
             Err(_) => true,
           })
         });
@@ -277,6 +284,28 @@ async fn main() -> std::io::Result<()> {
 mod tests {
   use super::*;
   use ProxyPort::{Tcp, Udp};
+
+  #[test]
+  fn inventory_sync_refreshes_proxy_without_a_cargo_transition() {
+    let mut event: Event = serde_json::from_value(serde_json::json!({
+      "Key": "00000000-0000-0000-0000-000000000000",
+      "CreatedAt": "2026-01-01T00:00:00Z",
+      "ExpiresAt": "2026-01-01T01:00:00Z",
+      "ReportingNode": "node",
+      "ReportingController": "nanocl.io/core",
+      "Kind": "normal",
+      "Action": "update",
+      "Reason": "state_sync",
+      "Actor": {"Kind": EventActorKind::Process}
+    }))
+    .unwrap();
+    assert!(should_sync(&event));
+    event.actor.as_mut().unwrap().key = Some("unrelated-container".into());
+    assert!(!should_sync(&event));
+    event.actor.as_mut().unwrap().key = None;
+    event.reason = "health_status".into();
+    assert!(!should_sync(&event));
+  }
 
   #[test]
   fn daemon_socket_check_requires_both_unix_paths() {
