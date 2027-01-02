@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use tabled::Tabled;
@@ -202,11 +201,11 @@ pub struct SecretRow {
   /// The kind of secret
   pub kind: String,
   /// When the secret have been created
-  #[tabled(rename = "CREATED AT")]
-  pub created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the secret have been updated
-  #[tabled(rename = "UPDATED AT")]
-  pub updated_at: String,
+  #[tabled(rename = "UPDATED AT", display = "super::display_datetime")]
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   #[tabled(skip)]
   pub age: String,
 }
@@ -232,25 +231,12 @@ impl From<SecretRow> for SecretCompactRow {
 
 impl From<Secret> for SecretRow {
   fn from(secret: Secret) -> Self {
-    let age =
-      super::format_age(Some(&secret.created_at.and_utc()), chrono::Utc::now());
-    // Get the current timezone
-    let binding = chrono::Local::now();
-    let tz = binding.offset();
-    // Convert the created_at and updated_at to the current timezone
-    let created_at = tz
-      .timestamp_opt(secret.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
-    let updated_at = tz
-      .timestamp_opt(secret.updated_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
+    let age = super::format_age(Some(&secret.created_at), chrono::Utc::now());
     Self {
       name: secret.name,
       kind: secret.kind,
-      created_at: format!("{created_at}"),
-      updated_at: format!("{updated_at}"),
+      created_at: secret.created_at,
+      updated_at: secret.updated_at,
       age,
     }
   }
@@ -336,10 +322,8 @@ mod tests {
 
   #[test]
   fn secret_list_compact_wide_and_quiet() {
-    let created_at =
-      (chrono::Utc::now() - chrono::Duration::days(3)).naive_utc();
-    let updated_at =
-      (chrono::Utc::now() - chrono::Duration::hours(1)).naive_utc();
+    let created_at = chrono::Utc::now() - chrono::Duration::days(3);
+    let updated_at = chrono::Utc::now() - chrono::Duration::hours(1);
     let fixture = || Secret {
       name: "registry-credentials".to_owned(),
       created_at,
@@ -351,8 +335,8 @@ mod tests {
     };
     let row = SecretRow::from(fixture());
     assert_eq!(row.age, "3d");
-    let exact_created_at = row.created_at.clone();
-    let exact_updated_at = row.updated_at.clone();
+    let exact_created_at = super::super::display_datetime(&row.created_at);
+    let exact_updated_at = super::super::display_datetime(&row.updated_at);
     let mut opts =
       GenericListOpts::<super::super::GenericDefaultOpts>::default();
     let compact = SecretArg::render_list(&opts, vec![row]);

@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-  models::{JobObjCreateIn, NodeDb, OperationDb, SystemStateInner},
+  models::{DbUuid, JobObjCreateIn, NodeDb, OperationDb, SystemStateInner},
   objects::generic::ObjCreate,
   repositories::operation::{run_query_owned, transaction},
   tasks::generic::ObjTask,
@@ -388,7 +388,7 @@ impl Fixture {
     NodeDb::create_from(
       NodeDb {
         name: state.inner.config.hostname.clone(),
-        created_at: chrono::Utc::now().naive_utc(),
+        created_at: chrono::Utc::now(),
         endpoint: "mock-only".into(),
         version: crate::vars::VERSION.into(),
         metadata: None,
@@ -653,7 +653,10 @@ impl Fixture {
           .select(resource_incarnations::key)
           .load::<uuid::Uuid>(conn)?;
         let runs = job_runs::table
-          .filter(job_runs::incarnation_key.eq_any(&incarnations))
+          .filter(
+            job_runs::incarnation_key
+              .eq_any(incarnations.iter().copied().map(DbUuid)),
+          )
           .select(job_runs::key)
           .load::<uuid::Uuid>(conn)?;
         diesel::delete(processes::table.filter(processes::node_name.eq(&node)))
@@ -661,32 +664,42 @@ impl Fixture {
         diesel::delete(jobs::table.find(&name)).execute(conn)?;
         diesel::delete(object_process_statuses::table.find(&name))
           .execute(conn)?;
+        diesel::delete(job_run_steps::table.filter(
+          job_run_steps::run_key.eq_any(runs.iter().copied().map(DbUuid)),
+        ))
+        .execute(conn)?;
         diesel::delete(
-          job_run_steps::table.filter(job_run_steps::run_key.eq_any(&runs)),
+          job_runs::table
+            .filter(job_runs::key.eq_any(runs.iter().copied().map(DbUuid))),
         )
         .execute(conn)?;
-        diesel::delete(job_runs::table.filter(job_runs::key.eq_any(&runs)))
-          .execute(conn)?;
         diesel::update(
-          resource_incarnations::table
-            .filter(resource_incarnations::key.eq_any(&incarnations)),
+          resource_incarnations::table.filter(
+            resource_incarnations::key
+              .eq_any(incarnations.iter().copied().map(DbUuid)),
+          ),
         )
-        .set(
-          resource_incarnations::current_operation_key.eq(None::<uuid::Uuid>),
+        .set(resource_incarnations::current_operation_key.eq(None::<DbUuid>))
+        .execute(conn)?;
+        diesel::delete(
+          operations::table.filter(
+            operations::incarnation_key
+              .eq_any(incarnations.iter().copied().map(DbUuid)),
+          ),
         )
         .execute(conn)?;
         diesel::delete(
-          operations::table
-            .filter(operations::incarnation_key.eq_any(&incarnations)),
+          specs::table.filter(
+            specs::incarnation_key
+              .eq_any(incarnations.iter().copied().map(DbUuid)),
+          ),
         )
         .execute(conn)?;
         diesel::delete(
-          specs::table.filter(specs::incarnation_key.eq_any(&incarnations)),
-        )
-        .execute(conn)?;
-        diesel::delete(
-          resource_incarnations::table
-            .filter(resource_incarnations::key.eq_any(&incarnations)),
+          resource_incarnations::table.filter(
+            resource_incarnations::key
+              .eq_any(incarnations.iter().copied().map(DbUuid)),
+          ),
         )
         .execute(conn)?;
         diesel::delete(
@@ -1455,7 +1468,7 @@ async fn job_runtime_delete_rejects_foreign_run_before_local_docker_access() {
   // Process cache. An empty local Docker inventory cannot prove its absence.
   run_query_owned(pool, (), move |conn| {
     transaction(conn, |conn| {
-      diesel::update(operations::table.find(operation))
+      diesel::update(operations::table.find(DbUuid(operation)))
         .set(operations::node_name.eq("other-job-node"))
         .execute(conn)?;
       Ok(())
@@ -2234,7 +2247,6 @@ async fn job_runtime_real_docker_two_runs_keep_independent_history() {
     std::env::var("NANOCL_JOB_REAL_DOCKER_TEST").as_deref(),
     Ok("1")
   );
-  assert!(std::env::var("NANOCL_TEST_STORE_ADDR").is_ok());
   assert!(std::env::var("NANOCL_TEST_STATE_DIR").is_ok());
   let mut fixture =
     Fixture::with_image(Mode::Success, "alpine:latest", true).await;
@@ -2784,9 +2796,7 @@ async fn job_runtime_revert_survives_caller_cancellation_without_starting() {
       .await
       .expect("Competing creation remained blocked after replacement")
       .unwrap_err();
-  // The existing operation transaction adapter preserves the duplicate-index
-  // diagnostic but maps database errors to HTTP 500. Verify that exact rejection
-  // instead of accepting an unrelated creation failure or changing that API here.
+  // SQLite reports the columns of the partial unique index on the live identity.
   assert_eq!(
     conflict.status,
     ntex::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -2794,11 +2804,7 @@ async fn job_runtime_revert_survives_caller_cancellation_without_starting() {
   );
   assert!(
     conflict.msg.contains("Operation transaction")
-      && conflict
-        .msg
-        .to_ascii_lowercase()
-        .contains("duplicate key value")
-      && conflict.msg.contains("resource_incarnations_live_idx"),
+      && conflict.msg.contains("UNIQUE constraint failed: resource_incarnations.resource_kind, resource_incarnations.resource_key"),
     "Expected duplicate live Job rejection, got {conflict}"
   );
   let restored = tokio::time::timeout(Duration::from_secs(30), async {

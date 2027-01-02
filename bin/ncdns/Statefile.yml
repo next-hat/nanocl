@@ -1,0 +1,35 @@
+ApiVersion: v0.20
+Namespace: system
+Group: system.ncdns
+
+Args:
+- Name: nightly
+  Kind: Boolean
+- Name: docker_desktop
+  Kind: Boolean
+
+Cargoes:
+- Name: ncdns
+  NetworkMode: host
+  Containers:
+  - Name: ncdns
+    Image: "ghcr.io/next-hat/ncdns:0.12.0{% if Args.nightly %}-nightly{% endif %}"
+    User: "0:${{ Config.gid }}"
+    Tty: true
+    Env:
+    - STATE_DIR=${{ Config.state_dir }}/dns
+    Cmd:
+    - --state-dir
+    - ${{ Config.state_dir }}/dns
+    - --dns
+    - 1.1.1.1
+    - --dns
+    - 1.0.0.1
+    HostConfig:
+      Binds:
+      # {% if Args.docker_desktop %}
+      - //run/guest-services/nanocl:/run/nanocl
+      # {% else %}
+      - /run/nanocl:/run/nanocl
+      # {% endif %}
+      - ${{ Config.state_dir }}/dns:${{ Config.state_dir }}/dns

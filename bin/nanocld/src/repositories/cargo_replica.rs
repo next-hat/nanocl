@@ -7,7 +7,7 @@ use nanocl_error::io::{IoError, IoResult};
 use crate::{
   models::{
     CargoReplicaAssignment, CargoReplicaDb, CargoReplicaProcessDb,
-    CargoReplicaProcessUpdateDb, CargoReplicaUpdateDb,
+    CargoReplicaProcessUpdateDb, CargoReplicaUpdateDb, DbUuid,
     NewCargoReplicaProcessDb, OperationOwner, Pool,
   },
   schema::{cargo_replica_processes, cargo_replicas, cargoes, nodes},
@@ -32,13 +32,12 @@ impl RepositoryBase for CargoReplicaDb {}
 impl RepositoryBase for CargoReplicaProcessDb {}
 
 fn owned_replica(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   key: uuid::Uuid,
   owner: Option<&OperationOwner>,
 ) -> super::operation::TransactionResult<CargoReplicaDb> {
   let replica = cargo_replicas::table
-    .find(key)
-    .for_update()
+    .find(DbUuid(key))
     .select(CargoReplicaDb::as_select())
     .first::<CargoReplicaDb>(conn)?;
   if let Some(owner) = owner {
@@ -58,7 +57,7 @@ fn owned_replica(
 }
 
 fn validate_attachment(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   replica: &CargoReplicaDb,
   process_key: Option<&str>,
   owner: Option<&OperationOwner>,
@@ -68,7 +67,6 @@ fn validate_attachment(
   };
   let process = crate::schema::processes::table
     .find(key)
-    .for_update()
     .first::<crate::models::ProcessDb>(conn)?;
   process.validate_owned_process(conn, owner, false)?;
   if process.kind != "cargo"
@@ -103,7 +101,7 @@ async fn run_query<T, F>(
 ) -> IoResult<T>
 where
   T: Send + 'static,
-  F: FnOnce(&mut diesel::PgConnection) -> IoResult<T> + Send + 'static,
+  F: FnOnce(&mut diesel::SqliteConnection) -> IoResult<T> + Send + 'static,
 {
   let pool = pool.clone();
   ntex::rt::spawn_blocking(move || {
@@ -186,7 +184,7 @@ enum ReconcileMutation {
 }
 
 fn reconcile_assignments_on_conn<F>(
-  conn: &mut diesel::PgConnection,
+  conn: &mut diesel::SqliteConnection,
   cargo_key: &str,
   selection: &SelectionPlan,
   hook: &mut F,
@@ -197,7 +195,6 @@ where
   cargoes::table
     .find(cargo_key)
     .select(cargoes::key)
-    .for_update()
     .first::<String>(conn)?;
 
   let requested_nodes = placement_node_names(cargo_key, selection)?;
@@ -205,7 +202,6 @@ where
     .filter(nodes::name.eq_any(&requested_nodes))
     .select(nodes::name)
     .order(nodes::name.asc())
-    .for_update()
     .load::<String>(conn)?;
   if locked_nodes != requested_nodes {
     let locked_nodes = locked_nodes.into_iter().collect::<HashSet<_>>();
@@ -226,7 +222,6 @@ where
     .filter(cargo_replicas::cargo_key.eq(cargo_key))
     .order(cargo_replicas::ordinal.asc())
     .select(CargoReplicaDb::as_select())
-    .for_update()
     .load::<CargoReplicaDb>(conn)?;
 
   // Lock existing process mappings before the pure planner can authorize a
@@ -239,10 +234,12 @@ where
       .map(|replica| replica.key)
       .collect::<Vec<_>>();
     cargo_replica_processes::table
-      .filter(cargo_replica_processes::replica_key.eq_any(replica_keys))
+      .filter(
+        cargo_replica_processes::replica_key
+          .eq_any(replica_keys.iter().copied().map(DbUuid)),
+      )
       .select(cargo_replica_processes::replica_key)
       .order(cargo_replica_processes::replica_key.asc())
-      .for_update()
       .load::<uuid::Uuid>(conn)?
       .into_iter()
       .collect::<HashSet<_>>()
@@ -251,19 +248,21 @@ where
     plan_reconciliation(cargo_key, selection, &existing, &mapped_replica_keys)?;
 
   for (key, ordinal, node_name) in &plan.node_updates {
-    diesel::update(cargo_replicas::table.find(key))
+    diesel::update(cargo_replicas::table.find(DbUuid(*key)))
       .set(CargoReplicaUpdateDb::node(node_name.as_deref()))
       .execute(conn)?;
     hook(ReconcileMutation::Reassigned(*ordinal))?;
   }
-  for replica in &plan.creates {
+  for replica in plan.creates {
+    let ordinal = replica.ordinal;
     diesel::insert_into(cargo_replicas::table)
       .values(replica)
       .execute(conn)?;
-    hook(ReconcileMutation::Created(replica.ordinal))?;
+    hook(ReconcileMutation::Created(ordinal))?;
   }
   for replica in plan.deletes.iter().rev() {
-    diesel::delete(cargo_replicas::table.find(replica.key)).execute(conn)?;
+    diesel::delete(cargo_replicas::table.find(DbUuid(replica.key)))
+      .execute(conn)?;
     hook(ReconcileMutation::Deleted(replica.ordinal))?;
   }
 
@@ -289,20 +288,13 @@ where
 impl CargoReplicaDb {
   pub(super) fn runtime_slots_on_conn(
     key: &str,
-    conn: &mut PgConnection,
-    for_update: bool,
+    conn: &mut SqliteConnection,
   ) -> QueryResult<Vec<(Self, CargoReplicaProcessDb)>> {
     let slots = cargo_replicas::table
       .inner_join(cargo_replica_processes::table)
       .filter(cargo_replicas::cargo_key.eq(key))
       .order((cargo_replicas::ordinal, cargo_replica_processes::key));
-    if for_update {
-      // Hold assignments and attachments through the status write. A
-      // Process delete must serialize its ON DELETE SET NULL with this check.
-      slots.for_update().load(conn)
-    } else {
-      slots.load(conn)
-    }
+    slots.load(conn)
   }
 
   pub(crate) async fn runtime_slots(
@@ -311,10 +303,7 @@ impl CargoReplicaDb {
   ) -> IoResult<Vec<(Self, CargoReplicaProcessDb)>> {
     let key = key.to_owned();
     super::operation::run_query_owned(pool, (), move |conn| {
-      Ok(
-        Self::runtime_slots_on_conn(&key, conn, false)
-          .map_err(Self::map_err)?,
-      )
+      Ok(Self::runtime_slots_on_conn(&key, conn).map_err(Self::map_err)?)
     })
     .await
   }
@@ -333,7 +322,6 @@ impl CargoReplicaDb {
       if let Some(owner) = &expected_owner {
         let cargo = cargoes::table
           .find(&cargo_key)
-          .for_update()
           .first::<crate::models::CargoDb>(conn)?;
         if owner.resource_kind != "Cargo"
           || owner.resource_key != cargo.key
@@ -392,9 +380,7 @@ impl CargoReplicaDb {
       "Interrupted while reconciling Cargo replica assignments",
       move |conn| {
         conn
-          .build_transaction()
-          .serializable()
-          .run::<_, CargoReplicaTransactionError, _>(|conn| {
+          .immediate_transaction::<_, CargoReplicaTransactionError, _>(|conn| {
             reconcile_assignments_on_conn(
               conn, &cargo_key, &selection, &mut hook,
             )
@@ -432,7 +418,7 @@ impl CargoReplicaDb {
       "Interrupted while reading Cargo replica",
       move |conn| {
         cargo_replicas::table
-          .find(key)
+          .find(DbUuid(key))
           .select(Self::as_select())
           .first(conn)
           .map_err(map_replica_error)
@@ -482,7 +468,7 @@ impl CargoReplicaProcessDb {
       )?;
       Ok(
         diesel::insert_into(cargo_replica_processes::table)
-          .values(&process)
+          .values(process)
           .returning(Self::as_returning())
           .get_result(conn)?,
       )
@@ -521,8 +507,7 @@ impl CargoReplicaProcessDb {
     let expected_owner = owner.clone();
     super::operation::run_mutation_owned(pool, keepalive, owner, move |conn| {
       let mapping = cargo_replica_processes::table
-        .find(key)
-        .for_update()
+        .find(DbUuid(key))
         .select(Self::as_select())
         .first::<Self>(conn)?;
       let replica =
@@ -534,7 +519,7 @@ impl CargoReplicaProcessDb {
         expected_owner.as_ref(),
       )?;
       Ok(
-        diesel::update(cargo_replica_processes::table.find(key))
+        diesel::update(cargo_replica_processes::table.find(DbUuid(key)))
           .set(&update)
           .returning(Self::as_returning())
           .get_result(conn)?,
@@ -558,9 +543,10 @@ impl CargoReplicaProcessDb {
       keys.sort_unstable();
       keys.dedup();
       let mappings = cargo_replica_processes::table
-        .filter(cargo_replica_processes::key.eq_any(&keys))
+        .filter(
+          cargo_replica_processes::key.eq_any(keys.iter().copied().map(DbUuid)),
+        )
         .order(cargo_replica_processes::key.asc())
-        .for_update()
         .select(Self::as_select())
         .load::<Self>(conn)?;
       if mappings
@@ -585,9 +571,9 @@ impl CargoReplicaProcessDb {
           )?;
         }
       }
-      let now = chrono::Utc::now().naive_utc();
+      let now = chrono::Utc::now();
       for (key, process_key, essential) in &attachments {
-        diesel::update(cargo_replica_processes::table.find(key))
+        diesel::update(cargo_replica_processes::table.find(DbUuid(*key)))
           .set((
             cargo_replica_processes::process_key.eq(process_key),
             cargo_replica_processes::essential.eq(essential),
@@ -597,7 +583,10 @@ impl CargoReplicaProcessDb {
       }
       Ok(
         cargo_replica_processes::table
-          .filter(cargo_replica_processes::key.eq_any(&keys))
+          .filter(
+            cargo_replica_processes::key
+              .eq_any(keys.iter().copied().map(DbUuid)),
+          )
           .order(cargo_replica_processes::key.asc())
           .select(Self::as_select())
           .load(conn)?,
@@ -615,8 +604,7 @@ impl CargoReplicaProcessDb {
     let expected_owner = owner.clone();
     super::operation::run_mutation_owned(pool, keepalive, owner, move |conn| {
       let Some(mapping) = cargo_replica_processes::table
-        .find(key)
-        .for_update()
+        .find(DbUuid(key))
         .select(Self::as_select())
         .first::<Self>(conn)
         .optional()?
@@ -624,7 +612,8 @@ impl CargoReplicaProcessDb {
         return Ok(());
       };
       owned_replica(conn, mapping.replica_key, expected_owner.as_ref())?;
-      diesel::delete(cargo_replica_processes::table.find(key)).execute(conn)?;
+      diesel::delete(cargo_replica_processes::table.find(DbUuid(key)))
+        .execute(conn)?;
       Ok(())
     })
     .await
@@ -660,7 +649,7 @@ impl CargoReplicaProcessDb {
       "Interrupted while listing Cargo replica processes",
       move |conn| {
         cargo_replica_processes::table
-          .filter(cargo_replica_processes::replica_key.eq(replica_key))
+          .filter(cargo_replica_processes::replica_key.eq(DbUuid(replica_key)))
           .order((
             cargo_replica_processes::role.asc(),
             cargo_replica_processes::container_name.asc(),
@@ -687,7 +676,7 @@ impl CargoReplicaProcessDb {
       "Interrupted while finding Cargo replica process",
       move |conn| {
         cargo_replica_processes::table
-          .filter(cargo_replica_processes::replica_key.eq(replica_key))
+          .filter(cargo_replica_processes::replica_key.eq(DbUuid(replica_key)))
           .filter(cargo_replica_processes::role.eq(role))
           .filter(cargo_replica_processes::container_name.eq(container_name))
           .select(Self::as_select())
@@ -723,7 +712,7 @@ impl CargoReplicaProcessDb {
       "Interrupted while promoting Cargo replica processes",
       move |conn| {
         conn
-          .transaction::<_, diesel::result::Error, _>(|conn| {
+          .immediate_transaction::<_, diesel::result::Error, _>(|conn| {
             let mut keys = attachments
               .iter()
               .map(|(key, _, _)| *key)
@@ -731,17 +720,19 @@ impl CargoReplicaProcessDb {
             keys.sort_unstable();
             keys.dedup();
             let locked = cargo_replica_processes::table
-              .filter(cargo_replica_processes::key.eq_any(&keys))
+              .filter(
+                cargo_replica_processes::key
+                  .eq_any(keys.iter().copied().map(DbUuid)),
+              )
               .order(cargo_replica_processes::key.asc())
               .select(cargo_replica_processes::key)
-              .for_update()
               .load::<uuid::Uuid>(conn)?;
             if locked != keys {
               return Err(diesel::result::Error::NotFound);
             }
-            let now = chrono::Utc::now().naive_utc();
+            let now = chrono::Utc::now();
             for (key, process_key, essential) in &attachments {
-              diesel::update(cargo_replica_processes::table.find(key))
+              diesel::update(cargo_replica_processes::table.find(DbUuid(*key)))
                 .set((
                   cargo_replica_processes::process_key.eq(process_key),
                   cargo_replica_processes::essential.eq(essential),
@@ -750,7 +741,10 @@ impl CargoReplicaProcessDb {
                 .execute(conn)?;
             }
             cargo_replica_processes::table
-              .filter(cargo_replica_processes::key.eq_any(keys))
+              .filter(
+                cargo_replica_processes::key
+                  .eq_any(keys.iter().copied().map(DbUuid)),
+              )
               .order(cargo_replica_processes::key.asc())
               .select(Self::as_select())
               .load(conn)
@@ -781,7 +775,7 @@ impl CargoReplicaProcessDb {
       pool,
       "Interrupted while attaching Cargo replica process",
       move |conn| {
-        diesel::update(cargo_replica_processes::table.find(key))
+        diesel::update(cargo_replica_processes::table.find(DbUuid(key)))
           .set(update)
           .returning(Self::as_returning())
           .get_result(conn)
@@ -798,7 +792,7 @@ impl CargoReplicaProcessDb {
       pool,
       "Interrupted while deleting Cargo replica process",
       move |conn| {
-        diesel::delete(cargo_replica_processes::table.find(key))
+        diesel::delete(cargo_replica_processes::table.find(DbUuid(key)))
           .execute(conn)
           .map(|_| ())
           .map_err(map_process_error)
@@ -863,7 +857,7 @@ mod tests {
       pool,
       "Interrupted while assigning Cargo replica",
       move |conn| {
-        diesel::update(cargo_replicas::table.find(key))
+        diesel::update(cargo_replicas::table.find(DbUuid(key)))
           .set(update)
           .returning(CargoReplicaDb::as_returning())
           .get_result(conn)
@@ -878,7 +872,7 @@ mod tests {
       pool,
       "Interrupted while deleting Cargo replica",
       move |conn| {
-        diesel::delete(cargo_replicas::table.find(key))
+        diesel::delete(cargo_replicas::table.find(DbUuid(key)))
           .execute(conn)
           .map(|_| ())
           .map_err(map_replica_error)
@@ -916,7 +910,7 @@ mod tests {
       "Interrupted while reading Cargo replica process",
       move |conn| {
         cargo_replica_processes::table
-          .find(key)
+          .find(DbUuid(key))
           .select(CargoReplicaProcessDb::as_select())
           .first(conn)
           .map_err(map_process_error)
@@ -1074,7 +1068,7 @@ mod tests {
     NodeDb::create_from(
       NodeDb {
         name: name.to_owned(),
-        created_at: chrono::Utc::now().naive_utc(),
+        created_at: chrono::Utc::now(),
         endpoint: "tcp://127.0.0.1:0".to_owned(),
         version: vars::VERSION.to_owned(),
         metadata: None,
@@ -1104,7 +1098,7 @@ mod tests {
         .map(|(node_name, replicas)| SelectionAssignment {
           node: NodeDb {
             name: (*node_name).to_owned(),
-            created_at: chrono::Utc::now().naive_utc(),
+            created_at: chrono::Utc::now(),
             endpoint: "tcp://127.0.0.1:0".to_owned(),
             version: vars::VERSION.to_owned(),
             metadata: None,
@@ -1365,7 +1359,7 @@ mod tests {
     let raw_roles =
       run_query(pool, "Reading raw Cargo process roles", move |conn| {
         cargo_replica_processes::table
-          .filter(cargo_replica_processes::replica_key.eq(replica.key))
+          .filter(cargo_replica_processes::replica_key.eq(DbUuid(replica.key)))
           .order(cargo_replica_processes::role.asc())
           .select(cargo_replica_processes::role)
           .load::<String>(conn)
@@ -1422,10 +1416,13 @@ mod tests {
     );
     assert_error_kind(
       run_query(pool, "Inserting invalid Cargo process role", move |conn| {
+        let now = chrono::Utc::now();
         diesel::insert_into(cargo_replica_processes::table)
           .values((
-            cargo_replica_processes::key.eq(uuid::Uuid::new_v4()),
-            cargo_replica_processes::replica_key.eq(replica.key),
+            cargo_replica_processes::created_at.eq(now),
+            cargo_replica_processes::updated_at.eq(now),
+            cargo_replica_processes::key.eq(DbUuid(uuid::Uuid::new_v4())),
+            cargo_replica_processes::replica_key.eq(DbUuid(replica.key)),
             cargo_replica_processes::container_name.eq("sidecar"),
             cargo_replica_processes::role.eq("sidecar"),
             cargo_replica_processes::essential.eq(true),

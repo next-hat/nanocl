@@ -181,7 +181,9 @@ pub(super) async fn inspect(
   Ok(runtime)
 }
 
-fn running_since(runtime: &ContainerInspectResponse) -> IoResult<&str> {
+fn running_since(
+  runtime: &ContainerInspectResponse,
+) -> IoResult<chrono::DateTime<chrono::Utc>> {
   runtime
     .state
     .as_ref()
@@ -192,7 +194,8 @@ fn running_since(runtime: &ContainerInspectResponse) -> IoResult<&str> {
         && s.dead != Some(true)
     })
     .and_then(|s| s.started_at.as_deref())
-    .filter(|s| !s.is_empty())
+    .and_then(|value| value.parse::<chrono::DateTime<chrono::Utc>>().ok())
+    .filter(|time| time.timestamp_nanos_opt().is_some())
     .ok_or_else(|| conflict("Docker cannot confirm a stable running instance"))
 }
 
@@ -252,7 +255,7 @@ pub(super) fn target(
   Ok(ResizeTarget {
     id: id.to_owned(),
     limits: limits.clone(),
-    started_at: running_since(runtime)?.into(),
+    started_at: running_since(runtime)?,
     update,
   })
 }
@@ -464,7 +467,7 @@ mod tests {
     step.state = "Unknown".into();
     assert!(step_target(&step).is_err());
     step.state = "Succeeded".into();
-    step.finished_at = Some(chrono::NaiveDateTime::default());
+    step.finished_at = Some(chrono::DateTime::<chrono::Utc>::default());
     assert_eq!(step_target(&step).unwrap(), None);
   }
 
@@ -542,7 +545,7 @@ mod tests {
       }),
       state: Some(ContainerState {
         running: Some(true),
-        started_at: Some("generation-a".into()),
+        started_at: Some("2026-01-01T00:00:00.000000001Z".into()),
         ..Default::default()
       }),
       ..Default::default()
@@ -717,7 +720,7 @@ mod tests {
       }),
       state: Some(ContainerState {
         running: Some(true),
-        started_at: Some("generation-a".into()),
+        started_at: Some("2026-01-01T00:00:00.000000001Z".into()),
         ..Default::default()
       }),
       ..Default::default()
@@ -748,7 +751,7 @@ mod tests {
       host_config: Some(HostConfig::default()),
       state: Some(ContainerState {
         running: Some(true),
-        started_at: Some("generation-a".into()),
+        started_at: Some("2026-01-01T00:00:00.000000001Z".into()),
         ..Default::default()
       }),
       ..Default::default()
@@ -770,7 +773,8 @@ mod tests {
     runtime.id = Some("replacement".into());
     assert!(confirmed(&selected, &runtime).is_err());
     runtime.id = Some("id".into());
-    runtime.state.as_mut().unwrap().started_at = Some("generation-b".into());
+    runtime.state.as_mut().unwrap().started_at =
+      Some("2026-01-01T00:00:00.000000002Z".into());
     assert!(confirmed(&selected, &runtime).is_err());
     runtime.host_config = None;
     assert!(target("id", &runtime, &limits, false).is_err());

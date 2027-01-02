@@ -128,7 +128,7 @@ mod tests {
   #[ntex::test]
   async fn job_history_and_runs_retain_configurations_after_recreation() {
     // Use the shared integration fixture, including its prepared CI defaults.
-    // NANOCL_TEST_STORE_ADDR and NANOCL_TEST_STATE_DIR remain optional overrides.
+    // NANOCL_TEST_STATE_DIR overrides the test installation directory.
     let system = gen_default_test_system().await;
     let state = system.state.clone();
     let server = web::test::server(async move |_| {

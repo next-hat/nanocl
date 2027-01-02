@@ -1,12 +1,12 @@
 //! Fence Docker updates with the existing lifecycle mutex. Only publish a
-//! revision after readback. SQL retries never repeat a Docker operation.
+//! revision after readback. Keep Docker operations outside the transaction.
 use super::generic::*;
 use super::operation::{
   self, TransactionResult, conflict, run_query_owned, transaction,
 };
 use crate::{
   models::{
-    CargoDb, CargoReplicaDb, CreationSpecs, DistributedMutexDb, JobDb,
+    CargoDb, CargoReplicaDb, CreationSpecs, DbUuid, DistributedMutexDb, JobDb,
     JobRunDb, JobRunStepDb, ObjPsStatusDb, OperationDb, OperationGuard, Pool,
     ResizeSnapshot, ResourceIncarnationDb, SpecDb,
   },
@@ -34,7 +34,7 @@ fn cargo_status(
 }
 
 fn snapshot(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   op: &OperationDb,
   options: &ContainerResizeOptions,
 ) -> TransactionResult<(ResourceIncarnationDb, ResizeSnapshot)> {
@@ -48,8 +48,7 @@ fn snapshot(
   }
   if let Some(previous) = identity.current_operation_key
     && operations::table
-      .find(previous)
-      .for_update()
+      .find(DbUuid(previous))
       .first::<OperationDb>(conn)?
       .outcome
       .is_none()
@@ -57,8 +56,7 @@ fn snapshot(
     return Err(conflict("Pending lifecycle operation"));
   }
   let mutex = distributed_mutexes::table
-    .find(op.key)
-    .for_update()
+    .find(DbUuid(op.key))
     .first::<DistributedMutexDb>(conn)?;
   if mutex.resource_kind != op.resource_kind
     || mutex.resource_key != *key
@@ -70,10 +68,7 @@ fn snapshot(
   }
   let snapshot = match op.resource_kind.as_str() {
     "Cargo" => {
-      let live = cargoes::table
-        .find(key)
-        .for_update()
-        .first::<CargoDb>(conn)?;
+      let live = cargoes::table.find(key).first::<CargoDb>(conn)?;
       if live.incarnation_key != identity.key
         || live.spec_key != options.expected_spec_key
         || options.expected_run_key.is_some()
@@ -82,14 +77,13 @@ fn snapshot(
       }
       let status = object_process_statuses::table
         .find(live.status_key)
-        .for_update()
         .first::<ObjPsStatusDb>(conn)?;
       let status = cargo_status(&status.wanted, &status.actual)?;
-      let slots = CargoReplicaDb::runtime_slots_on_conn(key, conn, true)?;
+      let slots = CargoReplicaDb::runtime_slots_on_conn(key, conn)?;
       ResizeSnapshot::Cargo { slots, status }
     }
     "Job" => {
-      let live = jobs::table.find(key).for_update().first::<JobDb>(conn)?;
+      let live = jobs::table.find(key).first::<JobDb>(conn)?;
       if live.incarnation_key != identity.key
         || live.spec_key != options.expected_spec_key
         || live.current_run_key != options.expected_run_key
@@ -98,16 +92,13 @@ fn snapshot(
       }
       let mut steps = Vec::new();
       let local_run = if let Some(id) = live.current_run_key {
-        let run = job_runs::table
-          .find(id)
-          .for_update()
-          .first::<JobRunDb>(conn)?;
+        let run = job_runs::table.find(DbUuid(id)).first::<JobRunDb>(conn)?;
         if run.incarnation_key != identity.key || run.job_name != *key {
           return Err(conflict("Job run belongs to another incarnation"));
         }
         if run.finished_at.is_none() {
           let start = operations::table
-            .find(run.operation_key)
+            .find(DbUuid(run.operation_key))
             .first::<OperationDb>(conn)?;
           if run.cancellation_requested
             || !matches!(run.state.as_str(), "Running" | "Pending")
@@ -122,9 +113,8 @@ fn snapshot(
           }
           if start.node_name == op.node_name {
             steps = job_run_steps::table
-              .filter(job_run_steps::run_key.eq(id))
+              .filter(job_run_steps::run_key.eq(DbUuid(id)))
               .order(job_run_steps::step_index)
-              .for_update()
               .load::<JobRunStepDb>(conn)?;
             Some(run)
           } else if options.verify_only {
@@ -190,21 +180,22 @@ impl ResizeSnapshot {
           // their exact mutex in the same transaction as the final check.
           return operation::delete_exact_mutex(conn, &op);
         }
+        let (spec_key, created_at) = (spec.key, spec.created_at);
         diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .execute(conn)?;
         operation::accept_on_conn(conn, &identity, &op)?;
         match &self {
           Self::Cargo { .. } => {
             diesel::update(cargoes::table.find(&op.resource_key))
-              .set(cargoes::spec_key.eq(spec.key))
+              .set(cargoes::spec_key.eq(DbUuid(spec_key)))
               .execute(conn)?;
           }
           Self::Job { .. } => {
             diesel::update(jobs::table.find(&op.resource_key))
               .set((
-                jobs::spec_key.eq(spec.key),
-                jobs::updated_at.eq(spec.created_at),
+                jobs::spec_key.eq(DbUuid(spec_key)),
+                jobs::updated_at.eq(created_at),
               ))
               .execute(conn)?;
           }
@@ -240,13 +231,13 @@ impl CargoDb {
   ) -> IoResult<Option<(uuid::Uuid, CreationSpecs)>> {
     run_query_owned(pool, (), move |conn| {
       let mut query = operations::table
-        .filter(operations::incarnation_key.eq(incarnation))
+        .filter(operations::incarnation_key.eq(DbUuid(incarnation)))
         .filter(operations::resource_kind.eq("Cargo"))
         .filter(operations::action.eq("resize"))
         .filter(operations::outcome.eq("completed"))
         .into_boxed();
       if let Some(key) = spec {
-        query = query.filter(operations::spec_key.eq(key));
+        query = query.filter(operations::spec_key.eq(DbUuid(key)));
       }
       let row = query
         .order((operations::completed_at.desc(), operations::key.desc()))

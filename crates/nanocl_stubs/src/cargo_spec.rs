@@ -1559,7 +1559,7 @@ pub struct CargoSpecRevision {
   /// Version of the spec
   pub version: String,
   /// Creation date of the cargo spec
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Name of the cargo
   pub name: String,
   /// Metadata of the cargo (user defined)

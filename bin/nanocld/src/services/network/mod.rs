@@ -45,7 +45,7 @@ mod tests {
     NodeDb::create_if_not_exists(
       &NodeDb {
         name: node_name.clone(),
-        created_at: chrono::Utc::now().naive_utc(),
+        created_at: chrono::Utc::now(),
         endpoint: "unix:///var/run/docker.sock".to_owned(),
         version: crate::vars::VERSION.to_owned(),
         metadata: None,

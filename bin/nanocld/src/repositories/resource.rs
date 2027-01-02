@@ -18,7 +18,8 @@ use nanocl_stubs::{
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
   models::{
-    ColumnType, Pool, ResourceDb, ResourceKindDb, ResourceUpdateDb, SpecDb,
+    ColumnType, DbUuid, Pool, ResourceDb, ResourceKindDb, ResourceUpdateDb,
+    SpecDb,
   },
   schema::{resources, specs},
   utils,
@@ -51,7 +52,7 @@ impl RepositoryBase for ResourceDb {
         (ColumnType::Timestamptz, "resources.created_at"),
       ),
       ("kind", (ColumnType::Text, "resources.kind")),
-      ("spec_key", (ColumnType::Text, "resources.spec_key")),
+      ("spec_key", (ColumnType::Uuid, "resources.spec_key")),
       ("data", (ColumnType::Json, "specs.data")),
       ("metadata", (ColumnType::Json, "specs.metadata")),
     ])
@@ -78,7 +79,7 @@ impl RepositoryReadBy for ResourceDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = resources::table
@@ -101,8 +102,11 @@ impl RepositoryReadBy for ResourceDb {
 impl RepositoryCountBy for ResourceDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = resources::table
       .inner_join(crate::schema::specs::table)
       .into_boxed();
@@ -138,7 +142,7 @@ impl ResourceDb {
     key: &str,
     limit: Option<i64>,
     offset: Option<i64>,
-  ) -> specs::BoxedQuery<'_, diesel::pg::Pg> {
+  ) -> specs::BoxedQuery<'_, diesel::sqlite::Sqlite> {
     let mut query = specs::table
       .filter(specs::kind_name.eq("Resource"))
       .filter(specs::kind_key.eq(key))
@@ -181,7 +185,7 @@ impl ResourceDb {
     let key = key.to_owned();
     super::operation::run_query_owned(pool, (), move |conn| {
       Self::history_query(&key, None, None)
-        .filter(specs::key.eq(revision))
+        .filter(specs::key.eq(DbUuid(revision)))
         .first::<SpecDb>(conn)
         .optional()
         .map_err(Self::map_err)?
@@ -219,7 +223,7 @@ impl ResourceDb {
     let (kind, version) = ResourceDb::parse_kind(&item.kind, pool).await?;
     let spec = SpecDb {
       key: uuid::Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       kind_name: "Resource".to_owned(),
       incarnation_key: None,
       kind_key: item.name.to_owned(),
@@ -229,17 +233,17 @@ impl ResourceDb {
     };
     let new_item = ResourceDb {
       key: item.name.to_owned(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       kind,
       spec_key: spec.key.to_owned(),
     };
     super::operation::run_query_owned(pool, (), move |conn| {
       super::operation::transaction(conn, |conn| {
         let spec = diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .get_result::<SpecDb>(conn)?;
         let resource = diesel::insert_into(resources::table)
-          .values(&new_item)
+          .values(new_item)
           .get_result::<ResourceDb>(conn)?;
         Ok(resource.with_spec(&spec))
       })
@@ -257,7 +261,7 @@ impl ResourceDb {
     let (_, version) = ResourceDb::parse_kind(&item.kind, pool).await?;
     let spec = SpecDb {
       key: uuid::Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       kind_name: "Resource".to_owned(),
       incarnation_key: None,
       kind_key: resource.spec.resource_key,
@@ -272,10 +276,10 @@ impl ResourceDb {
     super::operation::run_query_owned(pool, (), move |conn| {
       super::operation::transaction(conn, |conn| {
         let spec = diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .get_result::<SpecDb>(conn)?;
         let resource = diesel::update(resources::table.find(&key))
-          .set(&resource_update)
+          .set(resource_update)
           .get_result::<ResourceDb>(conn)?;
         Ok(resource.with_spec(&spec))
       })
@@ -463,16 +467,15 @@ mod tests {
   #[test]
   fn resource_history_query_paginates_before_loading_with_scoped_order() {
     let query = ResourceDb::history_query("shared-name", Some(100), Some(20));
-    let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
-    assert!(sql.contains("\"specs\".\"kind_name\" = $1"), "{sql}");
-    assert!(sql.contains("\"specs\".\"kind_key\" = $2"), "{sql}");
+    let sql =
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string();
+    assert!(sql.contains("`specs`.`kind_name` = ?"), "{sql}");
+    assert!(sql.contains("`specs`.`kind_key` = ?"), "{sql}");
     assert!(
-      sql.contains(
-        "ORDER BY \"specs\".\"created_at\" DESC, \"specs\".\"key\" DESC"
-      ),
+      sql.contains("ORDER BY `specs`.`created_at` DESC, `specs`.`key` DESC"),
       "{sql}"
     );
-    assert!(sql.contains("LIMIT $3 OFFSET $4"), "{sql}");
+    assert!(sql.contains("LIMIT ? OFFSET ?"), "{sql}");
     assert!(
       sql.contains("[\"Resource\", \"shared-name\", 100, 20]"),
       "{sql}"
@@ -482,13 +485,12 @@ mod tests {
   #[test]
   fn resource_history_query_scopes_kind_and_name_without_truncation() {
     let query = ResourceDb::history_query("shared-name", None, None);
-    let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
-    assert!(sql.contains("\"specs\".\"kind_name\" = $1"), "{sql}");
-    assert!(sql.contains("\"specs\".\"kind_key\" = $2"), "{sql}");
+    let sql =
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string();
+    assert!(sql.contains("`specs`.`kind_name` = ?"), "{sql}");
+    assert!(sql.contains("`specs`.`kind_key` = ?"), "{sql}");
     assert!(
-      sql.contains(
-        "ORDER BY \"specs\".\"created_at\" DESC, \"specs\".\"key\" DESC"
-      ),
+      sql.contains("ORDER BY `specs`.`created_at` DESC, `specs`.`key` DESC"),
       "{sql}"
     );
     assert!(sql.contains("[\"Resource\", \"shared-name\"]"), "{sql}");
@@ -496,11 +498,12 @@ mod tests {
 
     let revision = uuid::Uuid::from_u128(1);
     let query = ResourceDb::history_query("shared-name", None, None)
-      .filter(specs::key.eq(revision));
-    let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
-    assert!(sql.contains("\"specs\".\"kind_name\" = $1"), "{sql}");
-    assert!(sql.contains("\"specs\".\"kind_key\" = $2"), "{sql}");
-    assert!(sql.contains("\"specs\".\"key\" = $3"), "{sql}");
+      .filter(specs::key.eq(DbUuid(revision)));
+    let sql =
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string();
+    assert!(sql.contains("`specs`.`kind_name` = ?"), "{sql}");
+    assert!(sql.contains("`specs`.`kind_key` = ?"), "{sql}");
+    assert!(sql.contains("`specs`.`key` = ?"), "{sql}");
     assert!(sql.contains(&revision.to_string()), "{sql}");
   }
 }

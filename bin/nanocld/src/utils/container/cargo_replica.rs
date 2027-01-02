@@ -432,7 +432,7 @@ mod tests {
   fn node(name: &str) -> NodeDb {
     NodeDb {
       name: name.to_owned(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       endpoint: format!("tcp://{name}:8585"),
       version: vars::VERSION.to_owned(),
       metadata: None,
@@ -461,8 +461,8 @@ mod tests {
       cargo_key: CARGO_KEY.to_owned(),
       ordinal,
       node_name: node_name.map(str::to_owned),
-      created_at: chrono::Utc::now().naive_utc(),
-      updated_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
+      updated_at: chrono::Utc::now(),
     }
   }
 
@@ -474,8 +474,8 @@ mod tests {
         cargo_key: CARGO_KEY.to_owned(),
         ordinal: assignment.ordinal,
         node_name: assignment.node_name.clone(),
-        created_at: chrono::Utc::now().naive_utc(),
-        updated_at: chrono::Utc::now().naive_utc(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
       })
       .collect()
   }

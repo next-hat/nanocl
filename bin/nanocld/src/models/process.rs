@@ -48,9 +48,9 @@ pub struct ProcessDb {
   /// The key of the process
   pub key: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Last time the instance was updated
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// Name of the process
   pub name: String,
   /// Kind of the process (Job, Vm, Cargo)
@@ -69,7 +69,7 @@ pub struct ProcessDb {
 pub struct ProcessUpdateDb {
   pub key: Option<String>,
   /// Last time the instance was updated
-  pub updated_at: Option<chrono::NaiveDateTime>,
+  pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
   /// Name of instance
   pub name: Option<String>,
   // The updated at data
@@ -97,6 +97,7 @@ impl TryFrom<ProcessDb> for Process {
 
 impl From<&ProcessPartial> for ProcessDb {
   fn from(model: &ProcessPartial) -> Self {
+    let now = chrono::Utc::now();
     Self {
       key: model.key.clone(),
       name: model.name.clone(),
@@ -104,10 +105,8 @@ impl From<&ProcessPartial> for ProcessDb {
       data: model.data.clone(),
       node_name: model.node_name.clone(),
       kind_key: model.kind_key.clone(),
-      created_at: model
-        .created_at
-        .unwrap_or_else(|| chrono::Utc::now().naive_utc()),
-      updated_at: chrono::Utc::now().naive_utc(),
+      created_at: model.created_at.unwrap_or(now),
+      updated_at: now,
     }
   }
 }

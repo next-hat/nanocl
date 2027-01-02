@@ -3217,7 +3217,7 @@ mod tests {
         data: serde_json::to_value(&app.data).unwrap(),
         node_name: system.state.inner.config.hostname.clone(),
         kind_key: KEY.to_owned(),
-        created_at: Some(chrono::Utc::now().naive_utc()),
+        created_at: Some(chrono::Utc::now()),
       },
       &system.state.inner.pool,
     )

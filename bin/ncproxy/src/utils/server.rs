@@ -23,8 +23,14 @@ pub fn generate(state: &SystemStateRef) -> IoResult<ntex::server::Server> {
     },
   );
   std::fs::create_dir_all("/run/nanocl")?;
-  server =
-    server.bind_uds("/run/nanocl/proxy.sock", ntex::SharedCfg::default())?;
+  let path = "/run/nanocl/proxy.sock";
+  server = server.bind_uds(path, ntex::SharedCfg::default())?;
+  // The plugin starts after nanocld and creates a fresh socket on every bind.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+  }
   #[cfg(feature = "dev")]
   {
     server = server.bind("0.0.0.0:8686", ntex::SharedCfg::default())?;

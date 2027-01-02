@@ -15,7 +15,7 @@ pub struct NodeDb {
   /// The name of the node
   pub name: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Endpoint to communicate with the node
   pub endpoint: String,
   /// Version of the node

@@ -3,7 +3,7 @@ FROM --platform=$BUILDPLATFORM rust:1-alpine3.25 AS builder
 WORKDIR /app
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install --profile minimal --no-self-update
-RUN apk add --no-cache build-base musl-dev git perl libpq-dev openssl-dev
+RUN apk add --no-cache build-base musl-dev git perl openssl-dev
 
 COPY Cargo.toml Cargo.lock ./
 COPY --parents crates/*/Cargo.toml crates/*/src crates/nanocl_stubs/schemas ./
@@ -26,7 +26,6 @@ FROM --platform=$BUILDPLATFORM alpine:3.25
 ## Install dependencies
 RUN apk --update add libgcc \
   openssl \
-  libpq \
   util-linux \
   bash \
   curl \

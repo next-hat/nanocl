@@ -15,10 +15,21 @@ system_app_id() {
   local count
   ids="$(docker ps --no-trunc --quiet \
     --filter "label=io.nanocl.c=system.${name}" \
+    --filter "label=io.nanocl.cargo.container=${name}" \
     --filter label=io.nanocl.not-init-c=true)"
   count="$(printf '%s\n' "$ids" | awk 'NF { count++ } END { print count + 0 }')"
   [ "$count" -eq 1 ] || return 1
   printf '%s\n' "$ids"
+}
+
+assert_plugin_absent() {
+  local name="$1"
+  local ids
+  ids="$(docker ps --all --quiet --filter "label=io.nanocl.c=system.${name}")"
+  if [ -n "$ids" ]; then
+    echo "Unexpected system.$name before selecting the plugin" >&2
+    exit 1
+  fi
 }
 
 log_system_app() {
@@ -26,6 +37,7 @@ log_system_app() {
   local id
   id="$(docker ps --all --no-trunc --quiet \
     --filter "label=io.nanocl.c=system.${name}" \
+    --filter "label=io.nanocl.cargo.container=${name}" \
     --filter label=io.nanocl.not-init-c=true | head -n 1)"
   if [ -n "$id" ]; then
     docker logs "$id" || true
@@ -95,31 +107,26 @@ if [ "${E2E_SKIP_NANOCL_BUILD:-0}" != "1" ]; then
   sudo chmod +x /usr/bin/nanocl
 fi
 
-# ncproxy uses host networking. On a fresh runner a conflicting listener
-# prevents nginx from starting, long before the health check can succeed.
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  for attempt in {1..15}; do
-    listeners="$(sudo ss -H -ltnp '( sport = :80 or sport = :443 )')"
-    [ -z "$listeners" ] && break
-    if [ "$attempt" -eq 15 ]; then
-      echo "ncproxy needs host TCP ports 80 and 443. Found listeners:" >&2
-      echo "$listeners" >&2
-      exit 1
-    fi
-    sleep 1
-  done
-fi
-
-nanocl install -t installer.yml
-
-if [ -d /var/lib/nanocl/store/certs ]; then
-  sudo find /var/lib/nanocl/store/certs -type f -name '*.key' -exec chmod 600 {} \; || true
-  sudo find /var/lib/nanocl/store/certs -type f -name '*.crt' -exec chmod 644 {} \; || true
-fi
-
-if [ -d /var/lib/nanocl/store/ca ]; then
-  sudo find /var/lib/nanocl/store/ca -type f -name '*.key' -exec chmod 600 {} \; || true
-fi
+# Exercise a fresh minimal bootstrap, adding a plugin, and reapplying a
+# selection without replacing an unchanged controller or the daemon.
+nanocl install -t installer.yml --minimal
+daemon_id="$(system_app_id ndaemon)"
+assert_plugin_absent ncproxy
+assert_plugin_absent ncdns
+nanocl install -t installer.yml --plugins ncproxy
+proxy_id="$(system_app_id ncproxy)"
+assert_plugin_absent ncdns
+nanocl install -t installer.yml --plugins ncproxy ncdns
+[ "$(system_app_id ndaemon)" = "$daemon_id" ]
+[ "$(system_app_id ncproxy)" = "$proxy_id" ]
+for plugin in ncproxy ncdns; do
+  id="$(system_app_id "$plugin")"
+  incarnation="$(docker inspect --format '{{index .Config.Labels "io.nanocl.cargo.incarnation"}}' "$id")"
+  if [ -z "$incarnation" ] || [ "$incarnation" = "<no value>" ]; then
+    echo "system.$plugin was not started by nanocld" >&2
+    exit 1
+  fi
+done
 
 daemon_ready=0
 i=0
@@ -233,7 +240,6 @@ if [ "$dns_ready" -ne 1 ]; then
 fi
 
 # Capacity placement requires a persisted sample, not only listening sockets.
-# metrsd publishes periodically and does not replay a sample on subscription.
 metrics_ready=0
 metrics_since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 metrics_filter="$(printf '{"where":{"kind":{"eq":"nanocl.io/metrs"},"node_name":{"eq":"%s"},"created_at":{"ge":"%s"}}}' "$(hostname)" "$metrics_since")"
@@ -254,8 +260,8 @@ while [ "$p" -lt 60 ]; do
   if [ $((p % 10)) -eq 0 ]; then
     echo "readiness: waiting for a fresh local capacity metric"
   fi
-  if ! system_app_id nmetrics >/dev/null; then
-    echo "system.nmetrics application container exited unexpectedly" >&2
+  if ! system_app_id ndaemon >/dev/null; then
+    echo "system.ndaemon application container exited unexpectedly" >&2
     exit 1
   fi
   p=$((p + 1))

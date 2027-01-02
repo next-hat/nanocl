@@ -6,7 +6,7 @@ use nanocl_stubs::generic::GenericFilter;
 
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
-  models::{ColumnType, DistributedMutexDb, Pool},
+  models::{ColumnType, DbUuid, DistributedMutexDb, Pool},
   schema::distributed_mutexes,
   utils,
 };
@@ -59,7 +59,7 @@ impl RepositoryReadBy for DistributedMutexDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   >
   where
@@ -83,22 +83,23 @@ impl RepositoryReadBy for DistributedMutexDb {
 impl RepositoryCountBy for DistributedMutexDb {
   fn gen_count_query(
     filter: &nanocl_stubs::generic::GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = distributed_mutexes::table.into_boxed();
     let columns = Self::get_columns();
     gen_sql_query!(query, filter, columns).count()
   }
 }
 
-impl RepositoryDelByPk for DistributedMutexDb {}
-
 impl RepositoryDelBy for DistributedMutexDb {
   fn gen_del_query(
     filter: &GenericFilter,
   ) -> diesel::query_builder::BoxedDeleteStatement<
     'static,
-    diesel::pg::Pg,
+    diesel::sqlite::Sqlite,
     <Self as diesel::associations::HasTable>::Table,
   >
   where
@@ -111,6 +112,17 @@ impl RepositoryDelBy for DistributedMutexDb {
 }
 
 impl DistributedMutexDb {
+  pub async fn del_by_pk(key: &uuid::Uuid, pool: &Pool) -> IoResult<()> {
+    let key = DbUuid(*key);
+    super::operation::run_query_owned(pool, (), move |conn| {
+      diesel::delete(distributed_mutexes::table.find(key))
+        .execute(conn)
+        .map_err(Self::map_err)?;
+      Ok(())
+    })
+    .await
+  }
+
   pub async fn get_lock(
     resource_kind: &str,
     resource_key: &str,

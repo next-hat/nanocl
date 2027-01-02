@@ -1,0 +1,75 @@
+# Local bootstrap for cargo make dev.
+ApiVersion: v0.20
+Namespace: system
+
+Cargoes:
+- Name: ndaemon
+  PortBindings:
+    8585/tcp:
+    - HostPort: "8585"
+      HostIp: "0.0.0.0"
+    9443/tcp:
+    - HostPort: "9443"
+      HostIp: "0.0.0.0"
+  Containers:
+  - Name: ndaemon
+    Image: ghcr.io/next-hat/nanocl-dev:dev
+    Tty: true
+    Hostname: nanocl.internal
+    Env:
+    - RUST_BACKTRACE=1
+    Cmd:
+    - watch
+    - -w
+    - /project/bin/nanocld/src
+    - -x
+    - >-
+      run --no-default-features --features dev -p nanocld --
+      --hosts unix:///run/nanocl/nanocl.sock
+      --hosts tcp://0.0.0.0:9443
+      --gid ${{ gid }}
+      --cert ./tests/server.crt
+      --cert-key ./tests/server.key
+      --cert-ca ./tests/ca.crt
+      --docker-host ${{ docker_host }}
+      --gateway ${{ gateway }}
+      --hostname ${{ hostname }}
+      --advertise-addr ${{ advertise_addr }}
+      --state-dir "${{ state_dir }}"
+    HostConfig:
+      Binds:
+      - ./:/project
+      - nanocl-deps:/project/target
+      - rust-cache:/usr/local/cargo/registry
+      # {% if is_docker_desktop %}
+      - //run/guest-services/nanocl:/run/nanocl
+      # {% else %}
+      - /run/nanocl:/run/nanocl
+      # {% endif %}
+      - ${{ docker_uds_host_path }}:${{ docker_uds_path }}
+      - ${{ state_dir }}:${{ state_dir }}
+
+# {% if is_docker_desktop %}
+- Name: ncvpnkit
+  Containers:
+  - Name: ncvpnkit
+    Image: ghcr.io/next-hat/nanocl-dev:dev
+    Tty: true
+    Hostname: ncvpnkit.nanocl.internal
+    Env:
+    - USER_HOME=${{ home_dir }}
+    - RUST_BACKTRACE=1
+    Cmd:
+    - watch
+    - -w
+    - /project/bin/ncvpnkit/src
+    - -x
+    - run --no-default-features --features dev -p ncvpnkit
+    HostConfig:
+      Binds:
+      - ./:/project
+      - nanocl-deps:/project/target
+      - rust-cache:/usr/local/cargo/registry
+      - //run/guest-services/nanocl:/run/nanocl
+      - //run/host-services/backend.sock:/run/host-services/backend.sock
+# {% endif %}

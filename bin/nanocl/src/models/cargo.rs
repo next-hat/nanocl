@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
@@ -141,11 +140,11 @@ pub struct CargoLogsOpts {
   /// Canonical key of the cargo whose logs to show
   pub key: String,
   /// Only include logs since unix timestamp
-  #[clap(short = 's')]
-  pub since: Option<i64>,
+  #[clap(short = 's', value_parser = super::parse_log_time, allow_negative_numbers = true)]
+  pub since: Option<chrono::DateTime<chrono::Utc>>,
   /// Only include logs until unix timestamp
-  #[clap(short = 'u')]
-  pub until: Option<i64>,
+  #[clap(short = 'u', value_parser = super::parse_log_time, allow_negative_numbers = true)]
+  pub until: Option<chrono::DateTime<chrono::Utc>>,
   /// If integer only return last n logs, if "all" returns all logs
   #[clap(short = 't')]
   pub tail: Option<String>,
@@ -228,11 +227,11 @@ pub struct CargoRow {
   /// Number of running instances
   pub(crate) instances: String,
   /// When the cargo was created
-  #[tabled(rename = "CREATED AT")]
-  pub(crate) created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub(crate) created_at: chrono::DateTime<chrono::Utc>,
   /// When the cargo was last updated
-  #[tabled(rename = "UPDATED AT")]
-  pub(crate) updated_at: String,
+  #[tabled(rename = "UPDATED AT", display = "super::display_datetime")]
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
   /// Age since the cargo was created, used in compact output
   #[tabled(skip)]
   pub(crate) age: String,
@@ -262,16 +261,6 @@ impl From<CargoRow> for CargoCompactRow {
 /// Convert CargoSummary to CargoRow
 impl From<CargoSummary> for CargoRow {
   fn from(cargo: CargoSummary) -> Self {
-    let binding = chrono::Local::now();
-    let tz = binding.offset();
-    let created_at = tz
-      .timestamp_opt(cargo.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
-    let updated_at = tz
-      .timestamp_opt(cargo.spec.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
     Self {
       key: cargo.spec.cargo_key,
       status: format!(
@@ -279,12 +268,9 @@ impl From<CargoSummary> for CargoRow {
         cargo.status.actual, cargo.status.wanted, cargo.status.health
       ),
       instances: format!("{}/{}", cargo.instance_running, cargo.instance_total),
-      created_at: format!("{created_at}"),
-      updated_at: format!("{updated_at}"),
-      age: super::format_age(
-        Some(&cargo.created_at.and_utc()),
-        chrono::Utc::now(),
-      ),
+      created_at: cargo.created_at,
+      updated_at: cargo.spec.created_at,
+      age: super::format_age(Some(&cargo.created_at), chrono::Utc::now()),
     }
   }
 }
@@ -303,8 +289,7 @@ mod tests {
 
   #[test]
   fn compact_cargo_row_preserves_key_status_and_age() {
-    let created_at =
-      (chrono::Utc::now() - chrono::Duration::hours(49)).naive_utc();
+    let created_at = chrono::Utc::now() - chrono::Duration::hours(49);
     let status = ObjPsStatus::default();
     let expected_status =
       format!("{}/{} ({})", status.actual, status.wanted, status.health);
@@ -318,7 +303,7 @@ mod tests {
         key: Default::default(),
         cargo_key: "production.api".to_owned(),
         version: "v1".to_owned(),
-        created_at: chrono::Utc::now().naive_utc(),
+        created_at: chrono::Utc::now(),
         name: "api".to_owned(),
         metadata: None,
         replicas: 3,
@@ -334,8 +319,8 @@ mod tests {
       },
     });
     assert_eq!(row.age, "2d");
-    assert!(!row.created_at.is_empty());
-    assert!(!row.updated_at.is_empty());
+    assert_eq!(row.created_at, created_at);
+    assert!(row.updated_at >= row.created_at);
     assert_eq!(
       CargoRow::headers(),
       ["KEY", "STATUS", "INSTANCES", "CREATED AT", "UPDATED AT"]
@@ -650,16 +635,16 @@ mod tests {
         key: "global.same".to_owned(),
         status: "running".to_owned(),
         instances: "1/1".to_owned(),
-        created_at: String::new(),
-        updated_at: String::new(),
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        updated_at: chrono::DateTime::UNIX_EPOCH,
         age: String::new(),
       },
       CargoRow {
         key: "system.same".to_owned(),
         status: "running".to_owned(),
         instances: "1/1".to_owned(),
-        created_at: String::new(),
-        updated_at: String::new(),
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        updated_at: chrono::DateTime::UNIX_EPOCH,
         age: String::new(),
       },
     ])

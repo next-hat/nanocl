@@ -70,7 +70,7 @@ pub struct ResourceKind {
   /// When the kind have been created
   pub version: String,
   /// When the kind have been created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the kind have been created
   #[cfg_attr(
     feature = "serde",
@@ -93,7 +93,7 @@ pub struct ResourceKindVersion {
   /// Key of the version
   pub key: uuid::Uuid,
   /// When the version have been created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Kind linked to this version
   pub kind_key: String,
   /// Version
@@ -121,7 +121,7 @@ pub struct ResourceKindInspect {
   /// Name of the kind
   pub name: String,
   /// When the kind have been created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// List of versions available
   pub versions: Vec<ResourceKindVersion>,
 }

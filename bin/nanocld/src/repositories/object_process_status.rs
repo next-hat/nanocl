@@ -73,7 +73,7 @@ impl RepositoryReadBy for ObjPsStatusDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::pg::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = object_process_statuses::table.into_boxed();

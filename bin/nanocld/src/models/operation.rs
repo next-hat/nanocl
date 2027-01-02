@@ -9,11 +9,13 @@ use super::OperationOwner;
 #[diesel(table_name = resource_incarnations)]
 #[diesel(primary_key(key))]
 pub(crate) struct ResourceIncarnationDb {
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub key: uuid::Uuid,
   pub resource_kind: String,
   pub resource_key: String,
-  pub created_at: chrono::NaiveDateTime,
-  pub deleted_at: Option<chrono::NaiveDateTime>,
+  pub created_at: chrono::DateTime<chrono::Utc>,
+  pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+  #[diesel(serialize_as = crate::models::OptionalUuid)]
   pub current_operation_key: Option<uuid::Uuid>,
 }
 
@@ -23,18 +25,21 @@ pub(crate) struct ResourceIncarnationDb {
 #[diesel(table_name = operations)]
 #[diesel(primary_key(key))]
 pub(crate) struct OperationDb {
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub key: uuid::Uuid,
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub incarnation_key: uuid::Uuid,
   pub resource_kind: String,
   pub resource_key: String,
   pub action: String,
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: uuid::Uuid,
   pub node_name: String,
   pub owner_boot_id: String,
   pub lock_device: i64,
   pub lock_inode: i64,
-  pub accepted_at: chrono::NaiveDateTime,
-  pub completed_at: Option<chrono::NaiveDateTime>,
+  pub accepted_at: chrono::DateTime<chrono::Utc>,
+  pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
   pub outcome: Option<String>,
   pub diagnostic: Option<serde_json::Value>,
 }
@@ -71,11 +76,7 @@ impl OperationDb {
       owner_boot_id: owner.owner_boot_id.clone(),
       lock_device: owner.lock_device,
       lock_inode: owner.lock_inode,
-      accepted_at: chrono::DateTime::from_timestamp_micros(
-        chrono::Utc::now().timestamp_micros(),
-      )
-      .unwrap()
-      .naive_utc(),
+      accepted_at: chrono::Utc::now(),
       completed_at: None,
       outcome: None,
       diagnostic: None,
@@ -83,7 +84,7 @@ impl OperationDb {
   }
 }
 
-/// Preserve database errors until the bounded transaction retry decision.
+/// Preserve database errors until the transaction has rolled back.
 #[derive(Debug)]
 pub(crate) enum OperationTransactionError {
   Database(diesel::result::Error),

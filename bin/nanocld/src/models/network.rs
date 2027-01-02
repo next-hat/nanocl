@@ -22,8 +22,8 @@ use crate::{schema::networks, utils};
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkDb {
   pub key: String,
-  pub created_at: chrono::NaiveDateTime,
-  pub updated_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   pub name: String,
   pub node_name: String,
   pub data: serde_json::Value,
@@ -43,7 +43,7 @@ impl TryFrom<&NetworkPartial> for NetworkDb {
         &format!("expected {expected_key}, got {}", network.key),
       ));
     }
-    let now = chrono::Utc::now().naive_utc();
+    let now = chrono::Utc::now();
     Ok(Self {
       key: network.key.clone(),
       created_at: now,

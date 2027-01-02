@@ -10,8 +10,8 @@ use tabled::Tabled;
 pub struct SpecHistoryRow {
   pub id: String,
   pub version: String,
-  #[tabled(rename = "CREATED AT")]
-  pub created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<CargoSpecRevision> for SpecHistoryRow {
@@ -19,12 +19,7 @@ impl From<CargoSpecRevision> for SpecHistoryRow {
     Self {
       id: spec.key.to_string(),
       version: spec.version,
-      created_at: spec
-        .created_at
-        .and_utc()
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string(),
+      created_at: spec.created_at,
     }
   }
 }
@@ -34,12 +29,7 @@ impl From<VmSpec> for SpecHistoryRow {
     Self {
       id: spec.key.to_string(),
       version: spec.version,
-      created_at: spec
-        .created_at
-        .and_utc()
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string(),
+      created_at: spec.created_at,
     }
   }
 }
@@ -49,12 +39,7 @@ impl From<JobSpec> for SpecHistoryRow {
     Self {
       id: spec.key.to_string(),
       version: spec.version,
-      created_at: spec
-        .created_at
-        .and_utc()
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string(),
+      created_at: spec.created_at,
     }
   }
 }
@@ -64,12 +49,7 @@ impl From<ResourceSpec> for SpecHistoryRow {
     Self {
       id: spec.key.to_string(),
       version: spec.version,
-      created_at: spec
-        .created_at
-        .and_utc()
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string(),
+      created_at: spec.created_at,
     }
   }
 }
@@ -81,7 +61,7 @@ mod tests {
   #[test]
   fn spec_history_rows_preserve_revision_identity_version_and_local_time() {
     let key = uuid::Uuid::from_u128(1);
-    let created_at = chrono::DateTime::UNIX_EPOCH.naive_utc();
+    let created_at = chrono::DateTime::UNIX_EPOCH;
     let cargo: CargoSpecRevision = serde_json::from_value(serde_json::json!({
       "Key": key, "CargoKey": "global.backup", "Version": "v0.19",
       "CreatedAt": created_at, "Name": "backup", "Containers": [],
@@ -112,7 +92,6 @@ mod tests {
       metadata: None,
     };
     let expected_time = created_at
-      .and_utc()
       .with_timezone(&chrono::Local)
       .format("%Y-%m-%d %H:%M:%S")
       .to_string();
@@ -124,7 +103,8 @@ mod tests {
     ] {
       assert_eq!(row.id, key.to_string());
       assert_eq!(row.version, "v0.19");
-      assert_eq!(row.created_at, expected_time);
+      assert_eq!(row.created_at, created_at);
+      assert_eq!(row.fields()[2], expected_time);
     }
     assert_eq!(SpecHistoryRow::headers(), ["ID", "VERSION", "CREATED AT"]);
   }
