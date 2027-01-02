@@ -1,65 +1,80 @@
-// @generated automatically by Diesel CLI.
+// SQLite schema. UUID blobs and UTC text use explicit Diesel types.
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     cargoes (key) {
-        key -> Varchar,
-        created_at -> Timestamptz,
-        name -> Varchar,
-        spec_key -> Uuid,
-        status_key -> Varchar,
-        namespace_name -> Varchar,
-        incarnation_key -> Uuid,
+        key -> Text,
+        created_at -> TimestamptzSqlite,
+        name -> Text,
+        spec_key -> SqlUuid,
+        status_key -> Text,
+        namespace_name -> Text,
+        incarnation_key -> SqlUuid,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     cargo_replica_processes (key) {
-        key -> Uuid,
-        replica_key -> Uuid,
-        process_key -> Nullable<Varchar>,
-        container_name -> Varchar,
-        role -> Varchar,
+        key -> SqlUuid,
+        replica_key -> SqlUuid,
+        process_key -> Nullable<Text>,
+        container_name -> Text,
+        role -> Text,
         essential -> Bool,
-        created_at -> Timestamptz,
-        updated_at -> Timestamptz,
+        created_at -> TimestamptzSqlite,
+        updated_at -> TimestamptzSqlite,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     cargo_replicas (key) {
-        key -> Uuid,
-        cargo_key -> Varchar,
-        ordinal -> Int4,
-        node_name -> Nullable<Varchar>,
-        created_at -> Timestamptz,
-        updated_at -> Timestamptz,
+        key -> SqlUuid,
+        cargo_key -> Text,
+        ordinal -> Integer,
+        node_name -> Nullable<Text>,
+        created_at -> TimestamptzSqlite,
+        updated_at -> TimestamptzSqlite,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     distributed_mutexes (key) {
-        key -> Uuid,
+        key -> SqlUuid,
         action -> Text,
         resource_kind -> Text,
         resource_key -> Text,
         node_key -> Text,
         acquired_by -> Text,
-        acquired_at -> Timestamptz,
-        expires_at -> Timestamptz,
+        acquired_at -> TimestamptzSqlite,
+        expires_at -> TimestamptzSqlite,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     events (key) {
-        key -> Uuid,
-        created_at -> Timestamptz,
-        expires_at -> Timestamptz,
-        reporting_node -> Varchar,
-        reporting_controller -> Varchar,
-        kind -> Varchar,
-        action -> Varchar,
-        reason -> Varchar,
-        note -> Nullable<Varchar>,
+        key -> SqlUuid,
+        created_at -> TimestamptzSqlite,
+        expires_at -> TimestamptzSqlite,
+        reporting_node -> Text,
+        reporting_controller -> Text,
+        kind -> Text,
+        action -> Text,
+        reason -> Text,
+        note -> Nullable<Text>,
         actor -> Nullable<Jsonb>,
         related -> Nullable<Jsonb>,
         metadata -> Nullable<Jsonb>,
@@ -67,44 +82,50 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     jobs (key) {
-        key -> Varchar,
-        created_at -> Timestamptz,
-        updated_at -> Timestamptz,
-        status_key -> Varchar,
-        spec_key -> Uuid,
-        incarnation_key -> Uuid,
-        current_run_key -> Nullable<Uuid>,
+        key -> Text,
+        created_at -> TimestamptzSqlite,
+        updated_at -> TimestamptzSqlite,
+        status_key -> Text,
+        spec_key -> SqlUuid,
+        incarnation_key -> SqlUuid,
+        current_run_key -> Nullable<SqlUuid>,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     metrics (key) {
-        key -> Uuid,
-        created_at -> Timestamptz,
-        expires_at -> Timestamptz,
-        node_name -> Varchar,
-        kind -> Varchar,
+        key -> SqlUuid,
+        created_at -> TimestamptzSqlite,
+        expires_at -> TimestamptzSqlite,
+        node_name -> Text,
+        kind -> Text,
         data -> Jsonb,
-        note -> Nullable<Varchar>,
+        note -> Nullable<Text>,
     }
 }
 
 diesel::table! {
     namespaces (name) {
-        name -> Varchar,
-        created_at -> Timestamptz,
+        name -> Text,
+        created_at -> TimestamptzSqlite,
         metadata -> Nullable<Jsonb>,
     }
 }
 
 diesel::table! {
     networks (key) {
-        key -> Varchar,
-        created_at -> Timestamptz,
-        updated_at -> Timestamptz,
-        name -> Varchar,
-        node_name -> Varchar,
+        key -> Text,
+        created_at -> TimestamptzSqlite,
+        updated_at -> TimestamptzSqlite,
+        name -> Text,
+        node_name -> Text,
         data -> Jsonb,
         metadata -> Nullable<Jsonb>,
     }
@@ -112,63 +133,69 @@ diesel::table! {
 
 diesel::table! {
     nodes (name) {
-        name -> Varchar,
-        created_at -> Timestamptz,
-        endpoint -> Varchar,
-        version -> Varchar,
+        name -> Text,
+        created_at -> TimestamptzSqlite,
+        endpoint -> Text,
+        version -> Text,
         metadata -> Nullable<Jsonb>,
     }
 }
 
 diesel::table! {
     object_process_statuses (key) {
-        key -> Varchar,
-        created_at -> Timestamptz,
-        updated_at -> Timestamptz,
-        wanted -> Varchar,
-        prev_wanted -> Varchar,
-        actual -> Varchar,
-        prev_actual -> Varchar,
-        health -> Varchar,
+        key -> Text,
+        created_at -> TimestamptzSqlite,
+        updated_at -> TimestamptzSqlite,
+        wanted -> Text,
+        prev_wanted -> Text,
+        actual -> Text,
+        prev_actual -> Text,
+        health -> Text,
     }
 }
 
 diesel::table! {
     processes (key) {
-        key -> Varchar,
-        created_at -> Timestamptz,
-        updated_at -> Timestamptz,
-        name -> Varchar,
-        kind -> Varchar,
+        key -> Text,
+        created_at -> TimestamptzSqlite,
+        updated_at -> TimestamptzSqlite,
+        name -> Text,
+        kind -> Text,
         data -> Jsonb,
-        node_name -> Varchar,
-        kind_key -> Varchar,
+        node_name -> Text,
+        kind_key -> Text,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     resource_kinds (name) {
-        name -> Varchar,
-        created_at -> Timestamptz,
-        spec_key -> Uuid,
+        name -> Text,
+        created_at -> TimestamptzSqlite,
+        spec_key -> SqlUuid,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     resources (key) {
-        key -> Varchar,
-        created_at -> Timestamptz,
-        kind -> Varchar,
-        spec_key -> Uuid,
+        key -> Text,
+        created_at -> TimestamptzSqlite,
+        kind -> Text,
+        spec_key -> SqlUuid,
     }
 }
 
 diesel::table! {
     secrets (key) {
-        key -> Varchar,
-        created_at -> Timestamptz,
-        updated_at -> Timestamptz,
-        kind -> Varchar,
+        key -> Text,
+        created_at -> TimestamptzSqlite,
+        updated_at -> TimestamptzSqlite,
+        kind -> Text,
         immutable -> Bool,
         data -> Jsonb,
         metadata -> Nullable<Jsonb>,
@@ -176,71 +203,69 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     specs (key) {
-        key -> Uuid,
-        created_at -> Timestamptz,
-        kind_name -> Varchar,
-        kind_key -> Varchar,
-        version -> Varchar,
+        key -> SqlUuid,
+        created_at -> TimestamptzSqlite,
+        kind_name -> Text,
+        kind_key -> Text,
+        version -> Text,
         data -> Jsonb,
         metadata -> Nullable<Jsonb>,
-        incarnation_key -> Nullable<Uuid>,
+        incarnation_key -> Nullable<SqlUuid>,
     }
 }
 
 diesel::table! {
-    vm_images (name) {
-        name -> Varchar,
-        node_name -> Varchar,
-        created_at -> Timestamptz,
-        kind -> Varchar,
-        path -> Varchar,
-        format -> Varchar,
-        size_actual -> Int8,
-        size_virtual -> Int8,
-        parent -> Nullable<Varchar>,
-    }
-}
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
 
-diesel::table! {
     resource_incarnations (key) {
-        key -> Uuid,
+        key -> SqlUuid,
         resource_kind -> Text,
         resource_key -> Text,
-        created_at -> Timestamptz,
-        deleted_at -> Nullable<Timestamptz>,
-        current_operation_key -> Nullable<Uuid>,
+        created_at -> TimestamptzSqlite,
+        deleted_at -> Nullable<TimestamptzSqlite>,
+        current_operation_key -> Nullable<SqlUuid>,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     operations (key) {
-        key -> Uuid,
-        incarnation_key -> Uuid,
+        key -> SqlUuid,
+        incarnation_key -> SqlUuid,
         resource_kind -> Text,
         resource_key -> Text,
         action -> Text,
-        spec_key -> Uuid,
+        spec_key -> SqlUuid,
         node_name -> Text,
         owner_boot_id -> Text,
-        lock_device -> Int8,
-        lock_inode -> Int8,
-        accepted_at -> Timestamptz,
-        completed_at -> Nullable<Timestamptz>,
+        lock_device -> BigInt,
+        lock_inode -> BigInt,
+        accepted_at -> TimestamptzSqlite,
+        completed_at -> Nullable<TimestamptzSqlite>,
         outcome -> Nullable<Text>,
         diagnostic -> Nullable<Jsonb>,
     }
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     vms (key) {
-        key -> Varchar,
-        name -> Varchar,
-        created_at -> Timestamptz,
-        namespace_name -> Varchar,
-        status_key -> Varchar,
-        spec_key -> Uuid,
-        incarnation_key -> Uuid,
+        key -> Text,
+        name -> Text,
+        created_at -> TimestamptzSqlite,
+        namespace_name -> Text,
+        status_key -> Text,
+        spec_key -> SqlUuid,
+        incarnation_key -> SqlUuid,
     }
 }
 
@@ -263,7 +288,6 @@ diesel::joinable!(networks -> nodes (node_name));
 diesel::joinable!(processes -> nodes (node_name));
 diesel::joinable!(resource_kinds -> specs (spec_key));
 diesel::joinable!(resources -> specs (spec_key));
-diesel::joinable!(vm_images -> nodes (node_name));
 diesel::joinable!(operations -> resource_incarnations (incarnation_key));
 diesel::joinable!(operations -> specs (spec_key));
 diesel::joinable!(specs -> resource_incarnations (incarnation_key));
@@ -291,22 +315,24 @@ diesel::allow_tables_to_appear_in_same_query!(
   resources,
   secrets,
   specs,
-  vm_images,
   operations,
   resource_incarnations,
   vms,
 );
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     job_runs (key) {
-        key -> Uuid,
+        key -> SqlUuid,
         job_name -> Text,
-        incarnation_key -> Uuid,
-        spec_key -> Uuid,
-        operation_key -> Uuid,
-        accepted_at -> Timestamptz,
-        started_at -> Nullable<Timestamptz>,
-        finished_at -> Nullable<Timestamptz>,
+        incarnation_key -> SqlUuid,
+        spec_key -> SqlUuid,
+        operation_key -> SqlUuid,
+        accepted_at -> TimestamptzSqlite,
+        started_at -> Nullable<TimestamptzSqlite>,
+        finished_at -> Nullable<TimestamptzSqlite>,
         state -> Text,
         reason -> Nullable<Text>,
         cancellation_requested -> Bool,
@@ -314,14 +340,17 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::models::SqlUuid;
+
     job_run_steps (run_key, step_index) {
-        run_key -> Uuid,
-        step_index -> Int4,
+        run_key -> SqlUuid,
+        step_index -> Integer,
         container_id -> Nullable<Text>,
         state -> Text,
-        started_at -> Nullable<Timestamptz>,
-        finished_at -> Nullable<Timestamptz>,
-        exit_code -> Nullable<Int8>,
+        started_at -> Nullable<TimestamptzSqlite>,
+        finished_at -> Nullable<TimestamptzSqlite>,
+        exit_code -> Nullable<BigInt>,
         error -> Nullable<Text>,
     }
 }

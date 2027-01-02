@@ -3,7 +3,7 @@ use bollard_next::{
   models::{ContainerInspectResponse, ContainerWaitResponse},
   query_parameters::WaitContainerOptions,
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use nanocl_error::io::{IoError, IoResult};
 use nanocl_stubs::{cargo::Cargo, node::CargoReplicaTask, process::Process};
@@ -197,12 +197,13 @@ async fn wait_init(
 fn init_run_start(
   runtime: &ContainerInspectResponse,
   id: &str,
-) -> Option<DateTime<FixedOffset>> {
+) -> Option<DateTime<Utc>> {
   if id.is_empty() || runtime.id.as_deref() != Some(id) {
     return None;
   }
   let started = runtime.state.as_ref()?.started_at.as_deref()?;
-  DateTime::parse_from_rfc3339(started)
+  started
+    .parse::<DateTime<Utc>>()
     .ok()
     .filter(|time| time.timestamp() > 0)
 }
@@ -210,7 +211,7 @@ fn init_run_start(
 fn confirmed_init_oom(
   runtime: &ContainerInspectResponse,
   id: &str,
-  waited_start: DateTime<FixedOffset>,
+  waited_start: DateTime<Utc>,
   code: i64,
 ) -> bool {
   init_run_start(runtime, id) == Some(waited_start)

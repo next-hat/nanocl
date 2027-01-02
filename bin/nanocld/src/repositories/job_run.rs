@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
   models::{
-    JobDb, JobRunDb, JobRunStepDb, OperationDb, OperationTransactionError,
-    Pool, SpecDb,
+    DbUuid, JobDb, JobRunDb, JobRunStepDb, OperationDb,
+    OperationTransactionError, Pool, SpecDb,
   },
   schema::{
     job_run_steps, job_runs, jobs, object_process_statuses, operations, specs,
@@ -32,7 +32,7 @@ fn same_run(left: &JobRunDb, right: &JobRunDb) -> bool {
 /// History remains writable after the live row is removed, but never terminal
 /// history or the live status of another run.
 fn lock_run(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   expected: &JobRunDb,
 ) -> TransactionResult<Option<JobRunDb>> {
   let identity = operation::lock_incarnation(conn, expected.incarnation_key)?;
@@ -42,20 +42,18 @@ fn lock_run(
     return Ok(None);
   }
   let run = job_runs::table
-    .find(expected.key)
-    .for_update()
+    .find(DbUuid(expected.key))
     .first::<JobRunDb>(conn)
     .optional()?;
   Ok(run.filter(|run| same_run(run, expected) && run.finished_at.is_none()))
 }
 
 fn current_job(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   run: &JobRunDb,
 ) -> TransactionResult<Option<JobDb>> {
   let Some(job) = jobs::table
     .find(&run.job_name)
-    .for_update()
     .first::<JobDb>(conn)
     .optional()?
     .filter(|job| {
@@ -69,8 +67,8 @@ fn current_job(
   // Never repoint the historical run or its initiating operation.
   if job.spec_key != run.spec_key {
     let evidence = operations::table
-      .filter(operations::incarnation_key.eq(run.incarnation_key))
-      .filter(operations::spec_key.eq(job.spec_key))
+      .filter(operations::incarnation_key.eq(DbUuid(run.incarnation_key)))
+      .filter(operations::spec_key.eq(DbUuid(job.spec_key)))
       .filter(operations::action.eq("resize"))
       .filter(operations::outcome.eq("completed"))
       .select(operations::diagnostic)
@@ -85,7 +83,7 @@ fn current_job(
 }
 
 fn executable(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   run: &JobRunDb,
 ) -> TransactionResult<bool> {
   Ok(
@@ -96,7 +94,7 @@ fn executable(
 }
 
 fn write_run_status(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   job: &JobDb,
   actual: &str,
 ) -> TransactionResult<()> {
@@ -129,7 +127,7 @@ impl JobRunDb {
     run_query_owned(pool, (), move |conn| {
       Ok(
         job_runs::table
-          .find(key)
+          .find(DbUuid(key))
           .first(conn)
           .map_err(OperationTransactionError::from)?,
       )
@@ -159,10 +157,10 @@ impl JobRunDb {
   ) -> IoResult<Vec<Self>> {
     run_query_owned(pool, (), move |conn| {
       let mut query = job_runs::table
-        .filter(job_runs::incarnation_key.eq(incarnation))
+        .filter(job_runs::incarnation_key.eq(DbUuid(incarnation)))
         .into_boxed();
       if let Some(key) = after {
-        query = query.filter(job_runs::key.gt(key));
+        query = query.filter(job_runs::key.gt(DbUuid(key)));
       }
       Ok(
         query
@@ -190,7 +188,9 @@ impl JobRunDb {
     run_query_owned(pool, (), move |conn| {
       Ok(
         job_run_steps::table
-          .filter(job_run_steps::run_key.eq_any(keys))
+          .filter(
+            job_run_steps::run_key.eq_any(keys.iter().copied().map(DbUuid)),
+          )
           .order((
             job_run_steps::run_key.asc(),
             job_run_steps::step_index.asc(),
@@ -237,7 +237,7 @@ impl JobRunDb {
           return Ok(false);
         }
         let previous = job_run_steps::table
-          .filter(job_run_steps::run_key.eq(run.key))
+          .filter(job_run_steps::run_key.eq(DbUuid(run.key)))
           .filter(job_run_steps::step_index.lt(index))
           .load::<JobRunStepDb>(conn)?;
         if index < 0
@@ -250,7 +250,7 @@ impl JobRunDb {
         }
         let changed = diesel::update(
           job_run_steps::table
-            .find((run.key, index))
+            .find((DbUuid(run.key), index))
             .filter(job_run_steps::state.eq("Pending")),
         )
         .set(job_run_steps::state.eq("Creating"))
@@ -278,8 +278,7 @@ impl JobRunDb {
           return Ok(false);
         };
         let step = job_run_steps::table
-          .find((run.key, index))
-          .for_update()
+          .find((DbUuid(run.key), index))
           .first::<JobRunStepDb>(conn)?;
         if step
           .container_id
@@ -289,7 +288,7 @@ impl JobRunDb {
         {
           return Ok(false);
         }
-        diesel::update(job_run_steps::table.find((run.key, index)))
+        diesel::update(job_run_steps::table.find((DbUuid(run.key), index)))
           .set(job_run_steps::container_id.eq(&id))
           .execute(conn)?;
         Ok(true)
@@ -315,8 +314,7 @@ impl JobRunDb {
           return Ok(false);
         };
         let step = job_run_steps::table
-          .find((run.key, index))
-          .for_update()
+          .find((DbUuid(run.key), index))
           .first::<JobRunStepDb>(conn)?;
         if step.finished_at.is_some() {
           return Ok(false);
@@ -351,7 +349,7 @@ impl JobRunDb {
           state.as_str(),
           "Succeeded" | "Failed" | "Interrupted" | "Skipped"
         );
-        let now = chrono::Utc::now().naive_utc();
+        let now = chrono::Utc::now();
         let started = if state == "Running" {
           step.started_at.or(Some(now))
         } else {
@@ -360,7 +358,7 @@ impl JobRunDb {
         // Later runtime evidence can resolve uncertainty without erasing the
         // earlier create/start/wait error that explains this execution.
         let error = error.clone().or(step.error);
-        diesel::update(job_run_steps::table.find((run.key, index)))
+        diesel::update(job_run_steps::table.find((DbUuid(run.key), index)))
           .set((
             job_run_steps::state.eq(&state),
             job_run_steps::exit_code.eq(exit_code),
@@ -370,7 +368,7 @@ impl JobRunDb {
           ))
           .execute(conn)?;
         if state == "Running" {
-          diesel::update(job_runs::table.find(run.key))
+          diesel::update(job_runs::table.find(DbUuid(run.key)))
             .set((
               job_runs::started_at.eq(run.started_at.or(Some(now))),
               job_runs::state.eq(if run.cancellation_requested {
@@ -404,7 +402,7 @@ impl JobRunDb {
         let Some(run) = lock_run(conn, &run)? else {
           return Ok(false);
         };
-        diesel::update(job_runs::table.find(run.key))
+        diesel::update(job_runs::table.find(DbUuid(run.key)))
           .set((job_runs::state.eq("Unknown"), job_runs::reason.eq(&reason)))
           .execute(conn)?;
         if let Some(job) = current_job(conn, &run)? {
@@ -439,7 +437,7 @@ impl JobRunDb {
           return Ok(false);
         }
         let steps = job_run_steps::table
-          .filter(job_run_steps::run_key.eq(run.key))
+          .filter(job_run_steps::run_key.eq(DbUuid(run.key)))
           .load::<JobRunStepDb>(conn)?;
         if state == "Succeeded"
           && steps
@@ -458,10 +456,10 @@ impl JobRunDb {
         }) {
           return Err(conflict("Run still has unobserved runtime work"));
         }
-        let now = chrono::Utc::now().naive_utc();
+        let now = chrono::Utc::now();
         diesel::update(
           job_run_steps::table
-            .filter(job_run_steps::run_key.eq(run.key))
+            .filter(job_run_steps::run_key.eq(DbUuid(run.key)))
             .filter(job_run_steps::finished_at.is_null())
             .filter(job_run_steps::container_id.is_null()),
         )
@@ -470,7 +468,7 @@ impl JobRunDb {
           job_run_steps::finished_at.eq(now),
         ))
         .execute(conn)?;
-        diesel::update(job_runs::table.find(run.key))
+        diesel::update(job_runs::table.find(DbUuid(run.key)))
           .set((
             job_runs::state.eq(&state),
             job_runs::finished_at.eq(now),
@@ -559,7 +557,7 @@ impl JobDb {
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
         let run = job_runs::table
-          .find(key)
+          .find(DbUuid(key))
           .filter(job_runs::job_name.eq(&name))
           .first::<JobRunDb>(conn)
           .optional()?
@@ -569,12 +567,14 @@ impl JobDb {
               "No retained run with this name and identity",
             )
           })?;
-        let spec = specs::table.find(run.spec_key).first::<SpecDb>(conn)?;
+        let spec = specs::table
+          .find(DbUuid(run.spec_key))
+          .first::<SpecDb>(conn)?;
         let op = operations::table
-          .find(run.operation_key)
+          .find(DbUuid(run.operation_key))
           .first::<OperationDb>(conn)?;
         let steps = job_run_steps::table
-          .filter(job_run_steps::run_key.eq(run.key))
+          .filter(job_run_steps::run_key.eq(DbUuid(run.key)))
           .order(job_run_steps::step_index.asc())
           .load::<JobRunStepDb>(conn)?;
         Ok(JobRunInspect {
@@ -750,43 +750,58 @@ mod tests {
             .select(resource_incarnations::key)
             .load::<uuid::Uuid>(conn)?;
           let runs = job_runs::table
-            .filter(job_runs::incarnation_key.eq_any(&incarnations))
+            .filter(
+              job_runs::incarnation_key
+                .eq_any(incarnations.iter().copied().map(DbUuid)),
+            )
             .select(job_runs::key)
             .load::<uuid::Uuid>(conn)?;
           diesel::delete(jobs::table.find(&name)).execute(conn)?;
           diesel::delete(object_process_statuses::table.find(&name))
             .execute(conn)?;
+          diesel::delete(job_run_steps::table.filter(
+            job_run_steps::run_key.eq_any(runs.iter().copied().map(DbUuid)),
+          ))
+          .execute(conn)?;
           diesel::delete(
-            job_run_steps::table.filter(job_run_steps::run_key.eq_any(&runs)),
+            job_runs::table
+              .filter(job_runs::key.eq_any(runs.iter().copied().map(DbUuid))),
           )
           .execute(conn)?;
-          diesel::delete(job_runs::table.filter(job_runs::key.eq_any(&runs)))
-            .execute(conn)?;
           diesel::update(
-            resource_incarnations::table
-              .filter(resource_incarnations::key.eq_any(&incarnations)),
+            resource_incarnations::table.filter(
+              resource_incarnations::key
+                .eq_any(incarnations.iter().copied().map(DbUuid)),
+            ),
           )
-          .set(
-            resource_incarnations::current_operation_key.eq(None::<uuid::Uuid>),
+          .set(resource_incarnations::current_operation_key.eq(None::<DbUuid>))
+          .execute(conn)?;
+          diesel::delete(
+            operations::table.filter(
+              operations::incarnation_key
+                .eq_any(incarnations.iter().copied().map(DbUuid)),
+            ),
           )
           .execute(conn)?;
           diesel::delete(
-            operations::table
-              .filter(operations::incarnation_key.eq_any(&incarnations)),
+            specs::table.filter(
+              specs::incarnation_key
+                .eq_any(incarnations.iter().copied().map(DbUuid)),
+            ),
           )
           .execute(conn)?;
           diesel::delete(
-            specs::table.filter(specs::incarnation_key.eq_any(&incarnations)),
+            resource_incarnations::table.filter(
+              resource_incarnations::key
+                .eq_any(incarnations.iter().copied().map(DbUuid)),
+            ),
           )
           .execute(conn)?;
           diesel::delete(
-            resource_incarnations::table
-              .filter(resource_incarnations::key.eq_any(&incarnations)),
-          )
-          .execute(conn)?;
-          diesel::delete(
-            distributed_mutexes::table
-              .filter(distributed_mutexes::key.eq_any(&mutexes)),
+            distributed_mutexes::table.filter(
+              distributed_mutexes::key
+                .eq_any(mutexes.iter().copied().map(DbUuid)),
+            ),
           )
           .execute(conn)?;
           Ok(())
@@ -831,10 +846,10 @@ mod tests {
     run_query_owned(fixture.pool(), (), move |conn| {
       transaction(conn, |conn| {
         diesel::insert_into(operations::table)
-          .values(&operations)
+          .values(operations)
           .execute(conn)?;
         diesel::insert_into(job_runs::table)
-          .values(&history)
+          .values(history)
           .execute(conn)?;
         Ok(())
       })

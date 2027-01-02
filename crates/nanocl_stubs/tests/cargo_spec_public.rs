@@ -621,7 +621,7 @@ fn revision_preserves_metadata_and_uses_the_final_declaration_shape() {
     "Key":"00000000-0000-0000-0000-000000000001",
     "CargoKey":"global.api",
     "Version":"v2",
-    "CreatedAt":"2026-08-06T12:34:56",
+    "CreatedAt":"2026-08-06T12:34:56Z",
     "Name":"api",
     "Replicas":2,
     "NetworkMode":"private-api",

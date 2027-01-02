@@ -150,7 +150,7 @@ pub struct Vm {
   /// Name of the namespace
   pub namespace_name: String,
   /// When the vm was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Status of the vm
   pub status: ObjPsStatus,
   /// Specification of the vm
@@ -193,7 +193,7 @@ pub struct VmSummary {
   /// Status of the vm
   pub status: ObjPsStatus,
   /// Creation date of the vm
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Number of instances
   pub instance_total: usize,
   /// Number of running instances
@@ -215,7 +215,7 @@ pub struct VmInspect {
   /// Name of the namespace
   pub namespace_name: String,
   /// Creation date of the vm
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Number of instances
   pub instance_total: usize,
   /// Number of running instances

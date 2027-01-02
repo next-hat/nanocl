@@ -1094,8 +1094,8 @@ mod tests {
       .collect::<HashMap<_, _>>();
     Process {
       key: name.to_owned(),
-      created_at: chrono::Utc::now().naive_utc(),
-      updated_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
+      updated_at: chrono::Utc::now(),
       name: name.to_owned(),
       kind: ProcessKind::Cargo,
       node_name: node.to_owned(),

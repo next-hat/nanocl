@@ -520,7 +520,7 @@ impl NanocldClient {
   /// ```no_run, ignore
   /// use nanocld_client::NanocldClient;
   /// let client = NanocldClient::connect_to("http://localhost:8585", None);
-  /// let stats = client.stats_process_by_name("system.nstore.c");
+  /// let stats = client.stats_process_by_name("system.ndaemon.c");
   /// ```
   ///
   pub async fn stats_process_by_name(
@@ -542,7 +542,7 @@ impl NanocldClient {
   /// use nanocld_client::NanocldClient;
   ///
   /// let client = NanocldClient::connect_to("http://localhost:8585", None);
-  /// let process = client.inspect_process("system.nstore.c").await.unwrap();
+  /// let process = client.inspect_process("system.ndaemon.c").await.unwrap();
   /// ```
   ///
   pub async fn inspect_process(&self, name: &str) -> HttpClientResult<Process> {
@@ -1006,7 +1006,7 @@ mod tests {
     let mut rx = client
       .logs_processes(
         "cargo",
-        "system.nstore",
+        "system.ndaemon",
         Some(&ProcessLogQuery::default()),
       )
       .await
@@ -1022,7 +1022,7 @@ mod tests {
     })
     .expect("Failed to create a nanocl client");
     let mut rx = client
-      .stats_process_by_name("system.nstore.c")
+      .stats_process_by_name("system.ndaemon.c")
       .await
       .unwrap();
     let _out = rx.next().await.unwrap().unwrap();
@@ -1035,6 +1035,6 @@ mod tests {
       ..Default::default()
     })
     .expect("Failed to create a nanocl client");
-    let _out = client.inspect_process("system.nstore.c").await.unwrap();
+    let _out = client.inspect_process("system.ndaemon.c").await.unwrap();
   }
 }

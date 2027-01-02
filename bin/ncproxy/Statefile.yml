@@ -1,0 +1,33 @@
+ApiVersion: v0.20
+Namespace: system
+Group: system.ncproxy
+
+Args:
+- Name: nightly
+  Kind: Boolean
+- Name: docker_desktop
+  Kind: Boolean
+
+Cargoes:
+- Name: ncproxy
+  NetworkMode: host
+  Containers:
+  - Name: ncproxy
+    Image: "ghcr.io/next-hat/ncproxy:0.17.0{% if Args.nightly %}-nightly{% endif %}"
+    User: "0:${{ Config.gid }}"
+    Tty: true
+    Env:
+    - STATE_DIR=${{ Config.state_dir }}/proxy
+    Cmd:
+    - --state-dir
+    - ${{ Config.state_dir }}/proxy
+    HostConfig:
+      Binds:
+      # {% if Args.docker_desktop %}
+      - //run:/run
+      - //run/guest-services/nanocl:/run/nanocl
+      # {% else %}
+      - /run:/run
+      # {% endif %}
+      - ${{ Config.state_dir }}/proxy:${{ Config.state_dir }}/proxy
+      - ${{ Config.state_dir }}/proxy/letsencrypt:/etc/letsencrypt

@@ -520,8 +520,8 @@ mod tests {
   fn event() -> Event {
     Event {
       key: uuid::Uuid::nil(),
-      created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
-      expires_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+      created_at: chrono::DateTime::UNIX_EPOCH,
+      expires_at: chrono::DateTime::UNIX_EPOCH,
       reporting_node: "node-a".to_owned(),
       reporting_controller: "nanocl.io/core".to_owned(),
       kind: EventKind::Normal,

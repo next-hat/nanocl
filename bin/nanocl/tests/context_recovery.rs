@@ -12,6 +12,8 @@ impl ContextFixture {
     let home = std::env::temp_dir()
       .join(format!("nanocl-context-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(home.join(".nanocl/contexts")).unwrap();
+    // Stop dotenv from loading a Docker endpoint from a parent directory.
+    fs::write(home.join(".env"), "").unwrap();
     let daemon = TcpListener::bind("127.0.0.1:0").unwrap();
     daemon.set_nonblocking(true).unwrap();
     Self { home, daemon }
@@ -33,6 +35,11 @@ impl ContextFixture {
       .env_remove("CERT_CA")
       .env_remove("COMPLETE")
       .env_remove("NANOCL_HOST")
+      // Docker discovery must use the fixture's configuration, even if
+      // the developer normally selects another host or context.
+      .env_remove("DOCKER_CONTEXT")
+      .env_remove("DOCKER_HOST")
+      .env_remove("DOCKER_CONFIG")
       .output()
       .unwrap()
   }

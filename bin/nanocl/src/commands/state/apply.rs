@@ -36,7 +36,7 @@ use super::{
   state_item_count,
 };
 
-fn insert_nanocl_group(
+pub(in crate::commands) fn insert_nanocl_group(
   metadata: &Option<serde_json::Value>,
   group: &str,
 ) -> serde_json::Value {
@@ -56,7 +56,9 @@ fn insert_nanocl_group(
 }
 
 /// Only a daemon 404 means an object is absent; other failures must stop apply.
-fn optional_read<T>(result: HttpClientResult<T>) -> IoResult<Option<T>> {
+pub(in crate::commands) fn optional_read<T>(
+  result: HttpClientResult<T>,
+) -> IoResult<Option<T>> {
   match result {
     Ok(value) => Ok(Some(value)),
     Err(HttpClientError::HttpError(err)) if err.status.as_u16() == 404 => {
@@ -454,6 +456,94 @@ fn wrap_cargo_receipt(text: &str, width: usize) -> String {
     .join("\n")
 }
 
+/// Apply one Cargo using the same operation receipts for Statefiles and plugins.
+pub(in crate::commands) async fn apply_cargo(
+  client: &nanocld_client::NanocldClient,
+  key: &str,
+  namespace: &str,
+  cargo: &CargoSpec,
+  existing: Option<nanocld_client::stubs::cargo::CargoInspect>,
+  reload: bool,
+  set_message: impl Fn(&str) -> IoResult<()>,
+) -> IoResult<&'static str> {
+  match existing {
+    None => {
+      set_message("Creating")?;
+      client.create_cargo(cargo, Some(namespace)).await?;
+      set_message("Starting")?;
+      utils::process::wait_process_operation(
+        key,
+        EventActorKind::Cargo,
+        NativeEventAction::Start,
+        client,
+        client.start_process_operation("cargo", key),
+      )
+      .await?;
+    }
+    Some(inspect) => {
+      let cmp = cargo_spec_from_revision(&inspect.spec);
+      let resize = if reload {
+        None
+      } else {
+        cargo_resize(&cmp, cargo, inspect.spec.key)?
+      };
+      if let Some(request) = &resize
+        && (!request.verify_only
+          || (inspect.status.actual == ObjPsStatusKind::Start
+            && request.containers.iter().any(|limits| !limits.is_empty())))
+      {
+        let label = if request.verify_only {
+          "Verifying"
+        } else {
+          "Resizing"
+        };
+        set_message(label)?;
+        let saved = client.resize_cargo(key, request).await?;
+        return resize_status(request, saved.spec_key);
+      }
+      if resize.is_none() {
+        set_message("Updating")?;
+        utils::process::wait_process_operation(
+          key,
+          EventActorKind::Cargo,
+          NativeEventAction::Update,
+          client,
+          client.put_cargo_operation(key, cargo),
+        )
+        .await?;
+        set_message("Updated")?;
+      } else {
+        match inspect.status.actual {
+          ObjPsStatusKind::Start => return Ok("Unchanged"),
+          ObjPsStatusKind::Create
+          | ObjPsStatusKind::Stop
+          | ObjPsStatusKind::Fail
+          | ObjPsStatusKind::Finish => {
+            set_message("Starting")?;
+            utils::process::wait_process_operation(
+              key,
+              EventActorKind::Cargo,
+              NativeEventAction::Start,
+              client,
+              client.start_process_operation("cargo", key),
+            )
+            .await?;
+          }
+          actual => {
+            return Err(IoError::other(
+              "StateApply",
+              &format!(
+                "Cargo {key} has observed status {actual:?}; expected a settled Start, Create, Stop, Fail, or Finish status"
+              ),
+            ));
+          }
+        }
+      }
+    }
+  }
+  Ok("Running")
+}
+
 async fn state_apply(
   cli_conf: &CliConfig,
   opts: &StateApplyOpts,
@@ -590,71 +680,21 @@ async fn state_apply(
           async move {
             let metadata = insert_nanocl_group(&cargo.metadata, nanocl_group);
             cargo.metadata = Some(metadata);
-            match optional_read(client.inspect_cargo(key).await)? {
-              None => {
+            let existing = optional_read(client.inspect_cargo(key).await)?;
+            apply_cargo(
+              client,
+              key,
+              namespace,
+              &cargo,
+              existing,
+              opts.reload,
+              |message| {
                 utils::progress::set_state_message(
-                  &pg, summary, "Creating", output,
-                )?;
-                client.create_cargo(&cargo, Some(namespace)).await?;
-                utils::progress::set_state_message(
-                  &pg, summary, "Starting", output,
-                )?;
-                utils::process::wait_process_operation(
-                  key, EventActorKind::Cargo, NativeEventAction::Start, client,
-                  client.start_process_operation("cargo", key),
-                ).await?;
-              }
-              Some(inspect) => {
-                let cmp = cargo_spec_from_revision(&inspect.spec);
-                let resize = if opts.reload {
-                  None
-                } else {
-                  cargo_resize(&cmp, &cargo, inspect.spec.key)?
-                };
-                if let Some(request) = &resize
-                  && (!request.verify_only || (inspect.status.actual == ObjPsStatusKind::Start
-                    && request.containers.iter().any(|limits| !limits.is_empty())))
-                {
-                  let label = if request.verify_only { "Verifying" } else { "Resizing" };
-                  utils::progress::set_state_message(&pg, summary, label, output)?;
-                  let saved = client.resize_cargo(key, request).await?;
-                  return resize_status(request, saved.spec_key);
-                }
-                if resize.is_none() {
-                  utils::progress::set_state_message(
-                    &pg, summary, "Updating", output,
-                  )?;
-                  utils::process::wait_process_operation(
-                    key, EventActorKind::Cargo, NativeEventAction::Update, client,
-                    client.put_cargo_operation(key, &cargo),
-                  ).await?;
-                  utils::progress::set_state_message(
-                    &pg, summary, "Updated", output,
-                  )?;
-                } else {
-                  match inspect.status.actual {
-                    ObjPsStatusKind::Start => return Ok("Unchanged"),
-                    ObjPsStatusKind::Create
-                    | ObjPsStatusKind::Stop
-                    | ObjPsStatusKind::Fail
-                    | ObjPsStatusKind::Finish => {
-                      utils::progress::set_state_message(
-                        &pg, summary, "Starting", output,
-                      )?;
-                      utils::process::wait_process_operation(
-                        key, EventActorKind::Cargo, NativeEventAction::Start, client,
-                        client.start_process_operation("cargo", key),
-                      ).await?;
-                    }
-                    actual => return Err(IoError::other(
-                      "StateApply",
-                      &format!("Cargo {key} has observed status {actual:?}; expected a settled Start, Create, Stop, Fail, or Finish status"),
-                    )),
-                  }
-                }
-              }
-            }
-            Ok("Running")
+                  &pg, summary, message, output,
+                )
+              },
+            )
+            .await
           }
         },
       )
@@ -1904,8 +1944,8 @@ Jobs:
   ) -> Bytes {
     let event = serde_json::json!({
       "Key": "3e8f6eef-f03a-446d-9e7a-635728c3f565",
-      "CreatedAt": "2026-01-01T00:00:00",
-      "ExpiresAt": "2026-01-01T01:00:00",
+      "CreatedAt": "2026-01-01T00:00:00Z",
+      "ExpiresAt": "2026-01-01T01:00:00Z",
       "ReportingNode": "test",
       "ReportingController": "nanocl.io/core",
       "Kind": if failed { "error" } else { "normal" },

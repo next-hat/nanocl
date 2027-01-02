@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
@@ -381,11 +380,11 @@ pub struct VmRow {
   /// Spec version
   pub(crate) version: String,
   /// When the vm was created
-  #[tabled(rename = "CREATED AT")]
-  pub(crate) created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub(crate) created_at: chrono::DateTime<chrono::Utc>,
   /// When the vm was last updated
-  #[tabled(rename = "UPDATED AT")]
-  pub(crate) updated_at: String,
+  #[tabled(rename = "UPDATED AT", display = "super::display_datetime")]
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
   /// Age since the VM was created, used in compact output
   #[tabled(skip)]
   pub(crate) age: String,
@@ -417,30 +416,15 @@ impl From<VmRow> for VmCompactRow {
 /// Convert VmSummary to VmRow
 impl From<VmSummary> for VmRow {
   fn from(vm: VmSummary) -> Self {
-    // Convert the created_at and updated_at to the current timezone
-    let binding = chrono::Local::now();
-    let tz = binding.offset();
-    // Convert the created_at and updated_at to the current timezone
-    let created_at = tz
-      .timestamp_opt(vm.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
-    let updated_at = tz
-      .timestamp_opt(vm.spec.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
     Self {
       key: vm.spec.vm_key,
       image: vm.spec.image,
       version: vm.spec.version,
       status: format!("{}/{}", vm.status.actual, vm.status.wanted),
       instances: format!("{}/{}", vm.instance_running, vm.instance_total),
-      created_at: format!("{created_at}"),
-      updated_at: format!("{updated_at}"),
-      age: super::format_age(
-        Some(&vm.created_at.and_utc()),
-        chrono::Utc::now(),
-      ),
+      created_at: vm.created_at,
+      updated_at: vm.spec.created_at,
+      age: super::format_age(Some(&vm.created_at), chrono::Utc::now()),
     }
   }
 }
@@ -765,8 +749,7 @@ mod tests {
 
   #[test]
   fn compact_vm_row_preserves_image_status_and_age() {
-    let created_at =
-      (chrono::Utc::now() - chrono::Duration::hours(49)).naive_utc();
+    let created_at = chrono::Utc::now() - chrono::Duration::hours(49);
     let status = ObjPsStatus::default();
     let expected_status = format!("{}/{}", status.actual, status.wanted);
     let row = VmRow::from(VmSummary {
@@ -779,14 +762,14 @@ mod tests {
         vm_key: "production.database".to_owned(),
         image: "/var/lib/nanocl/vm/database.qcow2".to_owned(),
         version: "v1".to_owned(),
-        created_at: chrono::Utc::now().naive_utc(),
+        created_at: chrono::Utc::now(),
         ..Default::default()
       },
     });
     assert_eq!(row.age, "2d");
     assert_eq!(row.version, "v1");
-    assert!(!row.created_at.is_empty());
-    assert!(!row.updated_at.is_empty());
+    assert_eq!(row.created_at, created_at);
+    assert!(row.updated_at >= row.created_at);
     assert_eq!(
       VmRow::headers(),
       [
@@ -845,8 +828,8 @@ mod tests {
         status: "running".to_owned(),
         instances: "1/1".to_owned(),
         version: "v1".to_owned(),
-        created_at: String::new(),
-        updated_at: String::new(),
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        updated_at: chrono::DateTime::UNIX_EPOCH,
         age: String::new(),
       },
       VmRow {
@@ -855,8 +838,8 @@ mod tests {
         status: "running".to_owned(),
         instances: "1/1".to_owned(),
         version: "v1".to_owned(),
-        created_at: String::new(),
-        updated_at: String::new(),
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        updated_at: chrono::DateTime::UNIX_EPOCH,
         age: String::new(),
       },
     ])

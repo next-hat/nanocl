@@ -547,7 +547,7 @@ mod console_tests {
     let revision = uuid::Uuid::from_u128(42);
     let vm = Vm {
       namespace_name: "team".to_owned(),
-      created_at: "1970-01-01T00:00:00".parse().unwrap(),
+      created_at: "1970-01-01T00:00:00Z".parse().unwrap(),
       status: Default::default(),
       spec: VmSpec {
         key: uuid::Uuid::from_u128(43),

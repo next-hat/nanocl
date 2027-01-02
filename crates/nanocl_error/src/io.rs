@@ -373,12 +373,12 @@ impl FromIo<Box<IoError>> for diesel::result::Error {
         diesel::result::DatabaseErrorKind::UniqueViolation => {
           std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            info_err.details().unwrap_or_default(),
+            info_err.details().unwrap_or_else(|| info_err.message()),
           )
         }
         _ => std::io::Error::new(
           std::io::ErrorKind::InvalidData,
-          info_err.details().unwrap_or_default(),
+          info_err.details().unwrap_or_else(|| info_err.message()),
         ),
       },
       _ => std::io::Error::new(std::io::ErrorKind::InvalidData, self),

@@ -28,13 +28,20 @@ impl SystemState {
   /// It will create the database connection pool and the docker client
   /// and the event emitter
   pub async fn new(conf: &DaemonConfig) -> IoResult<Self> {
+    let pool = utils::store::init(&conf.state_dir).await?;
+    Self::with_pool(conf, pool).await
+  }
+
+  pub(crate) async fn with_pool(
+    conf: &DaemonConfig,
+    pool: crate::models::Pool,
+  ) -> IoResult<Self> {
     let docker = bollard_next::Docker::connect_with_unix(
       &conf.docker_host,
       120,
       bollard_next::API_DEFAULT_VERSION,
     )
     .map_err(|err| err.map_err_context(|| "Docker"))?;
-    let pool = utils::store::init(conf).await?;
     let (sx, rx) = mpsc::unbounded();
     let system_state = SystemState {
       inner: Arc::new(SystemStateInner {

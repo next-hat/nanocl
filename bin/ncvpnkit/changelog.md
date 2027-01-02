@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.10.0] - 2027-01-01
 
+### Breaking
+
+- Run `ncvpnkit` with `nanocld` 0.20. The 0.20 client requires timestamps with
+  a UTC offset when reading events and proxy rules.
+
 ### Changed
 
-- Use the Nanocl 0.20 client.
+- Forward the daemon socket independently of the optional proxy. Activate
+  proxy ports when the `system.ncproxy` Cargo runs and release them when it stops.
+- Restore missing forwards on reconnection and retry failed port changes
+  without waiting for a proxy restart.
 
 ## [0.9.0] - 2026-12-31
 

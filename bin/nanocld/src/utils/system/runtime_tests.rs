@@ -12,8 +12,8 @@ use tokio::sync::Notify;
 use super::*;
 use crate::{
   models::{
-    CargoAdmission, CargoObjCreateIn, EventDb, NodeDb, ObjPsStatusUpdate,
-    OperationOwner, SystemStateInner, VmDb, VmObjCreateIn,
+    CargoAdmission, CargoObjCreateIn, DbUuid, EventDb, NodeDb,
+    ObjPsStatusUpdate, OperationOwner, SystemStateInner, VmDb, VmObjCreateIn,
   },
   objects::generic::ObjCreate,
   repositories::operation,
@@ -149,7 +149,7 @@ impl Fixture {
     NodeDb::create_from(
       NodeDb {
         name: name.clone(),
-        created_at: chrono::Utc::now().naive_utc(),
+        created_at: chrono::Utc::now(),
         endpoint: "mock-only".into(),
         version: vars::VERSION.into(),
         metadata: None,
@@ -1924,7 +1924,7 @@ async fn completed_coordinator_does_not_block_local_inventory() {
   assert_eq!(op.outcome.as_deref(), Some("completed"));
   run_query_owned(pool, (), move |conn| {
     transaction(conn, |conn| {
-      diesel::update(operations::table.find(op.key))
+      diesel::update(operations::table.find(DbUuid(op.key)))
         .set(operations::node_name.eq("coordinator"))
         .execute(conn)?;
       Ok(())
@@ -2084,7 +2084,8 @@ async fn destroy_after_a_healthy_commit_rechecks_the_detached_slot() {
 }
 
 async fn check_deferred_lookup_failures(f: &Fixture, key: &str, app: &str) {
-  use diesel::sql_types::{Nullable, Timestamptz, Uuid};
+  use crate::models::SqlUuid;
+  use diesel::sql_types::{Nullable, TimestamptzSqlite};
 
   use crate::models::{CargoReadinessTrigger, DeferredCargoEvents};
 
@@ -2117,20 +2118,20 @@ async fn check_deferred_lookup_failures(f: &Fixture, key: &str, app: &str) {
       cargo::lifecycle_lock(key).try_observe_owned().unwrap(),
     )
   };
-  // Infinity is valid in the store but not a chrono timestamp. Make each
+  // Invalid timestamp text fails Chrono decoding. Make each
   // lookup fail on just this fixture, then restore the exact original row.
   let update = |table: &'static str,
                 column: &'static str,
                 id: uuid::Uuid,
-                value: Option<chrono::NaiveDateTime>| {
+                value: Option<chrono::DateTime<chrono::Utc>>| {
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
         let count = diesel::sql_query(format!(
           "UPDATE {table} SET {column} = \
-              COALESCE($1, 'infinity'::timestamptz) WHERE key = $2"
+              COALESCE(?, 'invalid-date') WHERE key = ?"
         ))
-        .bind::<Nullable<Timestamptz>, _>(value)
-        .bind::<Uuid, _>(id)
+        .bind::<Nullable<TimestamptzSqlite>, _>(value)
+        .bind::<SqlUuid, _>(DbUuid(id))
         .execute(conn)?;
         assert_eq!(count, 1);
         Ok(())
@@ -2355,7 +2356,7 @@ async fn destroy_survives_an_unreadable_cargo_spec() {
   let set = |data: Value| {
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
-        diesel::update(specs::table.find(spec.key))
+        diesel::update(specs::table.find(DbUuid(spec.key)))
           .set(specs::data.eq(&data))
           .execute(conn)?;
         Ok(())
@@ -3041,7 +3042,8 @@ fn vm_event(
   action: &str,
   time: &str,
 ) -> bollard_next::models::EventMessage {
-  let time = chrono::DateTime::parse_from_rfc3339(time)
+  let time = time
+    .parse::<chrono::DateTime<chrono::Utc>>()
     .unwrap()
     .timestamp_nanos_opt()
     .unwrap();
@@ -3280,6 +3282,13 @@ async fn vm_events_and_inventory_agree_on_the_current_run() {
   running["StartedAt"] = json!("2026-01-01T00:00:03Z");
   f.docker.lock().unwrap().containers.get_mut(&id).unwrap()["State"] = running;
   crate::system::exec_docker(&event("start", "2026-01-01T00:00:01Z"), &f.state)
+    .await
+    .unwrap();
+  assert_eq!(f.status(&key).await, failed);
+  // A matching running container alone cannot date a queued start event.
+  let mut untimed = event("start", "2026-01-01T00:00:03Z");
+  untimed.time_nano = None;
+  crate::system::exec_docker(&untimed, &f.state)
     .await
     .unwrap();
   assert_eq!(f.status(&key).await, failed);

@@ -369,8 +369,8 @@ mod tests {
       key: "system.same".to_owned(),
       status: "running/running (healthy)".to_owned(),
       instances: "1/1".to_owned(),
-      created_at: "2026-09-01 12:00:00".to_owned(),
-      updated_at: "2026-09-02 12:00:00".to_owned(),
+      created_at: "2026-09-01T12:00:00Z".parse().unwrap(),
+      updated_at: "2026-09-02T12:00:00Z".parse().unwrap(),
       age: "2d".to_owned(),
     };
     let mut opts: GenericListOpts = GenericListOpts::default();
@@ -390,8 +390,24 @@ mod tests {
     let wide = CargoArg::render_list(&opts, vec![row()]);
     assert!(wide.contains("CREATED AT"));
     assert!(wide.contains("UPDATED AT"));
-    assert!(wide.contains("2026-09-01 12:00:00"));
-    assert!(wide.contains("2026-09-02 12:00:00"));
+    assert!(
+      wide.contains(
+        &row()
+          .created_at
+          .with_timezone(&chrono::Local)
+          .format("%Y-%m-%d %H:%M:%S")
+          .to_string()
+      )
+    );
+    assert!(
+      wide.contains(
+        &row()
+          .updated_at
+          .with_timezone(&chrono::Local)
+          .format("%Y-%m-%d %H:%M:%S")
+          .to_string()
+      )
+    );
     assert!(!wide.contains("AGE"));
     let empty = CargoArg::render_list(&opts, Vec::new());
     assert!(empty.contains("CREATED AT"));
@@ -413,8 +429,8 @@ mod tests {
       key: "system.same".to_owned(),
       status: String::new(),
       instances: String::new(),
-      created_at: String::new(),
-      updated_at: String::new(),
+      created_at: chrono::DateTime::UNIX_EPOCH,
+      updated_at: chrono::DateTime::UNIX_EPOCH,
       age: String::new(),
     };
     assert_eq!(<CargoArg as GenericCommandLs>::get_key(&row), "system.same");

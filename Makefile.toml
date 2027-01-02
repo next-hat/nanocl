@@ -30,6 +30,7 @@ args = [
   "dev",
   "-p",
   "nanocl",
+  "--",
   "${@}",
 ]
 
@@ -149,15 +150,22 @@ command = "cargo"
 args = ["test", "--no-default-features", "--features", "test", "--nocapture"]
 
 [tasks.dev]
+env = { NANOCL_DEV_GROUP = { script = ["id -gn"] } }
 command = "cargo"
 args = [
   "make",
   "run-cli",
   "install",
+  "--yes",
+  "--template",
+  "./dev/installer.yml",
+  "--group",
+  "${NANOCL_DEV_GROUP}",
+  "--hostname",
+  "nanocl.internal",
   "--state-dir",
-  "${HOME}/.nanocl_dev",
-  "-ft",
-  "./Statefile.yml",
+  "${HOME}/.nanocl_dev/state",
+  "${@}",
 ]
 
 # Test coverage

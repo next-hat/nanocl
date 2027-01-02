@@ -9,11 +9,9 @@ use tokio::{
 
 use nanocl_error::io::{FromIo, IoError, IoResult};
 use nanocl_stubs::config::DaemonConfig;
-use nanocl_stubs::generic::{GenericClause, GenericFilter};
 
 use crate::{
-  models::{DistributedMutexDb, NodeDb, SystemState},
-  repositories::generic::RepositoryDelBy,
+  models::{NodeDb, SystemState},
   utils,
 };
 
@@ -81,21 +79,20 @@ fn spawn_crond() {
   });
 }
 
-/// Create a new thread and periodically delete expired distributed mutexes.
-///
-/// CockroachDB used TTL table options, but PostgreSQL does not.
-/// We emulate TTL by running a delete loop every second.
-fn spawn_distributed_mutexes_gc(state: &SystemState) {
-  log::debug!("boot::spawn_distributed_mutexes_gc: start thread");
+/// Check locks every second. Sweep history once a minute, more often while
+/// catching up after downtime, without holding the writer for the full backlog.
+fn spawn_store_gc(state: &SystemState) {
   let pool = state.inner.pool.clone();
   rt::Arbiter::new().handle().spawn(async move {
+    let mut next_history = tokio::time::Instant::now();
     loop {
-      let filter = GenericFilter::new().r#where(
-        "expires_at",
-        GenericClause::Le(chrono::Utc::now().to_rfc3339()),
-      );
-      if let Err(err) = DistributedMutexDb::del_by(&filter, &pool).await {
-        log::warn!("boot::spawn_distributed_mutexes_gc: {err}");
+      let history = tokio::time::Instant::now() >= next_history;
+      match utils::store::purge_expired(&pool, history).await {
+        Ok(false) if history => {
+          next_history = tokio::time::Instant::now() + Duration::from_secs(60);
+        }
+        Ok(_) => {}
+        Err(err) => log::warn!("boot::spawn_store_gc: {err}"),
       }
       tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -167,7 +164,7 @@ pub async fn init(
     spawn_crond,
   );
   docker_healthcheck(&system_state);
-  spawn_distributed_mutexes_gc(&system_state);
+  spawn_store_gc(&system_state);
   NodeDb::register(&system_state).await?;
   utils::container::network::reconcile_networks(&system_state).await?;
   utils::system::register_namespace("global", &system_state).await?;
@@ -243,20 +240,14 @@ mod tests {
   async fn basic_init() {
     // Init cli args
     before();
-    let home = std::env::var("HOME").expect("Failed to get home dir");
     let args = cli::Cli {
       gid: 0,
-      state_dir: Some(format!("{home}/.nanocl_dev/state")),
-      store_addr: Some(
-        "postgresql://root:root@store.nanocl.internal:26258/defaultdb"
-          .to_owned(),
-      ),
+      state_dir: Some(test_state_dir()),
       // Reuse the test daemon identity so this initialization does not leave a
       // synthetic node eligible for later Cargo placement in the shared store.
       hostname: Some("nanocl.internal".to_owned()),
       gateway: Some("127.0.0.1".to_owned()),
       conf_dir: String::from("/etc/nanocl"),
-      nodes: Vec::default(),
       ..Default::default()
     };
     log::debug!("args: {args:?}");

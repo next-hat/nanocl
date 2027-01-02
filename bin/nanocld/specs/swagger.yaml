@@ -1607,7 +1607,7 @@ paths:
         required: true
         schema:
           type: string
-        example: system.nstore.c
+        example: global.web-r0-app-yY03yU.c
       requestBody:
         content:
           application/json:
@@ -8646,7 +8646,6 @@ components:
       - state_dir
       - gateway
       - hostname
-      - nodes
       - advertise_addr
       - conf_dir
       - gid
@@ -8662,22 +8661,12 @@ components:
         docker_host:
           type: string
           description: Docker host to use
-        store_addr:
-          type:
-          - string
-          - 'null'
-          description: Store address to connect to
         gateway:
           type: string
           description: Host gateway automatically detected to host default gateway if not set
         hostname:
           type: string
           description: Hostname to use for the node automatically detected if not set
-        nodes:
-          type: array
-          items:
-            type: string
-          description: List of nodes to join
         advertise_addr:
           type: string
           description: Address to advertise to other nodes

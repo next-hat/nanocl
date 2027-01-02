@@ -18,7 +18,7 @@ pub struct NamespaceDb {
   /// The name as primary key of the namespace
   pub name: String,
   /// When the namespace was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// User defined metadata
   pub metadata: Option<serde_json::Value>,
 }
@@ -28,7 +28,7 @@ impl NamespaceDb {
   pub fn new(name: &str) -> Self {
     Self {
       name: name.to_owned(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       metadata: None,
     }
   }
@@ -38,7 +38,7 @@ impl From<&NamespacePartial> for NamespaceDb {
   fn from(p: &NamespacePartial) -> Self {
     Self {
       name: p.name.clone(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       metadata: p.metadata.clone(),
     }
   }

@@ -85,13 +85,13 @@ impl ResourceDb {
           let (kind, version) = Self::parse_kind(&candidate.kind, pool).await?;
           Self::hook_delete(
             &Resource {
-              created_at: chrono::Utc::now().naive_utc(),
+              created_at: chrono::Utc::now(),
               kind: format!("{kind}/{version}"),
               spec: nanocl_stubs::resource::ResourceSpec {
                 key: uuid::Uuid::nil(),
                 resource_key: candidate.name.clone(),
                 version,
-                created_at: chrono::Utc::now().naive_utc(),
+                created_at: chrono::Utc::now(),
                 data: candidate.data.clone(),
                 metadata: candidate.metadata.clone(),
               },

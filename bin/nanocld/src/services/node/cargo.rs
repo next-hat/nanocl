@@ -268,7 +268,7 @@ mod tests {
       owner_boot_id: "boot".into(),
       lock_device: 1,
       lock_inode: 2,
-      accepted_at: chrono::DateTime::from_timestamp(1, 0).unwrap().naive_utc(),
+      accepted_at: chrono::DateTime::from_timestamp(1, 0).unwrap(),
       completed_at: None,
       outcome: None,
       diagnostic: None,

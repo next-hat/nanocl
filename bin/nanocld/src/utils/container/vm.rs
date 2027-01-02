@@ -1721,7 +1721,7 @@ mod tests {
       )
       .await
       .unwrap();
-      let now = chrono::Utc::now().naive_utc();
+      let now = chrono::Utc::now();
       let init = Process {
         key: "surviving-init".into(),
         name: format!("{namespace}.guest-test.init.v"),
