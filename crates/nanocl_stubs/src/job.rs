@@ -90,7 +90,7 @@ pub struct JobSpec {
   /// Version of the specification
   pub version: String,
   /// Creation date of the specification revision
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Name of the job
   pub name: String,
   /// Secrets to load as environment variables
@@ -163,9 +163,9 @@ pub struct Job {
   /// Most recently accepted execution, if any
   pub current_run_key: Option<uuid::Uuid>,
   /// When the job was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the job was updated
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// Status of the job
   pub status: ObjPsStatus,
   /// Specification of the job
@@ -210,9 +210,9 @@ pub struct JobSummary {
   /// Most recently accepted execution, if any
   pub current_run_key: Option<uuid::Uuid>,
   /// When the job was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the job was updated
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// Status of the job
   pub status: ObjPsStatus,
   /// Number of instances
@@ -242,9 +242,9 @@ pub struct JobInspect {
   /// Most recently accepted execution, if any
   pub current_run_key: Option<uuid::Uuid>,
   /// When the job was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the job was updated
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// Status of the job
   pub status: ObjPsStatus,
   /// Number of instances
@@ -318,9 +318,9 @@ pub struct JobRun {
   pub incarnation_key: uuid::Uuid,
   pub spec_key: uuid::Uuid,
   pub operation_key: uuid::Uuid,
-  pub accepted_at: chrono::NaiveDateTime,
-  pub started_at: Option<chrono::NaiveDateTime>,
-  pub finished_at: Option<chrono::NaiveDateTime>,
+  pub accepted_at: chrono::DateTime<chrono::Utc>,
+  pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+  pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
   pub state: JobRunState,
   pub reason: Option<String>,
 }
@@ -338,8 +338,8 @@ pub struct JobRunStep {
   /// Immutable Docker container ID, when container creation was observed
   pub container_id: Option<String>,
   pub state: JobStepState,
-  pub started_at: Option<chrono::NaiveDateTime>,
-  pub finished_at: Option<chrono::NaiveDateTime>,
+  pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+  pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
   pub exit_code: Option<i64>,
   pub error: Option<String>,
 }
@@ -358,8 +358,8 @@ pub struct JobRunOperation {
   pub resource_key: String,
   pub action: String,
   pub spec_key: uuid::Uuid,
-  pub accepted_at: chrono::NaiveDateTime,
-  pub completed_at: Option<chrono::NaiveDateTime>,
+  pub accepted_at: chrono::DateTime<chrono::Utc>,
+  pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
   pub outcome: Option<String>,
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<Any>))]
   pub diagnostic: Option<serde_json::Value>,
@@ -454,7 +454,7 @@ mod tests {
   #[test]
   fn job_spec_revision_metadata_stays_out_of_authored_input() {
     let key = uuid::Uuid::from_u128(1);
-    let created_at = chrono::DateTime::UNIX_EPOCH.naive_utc();
+    let created_at = chrono::DateTime::UNIX_EPOCH;
     let spec = JobSpec {
       key,
       job_key: "backup".into(),
@@ -616,7 +616,7 @@ mod tests {
   #[test]
   fn job_history_detail_roundtrips_pinned_definition_and_safe_operation() {
     let key = uuid::Uuid::from_u128(1);
-    let accepted_at = chrono::DateTime::UNIX_EPOCH.naive_utc();
+    let accepted_at = chrono::DateTime::UNIX_EPOCH;
     let history = JobRunInspect {
       run: JobRun {
         key,
@@ -684,7 +684,7 @@ mod tests {
         key: spec_key,
         job_key: "backup".into(),
         version: "v0.19".into(),
-        created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+        created_at: chrono::DateTime::UNIX_EPOCH,
         name: "backup".into(),
         ..Default::default()
       },

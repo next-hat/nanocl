@@ -196,14 +196,14 @@ fn observation(
   }
   let started = observed.started_at.as_deref().is_some_and(|time| {
     !time.starts_with("0001-")
-      && chrono::DateTime::parse_from_rfc3339(time).is_ok()
+      && time.parse::<chrono::DateTime<chrono::Utc>>().is_ok()
   });
   if !started {
     return Ok(JobRuntimeObservation::NotStarted);
   }
   let finished = observed.finished_at.as_deref().is_some_and(|time| {
     !time.starts_with("0001-")
-      && chrono::DateTime::parse_from_rfc3339(time).is_ok()
+      && time.parse::<chrono::DateTime<chrono::Utc>>().is_ok()
   });
   if !finished {
     return Err(conflict("Docker has not confirmed a finished execution"));

@@ -28,7 +28,7 @@ impl RepositoryBase for ResourceKindDb {
         "created_at",
         (ColumnType::Timestamptz, "resource_kinds.created_at"),
       ),
-      ("spec_key", (ColumnType::Text, "resource_kinds.spec_key")),
+      ("spec_key", (ColumnType::Uuid, "resource_kinds.spec_key")),
     ])
   }
 }
@@ -53,7 +53,7 @@ impl RepositoryReadBy for ResourceKindDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = resource_kinds::table
@@ -76,7 +76,8 @@ impl RepositoryReadBy for ResourceKindDb {
 impl RepositoryCountBy for ResourceKindDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::LoadQuery<'static, diesel::PgConnection, i64> {
+  ) -> impl diesel::query_dsl::LoadQuery<'static, diesel::SqliteConnection, i64>
+  {
     let mut query = resource_kinds::table.into_boxed();
     let columns = Self::get_columns();
     gen_sql_query!(query, filter, columns).count()
@@ -137,7 +138,7 @@ impl ResourceKindDb {
       Err(_) => {
         let kind = ResourceKindDb {
           name: item.name.clone(),
-          created_at: chrono::Utc::now().naive_utc(),
+          created_at: chrono::Utc::now(),
           spec_key: version.key,
         };
         ResourceKindDb::create_from(kind, pool).await?

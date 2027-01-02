@@ -558,8 +558,8 @@ mod tests {
   ) -> Value {
     json!({
       "Key": uuid::Uuid::from_u128(10),
-      "CreatedAt": "2026-01-01T00:00:00",
-      "ExpiresAt": "2026-01-01T01:00:00",
+      "CreatedAt": "2026-01-01T00:00:00Z",
+      "ExpiresAt": "2026-01-01T01:00:00Z",
       "ReportingNode": "fixture",
       "ReportingController": "nanocl.io/core",
       "Kind": kind,

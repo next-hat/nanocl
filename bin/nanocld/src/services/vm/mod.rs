@@ -189,8 +189,8 @@ mod tests {
     let event = |key: &str, actor_kind: &str, action: &str, kind: &str| {
       serde_json::to_vec(&serde_json::json!({
         "Key": uuid::Uuid::nil(),
-        "CreatedAt": "2026-01-01T00:00:00",
-        "ExpiresAt": "2026-01-01T00:01:00",
+        "CreatedAt": "2026-01-01T00:00:00Z",
+        "ExpiresAt": "2026-01-01T00:01:00Z",
         "ReportingNode": "test",
         "ReportingController": "nanocl.io/core",
         "Kind": kind,
@@ -573,7 +573,7 @@ mod tests {
         .clone()
         .filter(|address| !address.is_empty())
         .unwrap();
-      let now = chrono::Utc::now().naive_utc();
+      let now = chrono::Utc::now();
       ProcessDb::create_from(
         ProcessDb {
           key: runtime.id.clone(),

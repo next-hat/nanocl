@@ -17,23 +17,29 @@ pub(crate) struct CargoReplicaDb {
   pub(crate) cargo_key: String,
   pub(crate) ordinal: i32,
   pub(crate) node_name: Option<String>,
-  pub(crate) created_at: chrono::NaiveDateTime,
-  pub(crate) updated_at: chrono::NaiveDateTime,
+  pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Values used to create a stable Cargo replica identity.
 #[derive(Debug, Clone, Insertable)]
 #[diesel(table_name = cargo_replicas)]
 pub(crate) struct NewCargoReplicaDb {
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub(crate) key: uuid::Uuid,
   pub(crate) cargo_key: String,
   pub(crate) ordinal: i32,
   pub(crate) node_name: Option<String>,
+  pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl NewCargoReplicaDb {
   pub(crate) fn new(cargo_key: impl Into<String>, ordinal: i32) -> Self {
+    let now = chrono::Utc::now();
     Self {
+      created_at: now,
+      updated_at: now,
       key: uuid::Uuid::new_v4(),
       cargo_key: cargo_key.into(),
       ordinal,
@@ -48,14 +54,14 @@ impl NewCargoReplicaDb {
 #[diesel(treat_none_as_null = true)]
 pub(crate) struct CargoReplicaUpdateDb {
   pub(crate) node_name: Option<String>,
-  pub(crate) updated_at: chrono::NaiveDateTime,
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl CargoReplicaUpdateDb {
   pub(crate) fn node(node_name: Option<&str>) -> Self {
     Self {
       node_name: node_name.map(str::to_owned),
-      updated_at: chrono::Utc::now().naive_utc(),
+      updated_at: chrono::Utc::now(),
     }
   }
 }
@@ -155,20 +161,24 @@ pub(crate) struct CargoReplicaProcessDb {
   pub(crate) container_name: String,
   pub(crate) role: CargoReplicaProcessRole,
   pub(crate) essential: bool,
-  pub(crate) created_at: chrono::NaiveDateTime,
-  pub(crate) updated_at: chrono::NaiveDateTime,
+  pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Values used to create one logical Cargo replica process mapping.
 #[derive(Debug, Clone, Insertable)]
 #[diesel(table_name = cargo_replica_processes)]
 pub(crate) struct NewCargoReplicaProcessDb {
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub(crate) key: uuid::Uuid,
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub(crate) replica_key: uuid::Uuid,
   pub(crate) process_key: Option<String>,
   pub(crate) container_name: String,
   pub(crate) role: CargoReplicaProcessRole,
   pub(crate) essential: bool,
+  pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl NewCargoReplicaProcessDb {
@@ -178,7 +188,10 @@ impl NewCargoReplicaProcessDb {
     role: CargoReplicaProcessRole,
     essential: bool,
   ) -> Self {
+    let now = chrono::Utc::now();
     Self {
+      created_at: now,
+      updated_at: now,
       key: uuid::Uuid::new_v4(),
       replica_key,
       process_key: None,
@@ -195,14 +208,14 @@ impl NewCargoReplicaProcessDb {
 #[diesel(treat_none_as_null = true)]
 pub(crate) struct CargoReplicaProcessUpdateDb {
   pub(crate) process_key: Option<String>,
-  pub(crate) updated_at: chrono::NaiveDateTime,
+  pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl CargoReplicaProcessUpdateDb {
   pub(crate) fn process(process_key: Option<&str>) -> Self {
     Self {
       process_key: process_key.map(str::to_owned),
-      updated_at: chrono::Utc::now().naive_utc(),
+      updated_at: chrono::Utc::now(),
     }
   }
 }

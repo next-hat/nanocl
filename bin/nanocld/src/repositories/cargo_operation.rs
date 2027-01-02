@@ -14,8 +14,8 @@ use super::{
 use crate::{
   models::{
     AcceptedCargoOperation, CargoDb, CargoReadinessObservation, CargoReplicaDb,
-    DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb, Pool,
-    SpecDb, SystemState,
+    DbUuid, DistributedMutexDb, ObjPsStatusDb, ObjPsStatusUpdate, OperationDb,
+    Pool, SpecDb, SystemState,
   },
   schema::{
     cargoes, distributed_mutexes, object_process_statuses, operations,
@@ -42,18 +42,16 @@ fn admission_status(
 
 /// Bootstrap may only reconstruct a definition that has never accepted work.
 pub(crate) fn lock_bootstrap_cargo(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   expected: &Cargo,
   incarnation: uuid::Uuid,
 ) -> TransactionResult<CargoDb> {
   let identity = operation::lock_incarnation(conn, incarnation)?;
   let cargo = cargoes::table
     .find(&expected.spec.cargo_key)
-    .for_update()
     .first::<CargoDb>(conn)?;
   let status = object_process_statuses::table
     .find(&cargo.status_key)
-    .for_update()
     .first::<ObjPsStatusDb>(conn)?;
   if identity.deleted_at.is_some()
     || identity.resource_kind != "Cargo"
@@ -72,7 +70,7 @@ pub(crate) fn lock_bootstrap_cargo(
   if resource_incarnations::table
     .filter(resource_incarnations::resource_kind.eq("Cargo"))
     .filter(resource_incarnations::resource_key.eq(&cargo.key))
-    .filter(resource_incarnations::key.ne(incarnation))
+    .filter(resource_incarnations::key.ne(DbUuid(incarnation)))
     .select(resource_incarnations::key)
     .first::<uuid::Uuid>(conn)
     .optional()?
@@ -87,7 +85,7 @@ pub(crate) fn lock_bootstrap_cargo(
 
 /// The retained identity is always locked before its live definition/status.
 fn lock_current_cargo(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   operation: &OperationDb,
 ) -> TransactionResult<Option<(CargoDb, ObjPsStatusDb)>> {
   let Some(identity) = operation::lock_current(conn, operation)? else {
@@ -98,7 +96,6 @@ fn lock_current_cargo(
   }
   let Some(cargo) = cargoes::table
     .find(&operation.resource_key)
-    .for_update()
     .first::<CargoDb>(conn)
     .optional()?
   else {
@@ -111,13 +108,12 @@ fn lock_current_cargo(
   }
   let status = object_process_statuses::table
     .find(&cargo.status_key)
-    .for_update()
     .first::<ObjPsStatusDb>(conn)?;
   Ok(Some((cargo, status)))
 }
 
 fn write_status(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   previous: &ObjPsStatusDb,
   mut update: ObjPsStatusUpdate,
 ) -> TransactionResult<ObjPsStatusDb> {
@@ -141,7 +137,7 @@ fn write_status(
     diesel::update(object_process_statuses::table.find(&previous.key))
       .set((
         update,
-        object_process_statuses::updated_at.eq(chrono::Utc::now().naive_utc()),
+        object_process_statuses::updated_at.eq(chrono::Utc::now()),
       ))
       .get_result(conn)?,
   )
@@ -162,11 +158,9 @@ impl CargoDb {
           operation::lock_incarnation(conn, operation.incarnation_key)?;
         let mut cargo = cargoes::table
           .find(&expected.spec.cargo_key)
-          .for_update()
           .first::<CargoDb>(conn)?;
         let status = object_process_statuses::table
           .find(&cargo.status_key)
-          .for_update()
           .first::<ObjPsStatusDb>(conn)?;
         if identity.deleted_at.is_some()
           || identity.resource_kind != "Cargo"
@@ -187,8 +181,7 @@ impl CargoDb {
         }
         let pending = admission_status(&operation.action)?;
         let mutex = distributed_mutexes::table
-          .find(operation.key)
-          .for_update()
+          .find(DbUuid(operation.key))
           .first::<DistributedMutexDb>(conn)?;
         if mutex.resource_kind != "Cargo"
           || mutex.resource_key != cargo.key
@@ -197,8 +190,8 @@ impl CargoDb {
         {
           return Err(conflict("Cargo operation does not own its exact mutex"));
         }
-        let spec = match &replacement {
-          Some(spec) => {
+        let spec = match replacement {
+          Some(mut spec) => {
             if operation.action != "update"
               || spec.kind_name != "Cargo"
               || spec.kind_key != cargo.key
@@ -211,17 +204,18 @@ impl CargoDb {
                 "Replacement specification belongs to another Cargo identity",
               ));
             }
-            let mut spec = spec.clone();
             spec.incarnation_key = Some(cargo.incarnation_key);
             let spec = diesel::insert_into(specs::table)
-              .values(&spec)
+              .values(spec)
               .get_result::<SpecDb>(conn)?;
             cargo = diesel::update(cargoes::table.find(&cargo.key))
-              .set(cargoes::spec_key.eq(spec.key))
+              .set(cargoes::spec_key.eq(DbUuid(spec.key)))
               .get_result(conn)?;
             spec
           }
-          None => specs::table.find(cargo.spec_key).first::<SpecDb>(conn)?,
+          None => specs::table
+            .find(DbUuid(cargo.spec_key))
+            .first::<SpecDb>(conn)?,
         };
         operation::accept_on_conn(conn, &identity, &operation)?;
         let status = if let Some((wanted, actual)) = pending {
@@ -241,7 +235,7 @@ impl CargoDb {
         };
         Ok(AcceptedCargoOperation {
           cargo: Self::transform((cargo, spec, status))?,
-          operation: operation.clone(),
+          operation,
         })
       })
     })
@@ -374,11 +368,9 @@ impl CargoDb {
         diesel::delete(object_process_statuses::table.find(&cargo.status_key))
           .execute(conn)?;
         diesel::update(
-          resource_incarnations::table.find(cargo.incarnation_key),
+          resource_incarnations::table.find(DbUuid(cargo.incarnation_key)),
         )
-        .set(
-          resource_incarnations::deleted_at.eq(chrono::Utc::now().naive_utc()),
-        )
+        .set(resource_incarnations::deleted_at.eq(chrono::Utc::now()))
         .execute(conn)?;
         operation::complete_on_conn(conn, &operation, "completed", None)?;
         Ok(true)
@@ -410,7 +402,6 @@ impl CargoDb {
       }
       let Some(cargo) = cargoes::table
         .find(&expected.spec.cargo_key)
-        .for_update()
         .first::<CargoDb>(conn)
         .optional()?
       else {
@@ -418,12 +409,10 @@ impl CargoDb {
       };
       let status = object_process_statuses::table
         .find(&cargo.status_key)
-        .for_update()
         .first::<ObjPsStatusDb>(conn)?;
       if let Some(key) = identity.current_operation_key
         && operations::table
-          .find(key)
-          .for_update()
+          .find(DbUuid(key))
           .first::<OperationDb>(conn)?
           .outcome
           .is_none()
@@ -437,7 +426,7 @@ impl CargoDb {
         || pending_phase(&status.actual)
         || pending_phase(&actual)
         || (status.actual == actual && status.health == health)
-        || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn, true)?
+        || CargoReplicaDb::runtime_slots_on_conn(&cargo.key, conn)?
           != observed.slots
       {
         return Ok(false);
@@ -447,10 +436,13 @@ impl CargoDb {
       // with today's desired spec.
       if !observed.creation_specs.is_empty() {
         let generations = operations::table
-          .filter(operations::key.eq_any(observed.creation_specs.keys()))
+          .filter(
+            operations::key
+              .eq_any(observed.creation_specs.keys().copied().map(DbUuid)),
+          )
           .filter(operations::resource_kind.eq("Cargo"))
           .filter(operations::resource_key.eq(&cargo.key))
-          .filter(operations::incarnation_key.eq(expected_incarnation))
+          .filter(operations::incarnation_key.eq(DbUuid(expected_incarnation)))
           .select((operations::key, operations::spec_key))
           .load::<(uuid::Uuid, uuid::Uuid)>(conn)?;
         if generations.len() != observed.creation_specs.len()
@@ -706,7 +698,7 @@ mod tests {
       NodeDb::create_from(
         NodeDb {
           name: name.clone(),
-          created_at: chrono::Utc::now().naive_utc(),
+          created_at: chrono::Utc::now(),
           endpoint: "http://127.0.0.1:0".into(),
           version: vars::VERSION.into(),
           metadata: None,
@@ -741,25 +733,32 @@ mod tests {
           diesel::delete(object_process_statuses::table.find(&key))
             .execute(conn)?;
           diesel::update(
-            resource_incarnations::table
-              .filter(resource_incarnations::key.eq_any(&identities)),
+            resource_incarnations::table.filter(
+              resource_incarnations::key
+                .eq_any(identities.iter().copied().map(DbUuid)),
+            ),
           )
-          .set(
-            resource_incarnations::current_operation_key.eq(None::<uuid::Uuid>),
+          .set(resource_incarnations::current_operation_key.eq(None::<DbUuid>))
+          .execute(conn)?;
+          diesel::delete(
+            operations::table.filter(
+              operations::incarnation_key
+                .eq_any(identities.iter().copied().map(DbUuid)),
+            ),
           )
           .execute(conn)?;
           diesel::delete(
-            operations::table
-              .filter(operations::incarnation_key.eq_any(&identities)),
+            specs::table.filter(
+              specs::incarnation_key
+                .eq_any(identities.iter().copied().map(DbUuid)),
+            ),
           )
           .execute(conn)?;
           diesel::delete(
-            specs::table.filter(specs::incarnation_key.eq_any(&identities)),
-          )
-          .execute(conn)?;
-          diesel::delete(
-            resource_incarnations::table
-              .filter(resource_incarnations::key.eq_any(&identities)),
+            resource_incarnations::table.filter(
+              resource_incarnations::key
+                .eq_any(identities.iter().copied().map(DbUuid)),
+            ),
           )
           .execute(conn)?;
           diesel::delete(
@@ -1151,10 +1150,8 @@ mod tests {
     .unwrap();
     let replica = CargoReplicaDb::create(
       NewCargoReplicaDb {
-        key: uuid::Uuid::new_v4(),
-        cargo_key: operation.resource_key.clone(),
-        ordinal: 0,
         node_name: Some(remote.clone()),
+        ..NewCargoReplicaDb::new(operation.resource_key.clone(), 0)
       },
       fixture.pool(),
     )
@@ -1257,10 +1254,8 @@ mod tests {
     let node = fixture.node("installer").await;
     let replica = CargoReplicaDb::create(
       NewCargoReplicaDb {
-        key: uuid::Uuid::new_v4(),
-        cargo_key: fixture.cargo.spec.cargo_key.clone(),
-        ordinal: 0,
         node_name: Some(node.clone()),
+        ..NewCargoReplicaDb::new(fixture.cargo.spec.cargo_key.clone(), 0)
       },
       fixture.pool(),
     )
@@ -1402,10 +1397,8 @@ mod tests {
     let key = fixture.cargo.spec.cargo_key.clone();
     let replica = CargoReplicaDb::create(
       NewCargoReplicaDb {
-        key: uuid::Uuid::new_v4(),
-        cargo_key: key.clone(),
-        ordinal: 0,
         node_name: Some(node.clone()),
+        ..NewCargoReplicaDb::new(key.clone(), 0)
       },
       fixture.pool(),
     )
@@ -1465,10 +1458,8 @@ mod tests {
     .unwrap();
     CargoReplicaDb::create(
       NewCargoReplicaDb {
-        key: uuid::Uuid::new_v4(),
-        cargo_key: key.clone(),
-        ordinal: 0,
         node_name: Some(node),
+        ..NewCargoReplicaDb::new(key.clone(), 0)
       },
       fixture.pool(),
     )

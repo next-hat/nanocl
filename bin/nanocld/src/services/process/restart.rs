@@ -56,7 +56,7 @@ pub async fn restart_processes(
   tag = "Processes",
   path = "/processes/{name}/restart",
   params(
-    ("name" = String, Path, description = "Name or id of the container", example = "system.nstore.c"),
+    ("name" = String, Path, description = "Name or id of the container", example = "global.web-r0-app-yY03yU.c"),
   ),
   responses(
     (status = 202, description = "Process restarted"),

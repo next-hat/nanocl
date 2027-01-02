@@ -208,8 +208,8 @@ mod tests {
   fn labelled_process() -> Process {
     Process {
       key: "docker-id".to_owned(),
-      created_at: chrono::Utc::now().naive_utc(),
-      updated_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
+      updated_at: chrono::Utc::now(),
       name: "global.api-r7-app-test.c".to_owned(),
       kind: ProcessKind::Cargo,
       node_name: "node-a".to_owned(),

@@ -134,8 +134,8 @@ mod tests {
   fn process_row(key: &str) -> ProcessRow {
     let process: Process = serde_json::from_value(serde_json::json!({
       "Key": key,
-      "CreatedAt": "2026-09-26T10:00:00",
-      "UpdatedAt": "2026-09-26T10:00:00",
+      "CreatedAt": "2026-09-26T10:00:00Z",
+      "UpdatedAt": "2026-09-26T10:00:00Z",
       "Name": "global.deploy-example-r0-app-yY03yU.c",
       "Kind": "cargo",
       "NodeName": "nanocl.internal",

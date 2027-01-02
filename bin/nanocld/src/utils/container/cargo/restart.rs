@@ -370,7 +370,7 @@ pub(super) mod tests {
   use super::*;
 
   fn restart_replica(key: uuid::Uuid, ordinal: i32) -> CargoReplicaDb {
-    let now = chrono::Utc::now().naive_utc();
+    let now = chrono::Utc::now();
     CargoReplicaDb {
       key,
       cargo_key: "global.api".to_owned(),
@@ -429,7 +429,7 @@ pub(super) mod tests {
     logical_name: &str,
     essential: bool,
   ) -> CargoReplicaProcessDb {
-    let now = chrono::Utc::now().naive_utc();
+    let now = chrono::Utc::now();
     CargoReplicaProcessDb {
       key: uuid::Uuid::new_v4(),
       replica_key,

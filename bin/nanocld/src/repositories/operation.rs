@@ -3,7 +3,7 @@ use nanocl_error::io::{IoError, IoResult};
 
 use crate::{
   models::{
-    OperationDb, OperationOwner, OperationTransactionError, Pool,
+    DbUuid, OperationDb, OperationOwner, OperationTransactionError, Pool,
     ResourceIncarnationDb,
   },
   schema::{distributed_mutexes, operations, resource_incarnations, specs},
@@ -21,7 +21,7 @@ pub(crate) async fn run_query_owned<T, F, G>(
 ) -> IoResult<T>
 where
   T: Send + 'static,
-  F: FnOnce(&mut PgConnection) -> IoResult<T> + Send + 'static,
+  F: FnOnce(&mut SqliteConnection) -> IoResult<T> + Send + 'static,
   G: Send + 'static,
 {
   let pool = pool.clone();
@@ -42,11 +42,11 @@ pub(crate) async fn run_mutation_owned<T, F, G>(
   pool: &Pool,
   keepalive: G,
   owner: Option<OperationOwner>,
-  mut query: F,
+  query: F,
 ) -> IoResult<T>
 where
   T: Send + 'static,
-  F: FnMut(&mut PgConnection) -> TransactionResult<T> + Send + 'static,
+  F: FnOnce(&mut SqliteConnection) -> TransactionResult<T> + Send + 'static,
   G: Send + 'static,
 {
   run_query_owned(pool, keepalive, move |conn| {
@@ -63,8 +63,7 @@ where
           ));
         }
         let current = operations::table
-          .find(owner.key)
-          .for_update()
+          .find(DbUuid(owner.key))
           .first::<OperationDb>(conn)
           .optional()?;
         if !current.is_some_and(|operation| {
@@ -81,27 +80,12 @@ where
   .await
 }
 
-/// Only SQL is retried. Callers fix accepted identities and inputs beforehand.
+/// Reserve the SQLite writer before reading ownership or making decisions.
 pub(crate) fn transaction<T>(
-  conn: &mut PgConnection,
-  mut query: impl FnMut(&mut PgConnection) -> TransactionResult<T>,
+  conn: &mut SqliteConnection,
+  query: impl FnOnce(&mut SqliteConnection) -> TransactionResult<T>,
 ) -> IoResult<T> {
-  for attempt in 0..3 {
-    let result = conn
-      .build_transaction()
-      .serializable()
-      .run::<_, OperationTransactionError, _>(&mut query);
-    match result {
-      Err(OperationTransactionError::Database(
-        diesel::result::Error::DatabaseError(
-          diesel::result::DatabaseErrorKind::SerializationFailure,
-          _,
-        ),
-      )) if attempt < 2 => continue,
-      result => return result.map_err(Into::into),
-    }
-  }
-  unreachable!("bounded transaction loop returns its last result")
+  conn.immediate_transaction(query).map_err(Into::into)
 }
 
 pub(crate) fn conflict(message: &str) -> OperationTransactionError {
@@ -113,15 +97,10 @@ pub(crate) fn conflict(message: &str) -> OperationTransactionError {
 }
 
 pub(crate) fn lock_incarnation(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   key: uuid::Uuid,
 ) -> TransactionResult<ResourceIncarnationDb> {
-  Ok(
-    resource_incarnations::table
-      .find(key)
-      .for_update()
-      .first(conn)?,
-  )
+  Ok(resource_incarnations::table.find(DbUuid(key)).first(conn)?)
 }
 
 pub(crate) fn same_identity(
@@ -142,12 +121,11 @@ pub(crate) fn same_identity(
 }
 
 pub(crate) fn lock_current(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   expected: &OperationDb,
 ) -> TransactionResult<Option<ResourceIncarnationDb>> {
   let Some(identity) = resource_incarnations::table
-    .find(expected.incarnation_key)
-    .for_update()
+    .find(DbUuid(expected.incarnation_key))
     .first::<ResourceIncarnationDb>(conn)
     .optional()?
   else {
@@ -160,8 +138,7 @@ pub(crate) fn lock_current(
     return Ok(None);
   }
   let current = operations::table
-    .find(expected.key)
-    .for_update()
+    .find(DbUuid(expected.key))
     .first::<OperationDb>(conn)
     .optional()?;
   if !current.as_ref().is_some_and(|current| {
@@ -175,7 +152,7 @@ pub(crate) fn lock_current(
 /// Caller locks the retained identity first. This is also the owner-file cleanup
 /// fence, so absence after that lock cannot race an earlier uncertain COMMIT.
 pub(crate) fn accept_on_conn(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   identity: &ResourceIncarnationDb,
   operation: &OperationDb,
 ) -> TransactionResult<()> {
@@ -193,15 +170,14 @@ pub(crate) fn accept_on_conn(
   }
   if let Some(key) = identity.current_operation_key {
     let previous = operations::table
-      .find(key)
-      .for_update()
+      .find(DbUuid(key))
       .first::<OperationDb>(conn)?;
     if previous.outcome.is_none() {
       return Err(conflict("Resource has an unresolved pending operation"));
     }
   }
   let spec = specs::table
-    .find(operation.spec_key)
+    .find(DbUuid(operation.spec_key))
     .first::<crate::models::SpecDb>(conn)?;
   if spec.incarnation_key != Some(identity.key)
     || spec.kind_name != operation.resource_kind
@@ -212,16 +188,16 @@ pub(crate) fn accept_on_conn(
     ));
   }
   diesel::insert_into(operations::table)
-    .values(operation)
+    .values(operation.clone())
     .execute(conn)?;
-  diesel::update(resource_incarnations::table.find(identity.key))
-    .set(resource_incarnations::current_operation_key.eq(operation.key))
+  diesel::update(resource_incarnations::table.find(DbUuid(identity.key)))
+    .set(resource_incarnations::current_operation_key.eq(DbUuid(operation.key)))
     .execute(conn)?;
   Ok(())
 }
 
 pub(crate) fn complete_on_conn(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   operation: &OperationDb,
   outcome: &str,
   diagnostic: Option<&serde_json::Value>,
@@ -232,10 +208,10 @@ pub(crate) fn complete_on_conn(
   if !matches!(outcome, "completed" | "failed" | "interrupted") {
     return Err(conflict("Operation outcome is not terminal"));
   }
-  diesel::update(operations::table.find(operation.key))
+  diesel::update(operations::table.find(DbUuid(operation.key)))
     .set((
       operations::outcome.eq(outcome),
-      operations::completed_at.eq(chrono::Utc::now().naive_utc()),
+      operations::completed_at.eq(chrono::Utc::now()),
       operations::diagnostic.eq(diagnostic),
     ))
     .execute(conn)?;
@@ -243,12 +219,12 @@ pub(crate) fn complete_on_conn(
 }
 
 pub(crate) fn delete_exact_mutex(
-  conn: &mut PgConnection,
+  conn: &mut SqliteConnection,
   operation: &OperationDb,
 ) -> TransactionResult<()> {
   diesel::delete(
     distributed_mutexes::table
-      .find(operation.key)
+      .find(DbUuid(operation.key))
       .filter(distributed_mutexes::resource_kind.eq(&operation.resource_kind))
       .filter(distributed_mutexes::resource_key.eq(&operation.resource_key))
       .filter(distributed_mutexes::node_key.eq(&operation.node_name)),
@@ -266,7 +242,7 @@ impl ResourceIncarnationDb {
     run_query_owned(pool, (), move |conn| {
       Ok(
         resource_incarnations::table
-          .find(key)
+          .find(DbUuid(key))
           .first(conn)
           .optional()
           .map_err(OperationTransactionError::from)?,
@@ -286,7 +262,7 @@ impl OperationDb {
     run_query_owned(pool, (), move |conn| {
       Ok(
         operations::table
-          .find(key)
+          .find(DbUuid(key))
           .first(conn)
           .optional()
           .map_err(OperationTransactionError::from)?,
@@ -336,7 +312,7 @@ impl OperationDb {
                 .eq(operations::key.nullable()),
             ),
           )
-          .filter(resource_incarnations::key.eq(key))
+          .filter(resource_incarnations::key.eq(DbUuid(key)))
           .select(operations::all_columns)
           .first(conn)
           .optional()
@@ -352,7 +328,7 @@ impl OperationDb {
   pub(crate) async fn history(
     kind: &str,
     incarnation: uuid::Uuid,
-    after: Option<(chrono::NaiveDateTime, uuid::Uuid)>,
+    after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
     limit: i64,
     pool: &Pool,
   ) -> IoResult<Vec<Self>> {
@@ -360,14 +336,14 @@ impl OperationDb {
     run_query_owned(pool, (), move |conn| {
       let mut query = operations::table
         .filter(operations::resource_kind.eq(kind))
-        .filter(operations::incarnation_key.eq(incarnation))
+        .filter(operations::incarnation_key.eq(DbUuid(incarnation)))
         .into_boxed();
       if let Some((time, key)) = after {
         query = query.filter(
           operations::accepted_at.gt(time).or(
             operations::accepted_at
               .eq(time)
-              .and(operations::key.gt(key)),
+              .and(operations::key.gt(DbUuid(key))),
           ),
         );
       }
@@ -397,7 +373,7 @@ impl OperationDb {
         .filter(operations::outcome.is_null())
         .into_boxed();
       if let Some(after) = after {
-        query = query.filter(operations::key.gt(after));
+        query = query.filter(operations::key.gt(DbUuid(after)));
       }
       Ok(
         query
@@ -418,8 +394,7 @@ impl OperationDb {
     run_query_owned(pool, keepalive, move |conn| {
       transaction(conn, |conn| {
         let Some(identity) = resource_incarnations::table
-          .find(owner.incarnation_key)
-          .for_update()
+          .find(DbUuid(owner.incarnation_key))
           .first::<ResourceIncarnationDb>(conn)
           .optional()?
         else {
@@ -435,7 +410,9 @@ impl OperationDb {
         if owner.resource_kind == "Job"
           && diesel::select(diesel::dsl::exists(
             crate::schema::job_runs::table
-              .filter(crate::schema::job_runs::operation_key.eq(owner.key))
+              .filter(
+                crate::schema::job_runs::operation_key.eq(DbUuid(owner.key)),
+              )
               .filter(crate::schema::job_runs::finished_at.is_null()),
           ))
           .get_result::<bool>(conn)?
@@ -443,8 +420,7 @@ impl OperationDb {
           return Ok(false);
         }
         let operation = operations::table
-          .find(owner.key)
-          .for_update()
+          .find(DbUuid(owner.key))
           .first::<Self>(conn)
           .optional()?;
         Ok(match operation {
@@ -479,13 +455,13 @@ mod tests {
       key: uuid::Uuid::new_v4(),
       resource_kind: kind.into(),
       resource_key: key.into(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       deleted_at: None,
       current_operation_key: None,
     };
     let spec = SpecDb {
       key: uuid::Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       kind_name: kind.into(),
       kind_key: key.into(),
       version: vars::VERSION.into(),
@@ -496,10 +472,10 @@ mod tests {
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
         let identity = diesel::insert_into(resource_incarnations::table)
-          .values(&identity)
+          .values(identity)
           .get_result(conn)?;
         let spec = diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .get_result(conn)?;
         Ok((identity, spec))
       })
@@ -557,20 +533,19 @@ mod tests {
   async fn remove_seed(identity: uuid::Uuid, pool: &Pool) {
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
-        diesel::update(resource_incarnations::table.find(identity))
-          .set(
-            resource_incarnations::current_operation_key.eq(None::<uuid::Uuid>),
-          )
+        diesel::update(resource_incarnations::table.find(DbUuid(identity)))
+          .set(resource_incarnations::current_operation_key.eq(None::<DbUuid>))
           .execute(conn)?;
         diesel::delete(
-          operations::table.filter(operations::incarnation_key.eq(identity)),
+          operations::table
+            .filter(operations::incarnation_key.eq(DbUuid(identity))),
         )
         .execute(conn)?;
         diesel::delete(
-          specs::table.filter(specs::incarnation_key.eq(identity)),
+          specs::table.filter(specs::incarnation_key.eq(DbUuid(identity))),
         )
         .execute(conn)?;
-        diesel::delete(resource_incarnations::table.find(identity))
+        diesel::delete(resource_incarnations::table.find(DbUuid(identity)))
           .execute(conn)?;
         Ok(())
       })
@@ -708,7 +683,7 @@ mod tests {
     assert!(
       run_query_owned(pool, (), move |conn| Ok(
         specs::table
-          .find(unadopted_key)
+          .find(DbUuid(unadopted_key))
           .first::<SpecDb>(conn)
           .optional()
           .map_err(OperationTransactionError::from)?

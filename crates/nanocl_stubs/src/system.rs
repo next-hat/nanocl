@@ -153,7 +153,7 @@ impl std::fmt::Display for ObjPsStatusKind {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "PascalCase"))]
 pub struct ObjPsStatus {
-  pub updated_at: chrono::NaiveDateTime,
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   pub wanted: ObjPsStatusKind,
   pub prev_wanted: ObjPsStatusKind,
   pub actual: ObjPsStatusKind,
@@ -473,9 +473,9 @@ pub struct Event {
   /// Unique identifier of this event.
   pub key: uuid::Uuid,
   /// When the event was created.
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the event expires.
-  pub expires_at: chrono::NaiveDateTime,
+  pub expires_at: chrono::DateTime<chrono::Utc>,
   /// Reporting Node is the name of the node where the Event was generated.
   pub reporting_node: String,
   /// Reporting Controller is the name of the controller that emitted this Event.

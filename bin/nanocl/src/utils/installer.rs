@@ -4,7 +4,10 @@ use nanocl_error::io::{FromIo, IoResult};
 use ntex::client::error::{ClientError, ConnectError};
 use ntex::client::{Client, ClientBuilder};
 
-use crate::version::{CHANNEL, VERSION};
+use crate::{
+  models::InstallPlugin,
+  version::{CHANNEL, VERSION},
+};
 
 #[cfg(any(feature = "vendored", test))]
 fn should_probe_certs(
@@ -61,10 +64,10 @@ fn fetch_error(err: ClientError) -> HttpClientError {
   }
 }
 
-/// Get template from our GitHub repo for installation
-async fn get(client: Client) -> HttpClientResult<String> {
+/// Fetch all manifests from the same CLI release.
+async fn get(client: Client, path: &str) -> HttpClientResult<String> {
   let url = format!(
-    "https://raw.githubusercontent.com/next-hat/nanocl/release/{CHANNEL}/bin/nanocl/{VERSION}/installer.yml"
+    "https://raw.githubusercontent.com/next-hat/nanocl/release/{CHANNEL}/bin/nanocl/{VERSION}/{path}"
   );
   let res = client
     .get(url)
@@ -72,10 +75,10 @@ async fn get(client: Client) -> HttpClientResult<String> {
     .await
     .map_err(|err| fetch_error(err.into_error()))?;
   let status = res.status();
-  if status.is_server_error() || status.is_client_error() {
+  if !status.is_success() {
     return Err(HttpClientError::HttpError(HttpError::new(
       status,
-      "Unable to fetch installer template",
+      format!("Unable to fetch installer template {path}"),
     )));
   }
   let body = res.body().await.map_err(|err| {
@@ -87,21 +90,35 @@ async fn get(client: Client) -> HttpClientResult<String> {
   Ok(body)
 }
 
-/// Get template from our GitHub repo or from the specified file if it's provided
-pub async fn get_template(template: Option<String>) -> IoResult<String> {
+/// A custom installer and its plugins always come from the same local tree.
+fn template_path(
+  template: Option<&str>,
+  plugin: Option<&InstallPlugin>,
+) -> std::path::PathBuf {
+  let mut path = std::path::PathBuf::from(template.unwrap_or("installer.yml"));
+  if let Some(plugin) = plugin {
+    path.pop();
+    path.push(format!("bin/{}/Statefile.yml", plugin.name));
+  }
+  path
+}
+
+pub async fn get_template(
+  template: Option<&str>,
+  plugin: Option<&InstallPlugin>,
+) -> IoResult<String> {
+  let path = template_path(template, plugin);
   match template {
     None => {
       let client =
         installer_client_builder()?.build(ntex::SharedCfg::default());
-      Ok(get(client).await?)
+      Ok(get(client, &path.to_string_lossy()).await?)
     }
-    Some(template) => {
-      let template = std::fs::read_to_string(std::path::Path::new(&template))
-        .map_err(|err| {
-        err.map_err_context(|| "Unable to read installer template")
-      })?;
-      Ok(template)
-    }
+    Some(_) => Ok(std::fs::read_to_string(&path).map_err(|err| {
+      err.map_err_context(|| {
+        format!("Unable to read installer template {}", path.display())
+      })
+    })?),
   }
 }
 
@@ -110,6 +127,29 @@ mod tests {
   use nanocl_error::io::IoError;
 
   use super::*;
+
+  #[test]
+  fn plugin_paths_follow_the_installer_source() {
+    use std::path::Path;
+    let local = Some("/custom/install-core.yml");
+    assert_eq!(
+      template_path(local, None),
+      Path::new("/custom/install-core.yml")
+    );
+    assert_eq!(template_path(None, None), Path::new("installer.yml"));
+    for plugin in crate::models::INSTALL_PLUGINS {
+      let relative = format!("bin/{}/Statefile.yml", plugin.name);
+      assert_eq!(template_path(None, Some(plugin)), Path::new(&relative));
+      assert_eq!(
+        template_path(local, Some(plugin)),
+        Path::new("/custom").join(&relative)
+      );
+      assert_eq!(
+        template_path(Some("installer.yml"), Some(plugin)),
+        Path::new(&relative)
+      );
+    }
+  }
 
   #[test]
   fn installer_respects_explicit_ca_paths() {
@@ -155,7 +195,7 @@ mod tests {
         Err(ClientError::Connect(err).into())
       }))
       .build(ntex::SharedCfg::default());
-    let err = get(client).await.unwrap_err();
+    let err = get(client, "installer.yml").await.unwrap_err();
     assert_eq!(
       err.to_string(),
       "Unable to fetch installer template: Certificate verify failed"

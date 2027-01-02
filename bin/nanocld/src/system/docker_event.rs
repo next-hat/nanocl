@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::atomic::Ordering};
 
+use chrono::{DateTime, Utc};
 use futures::channel::mpsc;
 use futures_util::{
   StreamExt,
@@ -124,17 +125,17 @@ fn vm_runtime_failure_effect(
 
 fn vm_runtime_has_exited(
   event_id: &str,
-  event_time: Option<i64>,
+  event_time: Option<DateTime<Utc>>,
   runtime: &ContainerInspectResponse,
 ) -> bool {
   let Some(state) = runtime.state.as_ref() else {
     return false;
   };
-  let started_at = state.started_at.as_deref().and_then(|started_at| {
-    chrono::DateTime::parse_from_rfc3339(started_at)
-      .ok()
-      .and_then(|started_at| started_at.timestamp_nanos_opt())
-  });
+  let started_at = state
+    .started_at
+    .as_deref()
+    .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+    .filter(|time| time.timestamp_nanos_opt().is_some());
   !event_id.is_empty()
     && runtime.id.as_deref() == Some(event_id)
     && observed_running(state) == Some(false)
@@ -162,7 +163,7 @@ fn vm_exit_diagnostic(
   key: &str,
   name: &str,
   id: &str,
-  event_time: Option<i64>,
+  event_time: Option<DateTime<Utc>>,
   exit: &ContainerState,
 ) -> (String, serde_json::Value) {
   let mut metadata = serde_json::json!({"ContainerId": id});
@@ -172,7 +173,9 @@ fn vm_exit_diagnostic(
   if let Some(finished) = &exit.finished_at {
     metadata["FinishedAt"] = finished.as_str().into();
   }
-  if let Some(time_nano) = event_time {
+  if let Some(time_nano) =
+    event_time.and_then(|time| time.timestamp_nanos_opt())
+  {
     metadata["DockerEventTimeNano"] = time_nano.into();
   }
   let mut note = format!("VM {key} stopped unexpectedly when process {name} ");
@@ -193,7 +196,7 @@ async fn handle_vm_runtime_exit(
   key: &str,
   name: &str,
   id: &str,
-  event_time: Option<i64>,
+  event_time: Option<DateTime<Utc>>,
   state: &SystemState,
   guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
@@ -223,7 +226,9 @@ async fn handle_vm_runtime_exit(
     return Ok(());
   };
   let (note, metadata) = vm_exit_diagnostic(key, name, id, event_time, &exit);
-  let Some(started_at) = exit.started_at else {
+  let Some(started_at) =
+    exit.started_at.as_deref().and_then(|s| s.parse().ok())
+  else {
     return Ok(());
   };
   let event = state.action_event(
@@ -251,7 +256,7 @@ async fn handle_vm_runtime_exit(
 
 async fn handle_vm_runtime_start(
   id: &str,
-  event_time: Option<i64>,
+  event_time: Option<DateTime<Utc>>,
   state: &SystemState,
   guard: VmLifecycleObservationGuard,
 ) -> IoResult<()> {
@@ -273,17 +278,16 @@ async fn handle_vm_runtime_start(
     .state
     .as_ref()
     .and_then(|state| state.started_at.as_deref())
+    .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+    .filter(|time| time.timestamp_nanos_opt().is_some())
   else {
     return Ok(());
   };
-  let start_time = chrono::DateTime::parse_from_rfc3339(started_at)
-    .ok()
-    .and_then(|value| value.timestamp_nanos_opt());
   if runtime.id.as_deref() != Some(id)
     || id.is_empty()
     || runtime.state.as_ref().and_then(observed_running) != Some(true)
     || utils::container::vm::runtime_generation(&runtime) != Some(vm.spec.key)
-    || !matches!((event_time, start_time), (Some(event), Some(start)) if event >= start)
+    || event_time.is_none_or(|event| event < started_at)
   {
     return Ok(());
   }
@@ -294,7 +298,7 @@ async fn handle_vm_runtime_start(
     ObjPsStatusKind::Start,
     VmRuntimeIdentity::Present {
       id: id.to_owned(),
-      started_at: started_at.to_owned(),
+      started_at,
     },
     vec![event],
     guard,
@@ -666,7 +670,7 @@ pub(crate) async fn exec_docker(
   let Some(kind_key) = kind_key else {
     return Ok(());
   };
-  let event_time = event.time_nano;
+  let event_time = event.time_nano.map(DateTime::from_timestamp_nanos);
   let action = event.action.clone().unwrap_or_default();
   let id = actor.id.unwrap_or_default();
   let name = attributes.get("name").cloned().unwrap_or_default();
@@ -1612,14 +1616,18 @@ mod tests {
       .unwrap();
     assert!(!vm_runtime_has_exited(
       "same-runtime-id",
-      Some(11),
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
       &runtime
     ));
     runtime.state.as_mut().unwrap().running = Some(false);
-    assert!(vm_runtime_has_exited("same-runtime-id", Some(11), &runtime));
+    assert!(vm_runtime_has_exited(
+      "same-runtime-id",
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
+      &runtime
+    ));
     assert!(!vm_runtime_has_exited(
       "replaced-runtime-id",
-      Some(11),
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
       &runtime
     ));
   }
@@ -1650,7 +1658,11 @@ mod tests {
           "State": {"Running": false, "StartedAt": "1970-01-01T00:00:00.000000010Z"}
         }))
         .unwrap();
-      assert!(vm_runtime_has_exited("same-runtime-id", Some(11), &runtime));
+      assert!(vm_runtime_has_exited(
+        "same-runtime-id",
+        Some(chrono::DateTime::from_timestamp_nanos(11)),
+        &runtime
+      ));
       assert!(vm_runtime_failure_guard(key).is_none());
       // Poll the deferred lock directly: the event yields while the operation
       // owns the outcome, without timers, services, or blocking another event.
@@ -1668,7 +1680,11 @@ mod tests {
       // A completed restart suppresses the stale die. A real crash during
       // resize remains a failure candidate after the resize releases its lock.
       assert_eq!(
-        vm_runtime_has_exited("same-runtime-id", Some(11), &runtime),
+        vm_runtime_has_exited(
+          "same-runtime-id",
+          Some(chrono::DateTime::from_timestamp_nanos(11)),
+          &runtime
+        ),
         !running_after_operation
       );
       assert!(vm_runtime_failure_guard(key).is_none());
@@ -1685,19 +1701,27 @@ mod tests {
         "State": {"Running": false, "StartedAt": "1970-01-01T00:00:00.000000010Z"}
       }))
       .unwrap();
-    assert!(!vm_runtime_has_exited("same-runtime-id", Some(9), &runtime));
+    assert!(!vm_runtime_has_exited(
+      "same-runtime-id",
+      Some(chrono::DateTime::from_timestamp_nanos(9)),
+      &runtime
+    ));
     assert!(!vm_runtime_has_exited("same-runtime-id", None, &runtime));
-    assert!(vm_runtime_has_exited("same-runtime-id", Some(11), &runtime));
+    assert!(vm_runtime_has_exited(
+      "same-runtime-id",
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
+      &runtime
+    ));
     assert!(!vm_runtime_has_exited(
       "replacement-runtime-id",
-      Some(11),
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
       &runtime
     ));
     let mut unknown_start = runtime;
     unknown_start.state.as_mut().unwrap().started_at = None;
     assert!(!vm_runtime_has_exited(
       "same-runtime-id",
-      Some(11),
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
       &unknown_start
     ));
   }
@@ -1710,8 +1734,13 @@ mod tests {
       finished_at: Some("1970-01-01T00:00:00.000000009Z".into()),
       ..Default::default()
     };
-    let (note, metadata) =
-      vm_exit_diagnostic("demo", "guest", "id", Some(10), &exit);
+    let (note, metadata) = vm_exit_diagnostic(
+      "demo",
+      "guest",
+      "id",
+      Some(chrono::DateTime::from_timestamp_nanos(10)),
+      &exit,
+    );
     assert_eq!(
       note,
       "VM demo stopped unexpectedly when process guest exited (exit code 137)"
@@ -1725,8 +1754,13 @@ mod tests {
       })
     );
     exit.oom_killed = Some(true);
-    let (note, metadata) =
-      vm_exit_diagnostic("demo", "guest", "id", Some(10), &exit);
+    let (note, metadata) = vm_exit_diagnostic(
+      "demo",
+      "guest",
+      "id",
+      Some(chrono::DateTime::from_timestamp_nanos(10)),
+      &exit,
+    );
     assert_eq!(
       note,
       "VM demo stopped unexpectedly when process guest ran out of memory (exit code 137)"
@@ -1742,11 +1776,23 @@ mod tests {
         "State": {}
       }))
       .unwrap();
-    assert!(!vm_runtime_has_exited("runtime-id", Some(11), &runtime));
+    assert!(!vm_runtime_has_exited(
+      "runtime-id",
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
+      &runtime
+    ));
     runtime.state = None;
-    assert!(!vm_runtime_has_exited("runtime-id", Some(11), &runtime));
+    assert!(!vm_runtime_has_exited(
+      "runtime-id",
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
+      &runtime
+    ));
     runtime.id = Some(String::new());
-    assert!(!vm_runtime_has_exited("", Some(11), &runtime));
+    assert!(!vm_runtime_has_exited(
+      "",
+      Some(chrono::DateTime::from_timestamp_nanos(11)),
+      &runtime
+    ));
   }
 
   #[test]
@@ -1973,9 +2019,14 @@ mod tests {
         let guard = utils::container::vm::lifecycle_lock(key)
           .observe_owned()
           .await;
-        handle_vm_runtime_start("delayed-container-id", Some(1), &state, guard)
-          .await
-          .unwrap();
+        handle_vm_runtime_start(
+          "delayed-container-id",
+          Some(chrono::DateTime::from_timestamp_nanos(1)),
+          &state,
+          guard,
+        )
+        .await
+        .unwrap();
         let guard = utils::container::vm::lifecycle_lock(key)
           .observe_owned()
           .await;
@@ -1983,7 +2034,7 @@ mod tests {
           key,
           &format!("{key}.v"),
           "delayed-container-id",
-          Some(1),
+          Some(chrono::DateTime::from_timestamp_nanos(1)),
           &state,
           guard,
         )

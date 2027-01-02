@@ -12,8 +12,8 @@ use nanocl_stubs::{
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
   models::{
-    ColumnType, JobRunDb, OperationGuard, OperationOwner, Pool, ProcessDb,
-    ProcessUpdateDb,
+    ColumnType, DbUuid, JobRunDb, OperationGuard, OperationOwner, Pool,
+    ProcessDb, ProcessUpdateDb,
   },
   schema::processes,
 };
@@ -51,7 +51,7 @@ impl RepositoryDelBy for ProcessDb {
     filter: &GenericFilter,
   ) -> diesel::query_builder::BoxedDeleteStatement<
     'static,
-    diesel::pg::Pg,
+    diesel::sqlite::Sqlite,
     <Self as diesel::associations::HasTable>::Table,
   >
   where
@@ -75,7 +75,7 @@ impl RepositoryReadBy for ProcessDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::pg::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = processes::table.into_boxed();
@@ -96,8 +96,11 @@ impl RepositoryReadBy for ProcessDb {
 impl RepositoryCountBy for ProcessDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = processes::table.into_boxed();
     let columns = Self::get_columns();
     gen_sql_query!(query, filter, columns).count()
@@ -175,11 +178,14 @@ impl ProcessDb {
     super::operation::run_query_owned(pool, (), move |conn| {
       let recorded_ids = job_run_steps::table
         .inner_join(job_runs::table)
-        .filter(job_runs::incarnation_key.eq(incarnation))
+        .filter(job_runs::incarnation_key.eq(DbUuid(incarnation)))
         .filter(job_run_steps::container_id.is_not_null())
         .select(job_run_steps::container_id.assume_not_null());
       processes::table
-        .filter(processes::data.contains(labels))
+        .filter(crate::utils::store::json_contains(
+          processes::data.nullable(),
+          labels,
+        ))
         .or_filter(processes::key.eq_any(docker_ids))
         .or_filter(processes::key.eq_any(recorded_ids))
         .load::<Self>(conn)
@@ -207,11 +213,8 @@ impl ProcessDb {
       guard.clone(),
       Some(owner.clone()),
       move |conn| {
-        let Some(process) = processes::table
-          .find(&id)
-          .for_update()
-          .first::<Self>(conn)
-          .optional()?
+        let Some(process) =
+          processes::table.find(&id).first::<Self>(conn).optional()?
         else {
           return Ok(());
         };
@@ -263,7 +266,7 @@ impl ProcessDb {
       .set(ProcessUpdateDb {
         name: Some(name),
         data: Some(data),
-        updated_at: Some(chrono::Utc::now().naive_utc()),
+        updated_at: Some(chrono::Utc::now()),
         ..Default::default()
       })
       .execute(conn)
@@ -317,7 +320,7 @@ impl ProcessDb {
   /// Keep the coordinator owner exact and prove process membership in SQL.
   pub(super) fn validate_owned_process(
     &self,
-    conn: &mut PgConnection,
+    conn: &mut SqliteConnection,
     owner: &OperationOwner,
     creating: bool,
   ) -> super::operation::TransactionResult<()> {
@@ -340,7 +343,6 @@ impl ProcessDb {
     }
     let live = cargoes::table
       .find(&owner.resource_key)
-      .for_update()
       .first::<CargoDb>(conn)?;
     if self.kind != "cargo"
       || self.kind_key != owner.resource_key
@@ -369,8 +371,7 @@ impl ProcessDb {
         .ok_or_else(reject)
     };
     let replica = cargo_replicas::table
-      .find(parse(label(cargo_compiler::LABEL_REPLICA))?)
-      .for_update()
+      .find(DbUuid(parse(label(cargo_compiler::LABEL_REPLICA))?))
       .select(CargoReplicaDb::as_select())
       .first::<CargoReplicaDb>(conn)?;
     let ordinal = label(cargo_compiler::LABEL_REPLICA_ORDINAL)
@@ -407,9 +408,9 @@ impl ProcessDb {
       return Err(reject());
     }
     let operation = operations::table
-      .find(operation_key)
+      .find(DbUuid(operation_key))
       .first::<OperationDb>(conn)?;
-    let spec = specs::table.find(spec_key).first::<SpecDb>(conn)?;
+    let spec = specs::table.find(DbUuid(spec_key)).first::<SpecDb>(conn)?;
     if operation.incarnation_key != incarnation
       || operation.resource_kind != "Cargo"
       || operation.resource_key != self.kind_key
@@ -463,10 +464,7 @@ impl ProcessDb {
     }
     let expected_owner = owner.clone();
     super::operation::run_mutation_owned(pool, keepalive, owner, move |conn| {
-      let process = processes::table
-        .find(&key)
-        .for_update()
-        .first::<Self>(conn)?;
+      let process = processes::table.find(&key).first::<Self>(conn)?;
       if let Some(owner) = &expected_owner {
         process.validate_owned_process(conn, owner, false)?;
       }
@@ -503,10 +501,7 @@ impl ProcessDb {
       keepalive,
       Some(owner),
       move |conn| {
-        let process = processes::table
-          .find(&key)
-          .for_update()
-          .first::<Self>(conn)?;
+        let process = processes::table.find(&key).first::<Self>(conn)?;
         process.validate_owned_process(conn, &expected_owner, false)
       },
     )

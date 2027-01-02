@@ -7,16 +7,17 @@ use nanocl_stubs::system::{Event, EventKind, EventPartial};
 
 use crate::schema::events;
 
-#[derive(Debug, Queryable, Identifiable, Insertable)]
+#[derive(Clone, Debug, Queryable, Identifiable, Insertable)]
 #[diesel(primary_key(key))]
 #[diesel(table_name = events)]
 pub struct EventDb {
   /// Unique identifier of this event.
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub key: uuid::Uuid,
   /// When the event was created.
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the event expires.
-  pub expires_at: chrono::NaiveDateTime,
+  pub expires_at: chrono::DateTime<chrono::Utc>,
   /// Reporting Node is the name of the node where the Event was generated.
   pub reporting_node: String,
   /// Reporting Controller is the name of the controller that emitted this Event.
@@ -47,11 +48,11 @@ impl TryFrom<EventPartial> for EventDb {
   type Error = IoError;
 
   fn try_from(value: EventPartial) -> Result<Self, Self::Error> {
+    let now = chrono::Utc::now();
     Ok(EventDb {
       key: uuid::Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
-      expires_at: chrono::Utc::now().naive_utc()
-        + chrono::Duration::try_days(30).unwrap(),
+      created_at: now,
+      expires_at: now + chrono::Duration::days(30),
       reporting_node: value.reporting_node,
       reporting_controller: value.reporting_controller,
       kind: value.kind.to_string(),

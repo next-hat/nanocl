@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
@@ -26,8 +25,8 @@ pub enum MetricCommand {
 #[tabled(rename_all = "UPPERCASE")]
 pub struct MetricRow {
   pub key: String,
-  #[tabled(rename = "CREATED AT")]
-  pub created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub created_at: chrono::DateTime<chrono::Utc>,
   pub node: String,
   pub kind: String,
   pub note: String,
@@ -57,20 +56,10 @@ impl From<MetricRow> for MetricCompactRow {
 
 impl From<Metric> for MetricRow {
   fn from(metric: Metric) -> Self {
-    let binding = chrono::Local::now();
-    let age = format_age(
-      Some(&metric.created_at.and_utc()),
-      binding.with_timezone(&chrono::Utc),
-    );
-    let tz = binding.offset();
-    // Convert the created_at and updated_at to the current timezone
-    let created_at = tz
-      .timestamp_opt(metric.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
+    let age = format_age(Some(&metric.created_at), chrono::Utc::now());
     Self {
       key: metric.key.to_string(),
-      created_at: created_at.to_string(),
+      created_at: metric.created_at,
       kind: metric.kind,
       node: metric.node_name,
       note: metric.note.unwrap_or("<none>".to_owned()),
@@ -90,7 +79,7 @@ mod tests {
   };
 
   fn metric() -> Metric {
-    let created_at = (Utc::now() - Duration::hours(73)).naive_utc();
+    let created_at = Utc::now() - Duration::hours(73);
     Metric {
       key: uuid::Uuid::from_u128(2),
       created_at,
@@ -124,7 +113,9 @@ mod tests {
     assert!(!compact.contains("NODE"));
     assert!(!compact.contains("CREATED AT"));
     assert!(!compact.contains(&row.node));
-    assert!(!compact.contains(&row.created_at));
+    assert!(
+      !compact.contains(&super::super::display_datetime(&row.created_at))
+    );
     assert!(compact.contains(&row.key));
     assert!(compact.contains(&row.note));
     assert!(compact.contains(&row.kind));
@@ -135,7 +126,7 @@ mod tests {
     assert!(wide.contains("CREATED AT"));
     assert!(!wide.contains("AGE"));
     assert!(wide.contains(&row.node));
-    assert!(wide.contains(&row.created_at));
+    assert!(wide.contains(&super::super::display_datetime(&row.created_at)));
     assert!(wide.contains(&row.key));
     assert!(wide.contains(&row.note));
 

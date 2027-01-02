@@ -1396,7 +1396,7 @@ mod tests {
       let operation = OperationDb::new(&owner, "Vm", &expected.spec.vm_key, revision, "update");
       Ok(VmDb::accept_operation_with_pending_write(&expected, Some(spec), operation, lease,
         &prepare_state.inner.pool, |conn, key, _| {
-          diesel::sql_query("UPDATE object_process_statuses SET actual = NULL WHERE key = $1")
+          diesel::sql_query("UPDATE object_process_statuses SET actual = NULL WHERE key = ?")
             .bind::<diesel::sql_types::Text,_>(key).execute(conn)?;
           unreachable!("pending status is NOT NULL")
         }).await?)

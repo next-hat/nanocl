@@ -1,131 +1,16 @@
 ApiVersion: v0.20
 
-# This is the required component for nanocl ecosystem.
-# It is a deployment that will be parsed and used to spin up nanocl.
-# The settings may be dynamically updated when joining a cluster.
-# or when a new node is added to the cluster.
-
+# Bootstrap services started directly by Docker.
 Namespace: system
 
 Cargoes:
-- Name: nstore
-  Containers:
-  - Name: nstore
-    # {% if supports_modern_cockroachdb_image %}
-    Image: docker.io/cockroachdb/cockroach:v25.4.13
-    # {% else %}
-    Image: docker.io/cockroachdb/cockroach:v23.1.30
-    # {% endif %}
-    Tty: true
-    Hostname: store.nanocl.internal
-    Entrypoint:
-    - /bin/sh
-    HostConfig:
-      Binds:
-      - ${{ state_dir }}/store:${{ state_dir }}/store
-    Env:
-    - STATE_DIR=${{ state_dir }}/store
-    Cmd:
-    - -c
-    - |
-      echo "starting cockroachdb"
-      if [ ! -f "$STATE_DIR/ca/ca.key" ]; then
-        echo "generating certs"
-        mkdir -p $STATE_DIR/ca $STATE_DIR/certs $STATE_DIR/data
-        cockroach cert create-ca --certs-dir=$STATE_DIR/certs --ca-key=$STATE_DIR/ca/ca.key
-        cockroach cert create-node 127.0.0.1 *.nanocl.internal --certs-dir=$STATE_DIR/certs --ca-key=$STATE_DIR/ca/ca.key
-        cockroach cert create-client root --certs-dir=$STATE_DIR/certs --ca-key=$STATE_DIR/ca/ca.key
-      fi
-
-      # Keep cert/key modes strict for CockroachDB and nanocld TLS checks.
-      chmod 600 $STATE_DIR/ca/*.key $STATE_DIR/certs/*.key 2>/dev/null || true
-      chmod 644 $STATE_DIR/certs/*.crt 2>/dev/null || true
-
-      cockroach start-single-node --listen-addr=:26257 --sql-addr=:26258 --certs-dir=$STATE_DIR/certs --store=$STATE_DIR/data
-
-- Name: nmetrics
-  Containers:
-  - Name: nmetrics
-    # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/metrsd:0.5.8
-    # {% else %}
-    Image: ghcr.io/next-hat/metrsd:0.5.8
-    # {% endif %}
-    Tty: true
-    Cmd:
-    - --hosts
-    - unix:///run/nanocl/metrics.sock
-    HostConfig:
-      Binds:
-      # {% if is_docker_desktop %}
-      - //run/guest-services/nanocl:/run/nanocl
-      # {% else %}
-      - /run/nanocl:/run/nanocl
-      # {% endif %}
-
-- Name: ncproxy
-  NetworkMode: host
-  Containers:
-  - Name: ncproxy
-    # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/ncproxy:0.17.0-nightly
-    # {% else %}
-    Image: ghcr.io/next-hat/ncproxy:0.16.0
-    # {% endif %}
-    Tty: true
-    Env:
-    - STATE_DIR=${{ state_dir }}/proxy
-    - NANOCL_NODE=${{ hostname }}
-    Cmd:
-    - --state-dir
-    - ${{ state_dir }}/proxy
-    HostConfig:
-      Binds:
-      # {% if is_docker_desktop %}
-      - //run:/run
-      - //run/guest-services/nanocl:/run/nanocl
-      # {% else %}
-      - /run:/run
-      # {% endif %}
-      - ${{ state_dir }}/proxy:${{ state_dir }}/proxy
-      - ${{ state_dir }}/proxy/letsencrypt:/etc/letsencrypt
-
-- Name: ncdns
-  NetworkMode: host
-  Containers:
-  - Name: ncdns
-    # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/ncdns:0.12.0-nightly
-    # {% else %}
-    Image: ghcr.io/next-hat/ncdns:0.11.0
-    # {% endif %}
-    Tty: true
-    Env:
-    - STATE_DIR=${{ state_dir }}/dns
-    - NANOCL_NODE=${{ hostname }}
-    Cmd:
-    - --state-dir
-    - ${{ state_dir }}/dns
-    - --dns
-    - 1.1.1.1
-    - --dns
-    - 1.0.0.1
-    HostConfig:
-      Binds:
-      # {% if is_docker_desktop %}
-      - //run/guest-services/nanocl:/run/nanocl
-      # {% else %}
-      - /run/nanocl:/run/nanocl
-      # {% endif %}
-      - ${{ state_dir }}/dns:${{ state_dir }}/dns
-
 - Name: ndaemon
   Containers:
   - Name: ndaemon
     # {% if channel == "nightly" %}
     Image: ghcr.io/next-hat/nanocld:0.20.0-nightly
     # {% else %}
-    Image: ghcr.io/next-hat/nanocld:0.19.0
+    Image: ghcr.io/next-hat/nanocld:0.20.0
     # {% endif %}
     Tty: true
     Hostname: nanocl.internal
@@ -144,8 +29,6 @@ Cargoes:
     - ${{ advertise_addr }}
     - --gid
     - "${{ gid }}"
-    - --store-addr
-    - postgresql://root:root@store.nanocl.internal:26258/defaultdb?sslmode=verify-full&sslcert=${{ state_dir }}/store/certs/client.root.crt&sslkey=${{ state_dir }}/store/certs/client.root.key&sslrootcert=${{ state_dir }}/store/certs/ca.crt&options=-c%20autocommit_before_ddl%3Doff
     Env:
     - NANOCL_GID=${{ gid }}
     HostConfig:
@@ -155,13 +38,7 @@ Cargoes:
       # {% else %}
       - /run/nanocl:/run/nanocl
       # {% endif %}
-      # {% if docker_uds_path %}
-      # {% if docker_uds_host_path %}
       - ${{ docker_uds_host_path }}:${{ docker_uds_path }}
-      # {% else %}
-      - ${{ docker_uds_path }}:${{ docker_uds_path }}
-      # {% endif %}
-      # {% endif %}
       - ${{ state_dir }}:${{ state_dir }}
       - ${{ conf_dir }}:${{ conf_dir }}
 
@@ -173,7 +50,7 @@ Cargoes:
     # {% if channel == "nightly" %}
     Image: ghcr.io/next-hat/ncvpnkit:0.10.0-nightly
     # {% else %}
-    Image: ghcr.io/next-hat/ncvpnkit:0.9.0
+    Image: ghcr.io/next-hat/ncvpnkit:0.10.0
     # {% endif %}
     Tty: true
     Hostname: ncvpnkit.nanocl.internal

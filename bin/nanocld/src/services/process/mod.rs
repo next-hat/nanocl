@@ -297,7 +297,7 @@ mod tests {
     let client = system.client;
     let res = client
       .send_get(
-        "/processes/cargo/system.nstore/stats",
+        "/processes/cargo/system.ndaemon/stats",
         Some(ProcessStatsQuery {
           stream: Some(false),
           one_shot: Some(true),
@@ -311,7 +311,7 @@ mod tests {
     let system = gen_default_test_system().await;
     let client = system.client;
     let res = client
-      .send_get("/process/system.nstore.c/stats", None::<String>)
+      .send_get("/process/system.ndaemon.c/stats", None::<String>)
       .await;
     test_status_code!(
       res.status(),
@@ -338,23 +338,26 @@ mod tests {
     let res = client.send_get("/processes", Some(qs)).await;
     test_status_code!(res.status(), http::StatusCode::OK, "processes");
     let items: Vec<Process> = res.json::<Vec<Process>>().await.unwrap();
-    assert!(items.iter().any(|i| i.name == "system.nstore.c"));
-    // Filter by limit and offset
-    let filter = GenericFilter::new().limit(1).offset(1);
+    assert!(items.iter().any(|i| i.name == "system.ndaemon.c"));
+    // The second page of an exact name match must be empty.
+    let filter = GenericFilter::new()
+      .r#where("name", GenericClause::Eq("system.ndaemon.c".to_owned()))
+      .limit(1)
+      .offset(1);
     let qs = GenericListQuery::try_from(filter).unwrap();
     let res = client.send_get("/processes", Some(qs)).await;
     test_status_code!(res.status(), http::StatusCode::OK, "processes");
     let items: Vec<Process> = res.json::<Vec<Process>>().await.unwrap();
-    assert_eq!(items.len(), 1);
+    assert!(items.is_empty());
     // Filter by name and kind
     let filter = GenericFilter::new()
-      .r#where("name", GenericClause::Like("system.nstore%".to_owned()))
+      .r#where("name", GenericClause::Like("system.ndaemon%".to_owned()))
       .r#where("kind", GenericClause::Eq("cargo".to_owned()));
     let qs = GenericListQuery::try_from(filter).unwrap();
     let res = client.send_get("/processes", Some(qs)).await;
     test_status_code!(res.status(), http::StatusCode::OK, "processes");
     let items: Vec<Process> = res.json::<Vec<Process>>().await.unwrap();
-    assert!(items.iter().any(|i| i.name == "system.nstore.c"));
+    assert!(items.iter().any(|i| i.name == "system.ndaemon.c"));
   }
 
   #[ntex::test]
@@ -362,7 +365,7 @@ mod tests {
     let system = gen_default_test_system().await;
     let client = system.client;
     let res = client
-      .send_get("/processes/system.nstore.c/inspect", None::<String>)
+      .send_get("/processes/system.ndaemon.c/inspect", None::<String>)
       .await;
     test_status_code!(
       res.status(),

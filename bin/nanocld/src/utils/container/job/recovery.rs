@@ -137,7 +137,6 @@ async fn reconcile_ttl(state: &SystemState) -> IoResult<()> {
         continue;
       };
       let elapsed = chrono::Utc::now()
-        .naive_utc()
         .signed_duration_since(finished)
         .num_seconds();
       if elapsed < 0 || u64::try_from(elapsed).unwrap_or(0) < ttl as u64 {
