@@ -104,10 +104,9 @@ async fn assigned_mac_addresses(
   except_key: &str,
   state: &SystemState,
 ) -> HttpResult<HashSet<String>> {
-  // Only active specifications reserve addresses. Bounded key-ordered pages
-  // avoid CockroachDB's pathological plan for a joined query with i64::MAX
-  // LIMIT. A key cursor also avoids skipping rows if a VM is deleted while
-  // scanning; creates and MAC changes already hold mac_allocation_lock.
+  // Only active specifications reserve addresses. Key-ordered pages avoid
+  // skipping rows if a VM is deleted while scanning. Creates and MAC changes
+  // already hold mac_allocation_lock.
   const PAGE_SIZE: usize = 256;
   let mut addresses = HashSet::new();
   let mut after = None;

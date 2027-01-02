@@ -40,6 +40,14 @@ pub mod tests {
     }
   }
 
+  /// All test entry points share the same local SQLite database.
+  pub fn test_state_dir() -> String {
+    env::var("NANOCL_TEST_STATE_DIR").unwrap_or_else(|_| {
+      let home = env::var("HOME").expect("Failed to get home dir");
+      format!("{home}/.nanocl_dev/state")
+    })
+  }
+
   pub async fn gen_test_system(routes: Config, version: &str) -> TestSystem {
     gen_test_system_for_controller(routes, version, *CONTROLLER_ID).await
   }
@@ -51,27 +59,22 @@ pub mod tests {
   ) -> TestSystem {
     before();
     // Build a test daemon config
-    let home = env::var("HOME").expect("Failed to get home dir");
     let docker_host = env::var("DOCKER_SOCKET_PATH")
       .unwrap_or_else(|_| String::from("/var/run/docker.sock"));
-    let state_dir = env::var("NANOCL_TEST_STATE_DIR")
-      .unwrap_or_else(|_| format!("{home}/.nanocl_dev/state"));
+    let state_dir = test_state_dir();
     // In-process test controllers must not share the external daemon's
     // exclusive installation lock. Keep their disposable state isolated while
     // using the existing database and Docker test infrastructure.
+    let pool = super::store::init(&state_dir).await.unwrap();
     let state_dir = format!("{state_dir}/test-controllers/{controller_id}");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let store_addr = env::var("NANOCL_TEST_STORE_ADDR").unwrap_or_else(|_| {
-      "postgresql://root:root@store.nanocl.internal:26258/defaultdb".to_owned()
-    });
     let config = DaemonConfig {
       state_dir,
       docker_host,
       hostname: "nanocl.internal".to_owned(),
-      store_addr: Some(store_addr),
       ..Default::default()
     };
-    let state = SystemState::new(&config).await.unwrap();
+    let state = SystemState::with_pool(&config, pool).await.unwrap();
     let state_ptr = state.clone();
     // Create test server
     let srv = test::server(async move |_| {

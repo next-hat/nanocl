@@ -423,7 +423,7 @@ mod tests {
 
   #[ntex::test]
   async fn console_http_requests_reach_vm_key_validation() {
-    use diesel::{PgConnection, r2d2::ConnectionManager};
+    use diesel::{SqliteConnection, r2d2::ConnectionManager};
     use std::sync::Arc;
 
     use crate::models::{Pool, SystemStateInner};
@@ -433,7 +433,7 @@ mod tests {
     let pool = Pool::builder()
       .min_idle(Some(0))
       .max_size(1)
-      .build_unchecked(ConnectionManager::<PgConnection>::new(
+      .build_unchecked(ConnectionManager::<SqliteConnection>::new(
         "invalid-test-connection-string",
       ));
     let (event_emitter, _events) = futures::channel::mpsc::unbounded();
@@ -450,10 +450,8 @@ mod tests {
           hosts: vec![],
           state_dir: String::new(),
           docker_host: String::new(),
-          store_addr: None,
           gateway: String::new(),
           hostname: "unit-test".into(),
-          nodes: vec![],
           advertise_addr: String::new(),
           conf_dir: String::new(),
           gid: 0,

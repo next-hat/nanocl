@@ -218,7 +218,7 @@ mod tests {
     let incarnation_key = uuid::Uuid::new_v4();
     let spec_key = uuid::Uuid::new_v4();
     let operation_key = uuid::Uuid::new_v4();
-    let now = chrono::Utc::now().naive_utc();
+    let now = chrono::Utc::now();
     JobRunInspect {
       run: JobRun {
         key,

@@ -462,8 +462,8 @@ mod tests {
   fn state_sync_event() -> Event {
     serde_json::from_value(serde_json::json!({
       "Key": "00000000-0000-0000-0000-000000000000",
-      "CreatedAt": "2026-01-01T00:00:00",
-      "ExpiresAt": "2026-01-01T00:00:00",
+      "CreatedAt": "2026-01-01T00:00:00Z",
+      "ExpiresAt": "2026-01-01T00:00:00Z",
       "ReportingNode": "node",
       "ReportingController": "nanocl.io/core",
       "Kind": "normal",
@@ -790,7 +790,7 @@ mod tests {
   fn cargo(actual: ObjPsStatusKind) -> CargoInspect {
     CargoInspect {
       namespace_name: "global".to_owned(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       instance_total: 0,
       instance_running: 0,
       status: nanocld_client::stubs::system::ObjPsStatus {

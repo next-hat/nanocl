@@ -189,19 +189,17 @@ pub(crate) async fn create_owned<G: Clone + Send + 'static>(
       node_name: state.inner.config.hostname.clone(),
       kind_key: kind_key.to_owned(),
       created_at: Some(
-        chrono::NaiveDateTime::parse_from_str(
-          &created_at,
-          "%Y-%m-%dT%H:%M:%S%.fZ",
-        )
-        .map_err(|err| {
-          unconfirmed_create_error(
-            kind,
-            IoError::interrupted(
-              "CreateProcess",
-              &format!("Error while creating process {err}"),
-            ),
-          )
-        })?,
+        created_at
+          .parse::<chrono::DateTime<chrono::Utc>>()
+          .map_err(|err| {
+            unconfirmed_create_error(
+              kind,
+              IoError::interrupted(
+                "CreateProcess",
+                &format!("Error while creating process {err}"),
+              ),
+            )
+          })?,
       ),
     };
     let process = ProcessDb::create_owned(

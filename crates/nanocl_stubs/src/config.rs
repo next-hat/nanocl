@@ -17,18 +17,10 @@ pub struct DaemonConfig {
   /// Docker host to use
   #[cfg_attr(feature = "serde", serde(default = "default_host"))]
   pub docker_host: String,
-  /// Store address to connect to
-  #[cfg_attr(
-    feature = "serde",
-    serde(skip_serializing_if = "Option::is_none")
-  )]
-  pub store_addr: Option<String>,
   /// Host gateway automatically detected to host default gateway if not set
   pub gateway: String,
   /// Hostname to use for the node automatically detected if not set
   pub hostname: String,
-  /// List of nodes to join
-  pub nodes: Vec<String>,
   /// Address to advertise to other nodes
   pub advertise_addr: String,
   /// Config directory
@@ -47,6 +39,7 @@ pub struct DaemonConfig {
 /// It is used to configure the daemon from a file
 #[derive(Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct DaemonConfigFile {
   /// List of hosts to listen on
   #[cfg_attr(
@@ -66,12 +59,6 @@ pub struct DaemonConfigFile {
     serde(skip_serializing_if = "Option::is_none")
   )]
   pub docker_host: Option<String>,
-  /// Store address to connect to
-  #[cfg_attr(
-    feature = "serde",
-    serde(skip_serializing_if = "Option::is_none")
-  )]
-  pub store_addr: Option<String>,
   /// Host gateway automatically detected to host default gateway if not set
   #[cfg_attr(
     feature = "serde",
@@ -91,13 +78,11 @@ impl Default for DaemonConfig {
     Self {
       docker_host: default_host(),
       conf_dir: "/etc/nanocl".into(),
-      store_addr: None,
       gid: 0,
       hostname: String::default(),
       hosts: vec!["/run/nanocl.sock".into()],
       state_dir: "/var/lib/nanocl".into(),
       gateway: String::default(),
-      nodes: Vec::default(),
       advertise_addr: String::default(),
       ssl: None,
     }

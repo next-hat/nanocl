@@ -702,7 +702,7 @@ pub struct VmSpec {
   /// Unique identifier of the vm spec
   pub key: uuid::Uuid,
   /// Creation date of the vm spec
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Name of the vm
   pub name: String,
   /// Version of the spec

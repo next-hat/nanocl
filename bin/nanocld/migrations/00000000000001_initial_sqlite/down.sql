@@ -1,0 +1,23 @@
+-- Break the cycle between live identities, operations and specifications.
+UPDATE resource_incarnations SET current_operation_key = NULL;
+DROP TABLE metrics;
+DROP TABLE events;
+DROP TABLE distributed_mutexes;
+DROP TABLE jobs;
+DROP TABLE job_run_steps;
+DROP TABLE job_runs;
+DROP TABLE vms;
+DROP TABLE cargo_replica_processes;
+DROP TABLE cargo_replicas;
+DROP TABLE cargoes;
+DROP TABLE processes;
+DROP TABLE secrets;
+DROP TABLE resources;
+DROP TABLE resource_kinds;
+DROP TABLE operations;
+DROP TABLE specs;
+DROP TABLE resource_incarnations;
+DROP TABLE object_process_statuses;
+DROP TABLE networks;
+DROP TABLE nodes;
+DROP TABLE namespaces;

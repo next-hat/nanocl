@@ -22,7 +22,7 @@ pub struct Node {
   /// The name of the node
   pub name: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// Endpoint to connect to the node
   pub endpoint: String,
   /// Version of the node

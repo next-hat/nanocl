@@ -35,7 +35,7 @@ async fn lock_vm_signal(
   request_body = ProcessKillOptions,
   path = "/processes/{name}/kill",
   params(
-    ("name" = String, Path, description = "Name or id of the container", example = "system.nstore.c"),
+    ("name" = String, Path, description = "Name or id of the container", example = "global.web-r0-app-yY03yU.c"),
   ),
   responses(
     (status = 200, description = "Process killed"),

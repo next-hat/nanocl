@@ -290,8 +290,8 @@ mod tests {
   fn state_sync_event() -> Event {
     serde_json::from_value(serde_json::json!({
       "Key": "00000000-0000-0000-0000-000000000000",
-      "CreatedAt": "2026-01-01T00:00:00",
-      "ExpiresAt": "2026-01-01T00:00:00",
+      "CreatedAt": "2026-01-01T00:00:00Z",
+      "ExpiresAt": "2026-01-01T00:00:00Z",
       "ReportingNode": "node",
       "ReportingController": "nanocl.io/core",
       "Kind": "normal",

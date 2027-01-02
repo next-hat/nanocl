@@ -8,6 +8,70 @@ use nanocl_stubs::metric::MetricPartial;
 
 use crate::{schema::metrics, utils};
 
+/// Persisted node sample. The API and placement queries use these field names.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct NodeMetrics<'a> {
+  pub cpus: Vec<CpuMetric<'a>>,
+  pub memory: MemoryMetric,
+  pub disks: Vec<DiskMetric<'a>>,
+  pub networks: Vec<NetworkMetric<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct CpuMetric<'a> {
+  pub name: &'a str,
+  pub vendor_id: &'a str,
+  pub brand: &'a str,
+  pub frequency: u64,
+  pub usage: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct MemoryMetric {
+  pub total: u64,
+  pub free: u64,
+  pub used: u64,
+  pub swap_total: u64,
+  pub swap_free: u64,
+  pub swap_used: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub(crate) enum DiskMetricKind {
+  Hdd,
+  Ssd,
+  Unknown(isize),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct DiskMetric<'a> {
+  pub kind: DiskMetricKind,
+  pub device_name: &'a str,
+  pub file_system: &'a str,
+  pub mount_point: String,
+  pub total_space: u64,
+  pub available_space: u64,
+  pub is_removable: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct NetworkMetric<'a> {
+  pub name: &'a str,
+  pub mac_addr: String,
+  pub received: u64,
+  pub transmitted: u64,
+  pub packets_received: u64,
+  pub packets_transmitted: u64,
+  pub error_received: u64,
+  pub error_transmitted: u64,
+}
+
 /// This structure represent a metric in the database.
 /// A metric is a data point that can be used to monitor the system.
 /// It is stored as a json object in the database.
@@ -20,11 +84,12 @@ use crate::{schema::metrics, utils};
 #[diesel(table_name = metrics)]
 pub struct MetricDb {
   /// The key of the metric in the database `UUID`
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub key: Uuid,
   /// When the metric was created
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the metric will expire
-  pub expires_at: chrono::NaiveDateTime,
+  pub expires_at: chrono::DateTime<chrono::Utc>,
   /// The node who saved the metric
   pub node_name: String,
   /// The kind of the metric
@@ -62,11 +127,11 @@ impl MetricNodePartial {
 
 impl From<&MetricNodePartial> for MetricDb {
   fn from(p: &MetricNodePartial) -> Self {
+    let now = chrono::Utc::now();
     MetricDb {
       key: Uuid::new_v4(),
-      created_at: chrono::Utc::now().naive_utc(),
-      expires_at: chrono::Utc::now().naive_utc()
-        + chrono::Duration::try_days(30).unwrap(),
+      created_at: now,
+      expires_at: now + chrono::Duration::days(30),
       node_name: p.node_name.clone(),
       kind: p.kind.clone(),
       data: p.data.clone(),
@@ -75,11 +140,15 @@ impl From<&MetricNodePartial> for MetricDb {
   }
 }
 
-/// Result of the query to find the best node to run workload
-#[derive(Debug, Selectable, Queryable, QueryableByName)]
-#[diesel(table_name = crate::schema::metrics)]
-pub struct MetricNodeDb {
+/// Most recent sample and placement labels for one registered node.
+#[derive(diesel::QueryableByName)]
+pub(crate) struct MetricNodeDb {
+  #[diesel(sql_type = diesel::sql_types::Text)]
   pub node_name: String,
+  #[diesel(sql_type = diesel::sql_types::Jsonb)]
+  pub data: serde_json::Value,
+  #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
+  pub metadata: Option<serde_json::Value>,
 }
 
 /// Weights used by the balanced node selection strategy

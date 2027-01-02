@@ -17,8 +17,8 @@ use nanocl_stubs::{
 use crate::{
   gen_sql_multiple, gen_sql_order_by, gen_sql_query,
   models::{
-    ColumnType, NamespaceDb, ObjPsStatusDb, OperationDb, Pool, ProcessDb,
-    ResourceIncarnationDb, SpecDb, VmDb, VmUpdateDb,
+    ColumnType, DbUuid, NamespaceDb, ObjPsStatusDb, OperationDb, Pool,
+    ProcessDb, ResourceIncarnationDb, SpecDb, VmDb, VmUpdateDb,
   },
   schema::{
     object_process_statuses, operations, resource_incarnations, specs, vms,
@@ -51,7 +51,7 @@ impl RepositoryBase for VmDb {
       ("created_at", (ColumnType::Timestamptz, "vms.created_at")),
       ("name", (ColumnType::Text, "vms.name")),
       ("namespace_name", (ColumnType::Text, "vms.namespace_name")),
-      ("spec_key", (ColumnType::Text, "vms.spec_key")),
+      ("spec_key", (ColumnType::Uuid, "vms.spec_key")),
       ("data", (ColumnType::Json, "specs.data")),
       ("metadata", (ColumnType::Json, "specs.metadata")),
       (
@@ -86,7 +86,7 @@ impl RepositoryReadBy for VmDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = vms::table
@@ -110,8 +110,11 @@ impl RepositoryReadBy for VmDb {
 impl RepositoryCountBy for VmDb {
   fn gen_count_query(
     filter: &GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = vms::table
       .inner_join(crate::schema::specs::table)
       .inner_join(crate::schema::object_process_statuses::table)
@@ -161,7 +164,7 @@ impl VmDb {
       key: uuid::Uuid::new_v4(),
       resource_kind: "Vm".into(),
       resource_key: key.into(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       deleted_at: None,
       current_operation_key: None,
     };
@@ -189,16 +192,16 @@ impl VmDb {
     run_query_owned(pool, (), move |conn| {
       transaction(conn, |conn| {
         diesel::insert_into(resource_incarnations::table)
-          .values(&identity)
+          .values(identity)
           .execute(conn)?;
         let spec = diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .get_result::<SpecDb>(conn)?;
         let status = diesel::insert_into(object_process_statuses::table)
           .values(&status)
           .get_result::<ObjPsStatusDb>(conn)?;
         let vm = diesel::insert_into(vms::table)
-          .values(&vm)
+          .values(vm)
           .get_result::<VmDb>(conn)?;
         Ok(Self::transform((vm, spec, status))?)
       })
@@ -211,11 +214,11 @@ impl VmDb {
     incarnation: uuid::Uuid,
     limit: Option<i64>,
     offset: Option<i64>,
-  ) -> specs::BoxedQuery<'_, diesel::pg::Pg> {
+  ) -> specs::BoxedQuery<'_, diesel::sqlite::Sqlite> {
     let mut query = specs::table
       .filter(specs::kind_name.eq("Vm"))
       .filter(specs::kind_key.eq(key))
-      .filter(specs::incarnation_key.eq(incarnation))
+      .filter(specs::incarnation_key.eq(DbUuid(incarnation)))
       .order((specs::created_at.desc(), specs::key.desc()))
       .into_boxed();
     if let Some(limit) = limit {
@@ -252,7 +255,7 @@ impl VmDb {
     let vm = Self::read_by_pk(key, pool).await?.0;
     super::operation::run_query_owned(pool, (), move |conn| {
       let stored = specs::table
-        .find(revision)
+        .find(DbUuid(revision))
         .first::<SpecDb>(conn)
         .optional()
         .map_err(crate::models::OperationTransactionError::from)?
@@ -291,10 +294,7 @@ impl VmDb {
     run_query_owned(pool, keepalive, move |conn| {
       transaction(conn, |conn| {
         let identity = lock_incarnation(conn, expected.incarnation_key)?;
-        let vm = vms::table
-          .find(&expected.key)
-          .for_update()
-          .first::<VmDb>(conn)?;
+        let vm = vms::table.find(&expected.key).first::<VmDb>(conn)?;
         if identity.deleted_at.is_some()
           || vm.incarnation_key != expected.incarnation_key
           || vm.spec_key != expected.spec_key
@@ -304,10 +304,10 @@ impl VmDb {
           ));
         }
         let spec = diesel::insert_into(specs::table)
-          .values(&spec)
+          .values(spec)
           .get_result::<SpecDb>(conn)?;
         let vm = diesel::update(vms::table.find(&vm.key))
-          .set((vms::spec_key.eq(spec.key), vms::name.eq(&name)))
+          .set((vms::spec_key.eq(DbUuid(spec.key)), vms::name.eq(&name)))
           .get_result::<VmDb>(conn)?;
         let status = object_process_statuses::table
           .find(&vm.status_key)
@@ -389,7 +389,6 @@ impl VmDb {
         let identity = lock_incarnation(conn, expected.incarnation_key)?;
         let Some(vm) = vms::table
           .find(&expected.key)
-          .for_update()
           .first::<VmDb>(conn)
           .optional()?
         else {
@@ -400,8 +399,7 @@ impl VmDb {
         }
         if let Some(key) = identity.current_operation_key
           && operations::table
-            .find(key)
-            .for_update()
+            .find(DbUuid(key))
             .first::<OperationDb>(conn)?
             .outcome
             .is_none()
@@ -413,11 +411,8 @@ impl VmDb {
         diesel::delete(vms::table.find(&vm.key)).execute(conn)?;
         diesel::delete(object_process_statuses::table.find(&vm.status_key))
           .execute(conn)?;
-        diesel::update(resource_incarnations::table.find(identity.key))
-          .set(
-            resource_incarnations::deleted_at
-              .eq(chrono::Utc::now().naive_utc()),
-          )
+        diesel::update(resource_incarnations::table.find(DbUuid(identity.key)))
+          .set(resource_incarnations::deleted_at.eq(chrono::Utc::now()))
           .execute(conn)?;
         Ok(())
       })
@@ -435,22 +430,22 @@ mod tests {
     let incarnation = uuid::Uuid::from_u128(42);
     let query =
       VmDb::history_query("team.guest", incarnation, Some(100), Some(20));
-    let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
-    assert!(sql.contains("\"specs\".\"kind_name\" = $1"), "{sql}");
-    assert!(sql.contains("\"specs\".\"kind_key\" = $2"), "{sql}");
-    assert!(sql.contains("\"specs\".\"incarnation_key\" = $3"), "{sql}");
+    let sql =
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string();
+    assert!(sql.contains("`specs`.`kind_name` = ?"), "{sql}");
+    assert!(sql.contains("`specs`.`kind_key` = ?"), "{sql}");
+    assert!(sql.contains("`specs`.`incarnation_key` = ?"), "{sql}");
     assert!(
-      sql.contains(
-        "ORDER BY \"specs\".\"created_at\" DESC, \"specs\".\"key\" DESC"
-      ),
+      sql.contains("ORDER BY `specs`.`created_at` DESC, `specs`.`key` DESC"),
       "{sql}"
     );
-    assert!(sql.contains("LIMIT $4 OFFSET $5"), "{sql}");
+    assert!(sql.contains("LIMIT ? OFFSET ?"), "{sql}");
     assert!(sql.contains(&incarnation.to_string()), "{sql}");
     assert!(sql.contains("100, 20]"), "{sql}");
 
     let query = VmDb::history_query("team.guest", incarnation, None, None);
-    let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
+    let sql =
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string();
     assert!(!sql.contains("LIMIT"), "{sql}");
     assert!(!sql.contains("OFFSET"), "{sql}");
   }
@@ -460,7 +455,7 @@ mod tests {
     let vm = VmDb {
       key: "global.guest".into(),
       name: "guest".into(),
-      created_at: chrono::Utc::now().naive_utc(),
+      created_at: chrono::Utc::now(),
       namespace_name: "global".into(),
       status_key: "global.guest".into(),
       spec_key: uuid::Uuid::new_v4(),

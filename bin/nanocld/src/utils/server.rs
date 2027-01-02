@@ -239,12 +239,9 @@ mod tests {
   fn init_test_config(cmd: Vec<&str>) -> Cli {
     before();
     let mut cmd = cmd.clone();
-    let home = std::env::var("HOME").expect("Failed to get home dir");
-    let state_dir = format!("{home}/.nanocl_dev/state");
+    let state_dir = test_state_dir();
     cmd.push("--state-dir");
     cmd.push(&state_dir);
-    cmd.push("--store-addr");
-    cmd.push("postgresql://root:root@store.nanocl.internal:26258/defaultdb");
     Cli::parse_from(cmd)
   }
 

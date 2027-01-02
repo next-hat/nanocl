@@ -18,17 +18,17 @@ use super::{
 
 /// Record the observed transition and its lifecycle events together. A failed
 /// insert leaves the old status eligible for the next scan. Publish to the
-/// local event loop only once, outside the retryable transaction, while the
+/// local event loop only once, after commit, while the
 /// database worker still owns the lifecycle guard.
 pub(super) async fn run_observation_owned<G, F>(
   state: &SystemState,
   keepalive: G,
   events: Vec<EventPartial>,
-  mut write: F,
+  write: F,
 ) -> IoResult<bool>
 where
   G: Send + 'static,
-  F: FnMut(&mut PgConnection) -> TransactionResult<bool> + Send + 'static,
+  F: FnOnce(&mut SqliteConnection) -> TransactionResult<bool> + Send + 'static,
 {
   let sender = state.inner.event_emitter.clone();
   let rows = events
@@ -48,7 +48,7 @@ where
           );
         }
         diesel::insert_into(events::table)
-          .values(&rows)
+          .values(rows.clone())
           .execute(conn)?;
       }
       Ok(true)
@@ -84,7 +84,10 @@ impl RepositoryBase for EventDb {
       ("actor", (ColumnType::Json, "events.actor")),
       (
         "actor_run_key",
-        (ColumnType::Text, "(events.actor->'Attributes'->>'RunKey')"),
+        (
+          ColumnType::Text,
+          "json_extract(events.actor, '$.Attributes.RunKey')",
+        ),
       ),
       ("related", (ColumnType::Json, "events.related")),
       (
@@ -92,10 +95,10 @@ impl RepositoryBase for EventDb {
         (
           ColumnType::Text,
           // Docker puts the Job run label on the Process actor.
-          "COALESCE(events.related->'Attributes'->>'RunKey', \
-           CASE WHEN events.related->>'Kind' = 'Job' \
-                 AND events.actor->>'Kind' = 'Process' \
-           THEN events.actor->'Attributes'->>'io.nanocl.job.run' END)",
+          "COALESCE(json_extract(events.related, '$.Attributes.RunKey'), \
+           CASE WHEN json_extract(events.related, '$.Kind') = 'Job' \
+                 AND json_extract(events.actor, '$.Kind') = 'Process' \
+           THEN json_extract(events.actor, '$.Attributes.\"io.nanocl.job.run\"') END)",
         ),
       ),
       ("metadata", (ColumnType::Json, "events.metadata")),
@@ -118,7 +121,7 @@ impl RepositoryReadBy for EventDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   >
   where
@@ -142,8 +145,11 @@ impl RepositoryReadBy for EventDb {
 impl RepositoryCountBy for EventDb {
   fn gen_count_query(
     filter: &nanocl_stubs::generic::GenericFilter,
-  ) -> impl diesel::query_dsl::methods::LoadQuery<'static, diesel::PgConnection, i64>
-  {
+  ) -> impl diesel::query_dsl::methods::LoadQuery<
+    'static,
+    diesel::SqliteConnection,
+    i64,
+  > {
     let mut query = events::table.into_boxed();
     let columns = Self::get_columns();
     gen_sql_query!(query, filter, columns).count()
@@ -165,6 +171,50 @@ mod tests {
   use super::*;
 
   #[test]
+  fn text_filters_preserve_escaped_prefixes_and_reject_unknown_fields() {
+    let sql = |key: &str, clause| {
+      let filter = GenericFilter::new().r#where(key, clause);
+      let mut query = events::table.into_boxed();
+      let columns = EventDb::get_columns();
+      let query = gen_sql_query!(query, filter, columns);
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string()
+    };
+    let prefix = sql("kind", GenericClause::Like(r"Web\_\%[ab]*?%".into()));
+    assert!(prefix.contains("events.kind GLOB ?"));
+    assert!(prefix.contains("Web_%[[]ab][*][?]*"));
+    let exclude = sql("kind", GenericClause::NotLike("A_b%".into()));
+    assert!(exclude.contains("events.kind NOT GLOB ?"));
+    assert!(exclude.contains("A?b*"));
+    assert!(sql("kind", GenericClause::Like("bad\\".into())).contains("0=1"));
+    assert!(sql("unknown", GenericClause::IsNotNull).contains("0=1"));
+    assert!(sql("key", GenericClause::Eq("invalid".into())).contains("0=1"));
+  }
+
+  #[test]
+  fn event_filters_bind_utc_instants_and_reject_invalid_dates() {
+    let sql = |clause| {
+      let filter = GenericFilter::new().r#where("created_at", clause);
+      let mut query = events::table.into_boxed();
+      let columns = EventDb::get_columns();
+      let query = gen_sql_query!(query, filter, columns);
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string()
+    };
+    let midnight = sql(GenericClause::Ge("2026-10-25".into()));
+    assert_eq!(
+      midnight,
+      sql(GenericClause::Ge("2026-10-25T02:00:00+02:00".into()))
+    );
+    assert!(midnight.contains("events.created_at >= ?"));
+    let nanoseconds =
+      sql(GenericClause::Eq("2026-10-25T00:00:00.000000123Z".into()));
+    assert!(nanoseconds.contains(".000000123Z"));
+    assert!(sql(GenericClause::Ge("invalid".into())).contains("0=1"));
+    assert!(
+      sql(GenericClause::NotIn(vec!["2026-02-30".into()])).contains("0=1")
+    );
+  }
+
+  #[test]
   fn event_run_key_filters_compile_to_scoped_json_text_predicates() {
     let filter = GenericFilter {
       r#where: Some(GenericWhere {
@@ -182,13 +232,18 @@ mod tests {
     let mut query = events::table.into_boxed();
     let columns = EventDb::get_columns();
     let query = gen_sql_query!(query, filter, columns);
-    let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
-    assert!(sql.contains("(events.actor->'Attributes'->>'RunKey') = $1"));
-    assert!(sql.contains("COALESCE(events.related->'Attributes'->>'RunKey'"));
-    assert!(sql.contains("events.related->>'Kind' = 'Job'"));
-    assert!(sql.contains("events.actor->>'Kind' = 'Process'"));
+    let sql =
+      diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string();
+    assert!(
+      sql.contains("json_extract(events.actor, '$.Attributes.RunKey') = ?")
+    );
     assert!(sql.contains(
-      "events.actor->'Attributes'->>'io.nanocl.job.run' END) IS NULL"
+      "COALESCE(json_extract(events.related, '$.Attributes.RunKey')"
+    ));
+    assert!(sql.contains("json_extract(events.related, '$.Kind') = 'Job'"));
+    assert!(sql.contains("json_extract(events.actor, '$.Kind') = 'Process'"));
+    assert!(sql.contains(
+      "json_extract(events.actor, '$.Attributes.\"io.nanocl.job.run\"') END) IS NULL"
     ));
   }
 }

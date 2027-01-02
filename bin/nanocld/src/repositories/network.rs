@@ -44,7 +44,7 @@ impl RepositoryDelBy for NetworkDb {
     filter: &GenericFilter,
   ) -> diesel::query_builder::BoxedDeleteStatement<
     'static,
-    diesel::pg::Pg,
+    diesel::sqlite::Sqlite,
     <Self as diesel::associations::HasTable>::Table,
   >
   where
@@ -68,7 +68,7 @@ impl RepositoryReadBy for NetworkDb {
     is_multiple: bool,
   ) -> impl diesel::query_dsl::methods::LoadQuery<
     'static,
-    diesel::pg::PgConnection,
+    diesel::SqliteConnection,
     Self::Output,
   > {
     let mut query = networks::table.into_boxed();

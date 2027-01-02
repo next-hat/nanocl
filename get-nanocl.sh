@@ -115,32 +115,6 @@ fallback_build_from_source() {
   exit 0
 }
 
-ensure_macos_libpq() {
-  # Ensure libpq is available on macOS since nanocl binary depends on PostgreSQL libs.
-  if ! have sw_vers; then
-    return 0
-  fi
-  if ! have brew; then
-    say "[!] Homebrew not detected. To satisfy dependencies run:\n    brew install libpq\n    brew link --force libpq"
-    return 0
-  fi
-  if ! brew ls --versions libpq >/dev/null 2>&1; then
-    say "[*] Installing libpq via Homebrew"
-    if ! brew install libpq; then
-      say "[!] Failed to install libpq with Homebrew. You can try manually:\n    brew install libpq\n    brew link --force libpq"
-      return 0
-    fi
-  else
-    say "[*] libpq already installed"
-  fi
-  # Force link (Homebrew keeps libpq keg-only). Non-fatal if it fails.
-  if brew link --force libpq >/dev/null 2>&1; then
-    say "[*] Linked libpq"
-  else
-    say "[!] Could not force-link libpq (likely keg-only protections). Add its bin to PATH if needed: $(brew --prefix libpq)/bin"
-  fi
-}
-
 main() {
   say "[*] Installing/updating nanocl in $INSTALL_ROOT"
 
@@ -152,9 +126,6 @@ main() {
   fi
 
   say "[*] Detected platform: $plat"
-  case "$plat" in
-    mac:*) ensure_macos_libpq ;;
-  esac
   json="$(http_get "$API_URL")" || err "failed to fetch release metadata"
   url="$(printf '%s' "$json" | json_find_asset_url "$pattern")"
 

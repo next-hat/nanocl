@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use clap::{Parser, Subcommand};
 use tabled::Tabled;
 
@@ -19,31 +18,30 @@ pub struct JobRunRow {
   pub id: String,
   pub incarnation: String,
   pub state: String,
-  #[tabled(rename = "ACCEPTED AT")]
-  pub accepted_at: String,
-  #[tabled(rename = "STARTED AT")]
-  pub started_at: String,
-  #[tabled(rename = "FINISHED AT")]
-  pub finished_at: String,
+  #[tabled(rename = "ACCEPTED AT", display = "super::display_datetime")]
+  pub accepted_at: chrono::DateTime<chrono::Utc>,
+  #[tabled(
+    rename = "STARTED AT",
+    display("super::display_optional_datetime", "-")
+  )]
+  pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+  #[tabled(
+    rename = "FINISHED AT",
+    display("super::display_optional_datetime", "-")
+  )]
+  pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
   pub reason: String,
 }
 
 impl From<JobRun> for JobRunRow {
   fn from(run: JobRun) -> Self {
-    let timestamp = |value: chrono::NaiveDateTime| {
-      value
-        .and_utc()
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string()
-    };
     Self {
       id: run.key.to_string(),
       incarnation: run.incarnation_key.to_string(),
       state: format!("{:?}", run.state),
-      accepted_at: timestamp(run.accepted_at),
-      started_at: run.started_at.map(timestamp).unwrap_or_else(|| "-".into()),
-      finished_at: run.finished_at.map(timestamp).unwrap_or_else(|| "-".into()),
+      accepted_at: run.accepted_at,
+      started_at: run.started_at,
+      finished_at: run.finished_at,
       reason: run.reason.unwrap_or_default(),
     }
   }
@@ -65,11 +63,11 @@ pub struct JobLogsOpts {
   /// Name of job to show logs
   pub name: String,
   /// Only include logs since unix timestamp
-  #[clap(short = 's')]
-  pub since: Option<i64>,
+  #[clap(short = 's', value_parser = super::parse_log_time, allow_negative_numbers = true)]
+  pub since: Option<chrono::DateTime<chrono::Utc>>,
   /// Only include logs until unix timestamp
-  #[clap(short = 'u')]
-  pub until: Option<i64>,
+  #[clap(short = 'u', value_parser = super::parse_log_time, allow_negative_numbers = true)]
+  pub until: Option<chrono::DateTime<chrono::Utc>>,
   /// If integer only return last n logs, if "all" returns all logs
   #[clap(short = 't')]
   pub tail: Option<String>,
@@ -149,11 +147,11 @@ pub struct JobRow {
   /// Number of failed instances
   pub failed: usize,
   /// When the job was created
-  #[tabled(rename = "CREATED AT")]
-  pub created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// When the job was last updated
-  #[tabled(rename = "UPDATED AT")]
-  pub updated_at: String,
+  #[tabled(rename = "UPDATED AT", display = "super::display_datetime")]
+  pub updated_at: chrono::DateTime<chrono::Utc>,
   /// Age since the job was created, used in compact output
   #[tabled(skip)]
   pub age: String,
@@ -189,17 +187,6 @@ impl From<JobRow> for JobCompactRow {
 /// Convert [JobSummary](JobSummary) to [JobRow](JobRow)
 impl From<JobSummary> for JobRow {
   fn from(job: JobSummary) -> Self {
-    let binding = chrono::Local::now();
-    let tz = binding.offset();
-    // Convert the created_at and updated_at to the current timezone
-    let created_at = tz
-      .timestamp_opt(job.created_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
-    let updated_at = tz
-      .timestamp_opt(job.updated_at.and_utc().timestamp(), 0)
-      .unwrap()
-      .format("%Y-%m-%d %H:%M:%S");
     Self {
       name: job.spec.name,
       status: format!("{}/{}", job.status.actual, job.status.wanted),
@@ -207,12 +194,9 @@ impl From<JobSummary> for JobRow {
       running: job.instance_running,
       succeeded: job.instance_success,
       failed: job.instance_failed,
-      created_at: format!("{created_at}"),
-      updated_at: format!("{updated_at}"),
-      age: super::format_age(
-        Some(&job.created_at.and_utc()),
-        chrono::Utc::now(),
-      ),
+      created_at: job.created_at,
+      updated_at: job.updated_at,
+      age: super::format_age(Some(&job.created_at), chrono::Utc::now()),
     }
   }
 }
@@ -245,8 +229,7 @@ mod tests {
 
   #[test]
   fn compact_job_row_preserves_outcome_counts_and_age() {
-    let created_at =
-      (chrono::Utc::now() - chrono::Duration::hours(49)).naive_utc();
+    let created_at = chrono::Utc::now() - chrono::Duration::hours(49);
     let status = ObjPsStatus::default();
     let expected_status = format!("{}/{}", status.actual, status.wanted);
     let row = JobRow::from(JobSummary {
@@ -254,7 +237,7 @@ mod tests {
       spec_key: uuid::Uuid::nil(),
       current_run_key: None,
       created_at,
-      updated_at: chrono::Utc::now().naive_utc(),
+      updated_at: chrono::Utc::now(),
       status,
       instance_total: 4,
       instance_success: 2,
@@ -270,8 +253,8 @@ mod tests {
       },
     });
     assert_eq!(row.age, "2d");
-    assert!(!row.created_at.is_empty());
-    assert!(!row.updated_at.is_empty());
+    assert_eq!(row.created_at, created_at);
+    assert!(row.updated_at >= row.created_at);
     assert_eq!(
       JobRow::headers(),
       [
@@ -368,7 +351,7 @@ mod tests {
       incarnation_key: uuid::Uuid::from_u128(2),
       spec_key: uuid::Uuid::from_u128(3),
       operation_key: uuid::Uuid::from_u128(4),
-      accepted_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+      accepted_at: chrono::DateTime::UNIX_EPOCH,
       started_at: None,
       finished_at: None,
       state: nanocl_stubs::job::JobRunState::Unknown,
@@ -378,8 +361,10 @@ mod tests {
     assert_eq!(row.id, run.key.to_string());
     assert_eq!(row.incarnation, run.incarnation_key.to_string());
     assert_eq!(row.state, "Unknown");
-    assert_eq!(row.started_at, "-");
-    assert_eq!(row.finished_at, "-");
+    assert_eq!(row.started_at, None);
+    assert_eq!(row.fields()[4], "-");
+    assert_eq!(row.finished_at, None);
+    assert_eq!(row.fields()[5], "-");
     assert_eq!(row.reason, "Runtime observation unavailable");
   }
 }

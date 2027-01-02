@@ -31,8 +31,8 @@ pub enum EventCommand {
 #[tabled(rename_all = "UPPERCASE")]
 pub struct EventRow {
   pub key: String,
-  #[tabled(rename = "CREATED AT")]
-  pub created_at: String,
+  #[tabled(rename = "CREATED AT", display = "super::display_datetime")]
+  pub created_at: chrono::DateTime<chrono::Utc>,
   pub node: String,
   pub kind: String,
   pub action: String,
@@ -70,7 +70,10 @@ impl std::fmt::Display for EventRow {
     write!(
       f,
       "{}  {}  {}  {}  ",
-      self.created_at, self.node, self.kind, self.action
+      super::display_datetime(&self.created_at),
+      self.node,
+      self.kind,
+      self.action
     )?;
     if self.actor != "<none>"
       && !self
@@ -86,12 +89,7 @@ impl std::fmt::Display for EventRow {
 
 impl From<Event> for EventRow {
   fn from(event: Event) -> Self {
-    let binding = chrono::Local::now();
-    let age = format_age(
-      Some(&event.created_at.and_utc()),
-      binding.with_timezone(&chrono::Utc),
-    );
-    let created_at = event.created_at.and_utc().with_timezone(&chrono::Local);
+    let age = format_age(Some(&event.created_at), chrono::Utc::now());
     let actor_name = event
       .actor
       .as_ref()
@@ -99,7 +97,7 @@ impl From<Event> for EventRow {
       .unwrap_or_else(|| "<none>".into());
     Self {
       key: event.key.to_string(),
-      created_at: created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+      created_at: event.created_at,
       kind: event.kind.to_string(),
       action: single_line(event.action),
       actor: single_line(actor_name),
@@ -129,7 +127,7 @@ mod tests {
   use super::{Event, EventArg, EventCompactRow, EventRow, GenericListOpts};
 
   fn event() -> Event {
-    let created_at = (Utc::now() - Duration::hours(73)).naive_utc();
+    let created_at = Utc::now() - Duration::hours(73);
     Event {
       key: uuid::Uuid::from_u128(1),
       created_at,
@@ -168,7 +166,9 @@ mod tests {
     assert!(!compact.contains("NODE"));
     assert!(!compact.contains("CREATED AT"));
     assert!(!compact.contains(&row.node));
-    assert!(!compact.contains(&row.created_at));
+    assert!(
+      !compact.contains(&super::super::display_datetime(&row.created_at))
+    );
     assert!(compact.contains(&row.key));
     assert!(compact.contains(&row.note));
     assert!(compact.contains(&row.action));
@@ -182,7 +182,7 @@ mod tests {
     assert!(wide.contains("CREATED AT"));
     assert!(!wide.contains("AGE"));
     assert!(wide.contains(&row.node));
-    assert!(wide.contains(&row.created_at));
+    assert!(wide.contains(&super::super::display_datetime(&row.created_at)));
     assert!(wide.contains(&row.key));
     assert!(wide.contains(&row.note));
 

@@ -32,10 +32,11 @@ pub struct ResourceDb {
   /// The key of the resource
   pub key: String,
   /// The created at date
-  pub created_at: chrono::NaiveDateTime,
+  pub created_at: chrono::DateTime<chrono::Utc>,
   /// The kind of the resource
   pub kind: String,
   /// The spec key reference
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: uuid::Uuid,
 }
 
@@ -46,6 +47,7 @@ pub struct ResourceUpdateDb {
   /// The key of the resource
   pub key: Option<String>,
   /// The spec key reference
+  #[diesel(serialize_as = crate::models::DbUuid)]
   pub spec_key: Option<uuid::Uuid>,
 }
 
