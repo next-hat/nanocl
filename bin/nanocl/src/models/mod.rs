@@ -155,8 +155,46 @@ pub enum Command {
   /// Show nanocl version information
   Version,
   /// Install components
+  ///
+  /// Run nanocl install on the Docker host. Docker starts nanocld and, on
+  /// Docker Desktop, ncvpnkit. The installer uses the local daemon socket
+  /// independently of the selected CLI context. Remote Docker endpoints
+  /// are unsupported, including with --minimal.
+  ///
+  /// The prompt preselects ncproxy and ncdns. Press Space to toggle a
+  /// plugin and Enter to confirm. Without an interactive terminal or with
+  /// --json, the recommended plugins are selected automatically. An explicit
+  /// selection takes precedence.
+  ///
+  /// Run nanocl install --minimal for the core alone. Add the proxy with
+  /// nanocl install --plugins ncproxy or both controllers with
+  /// nanocl install --plugins ncproxy ncdns.
+  ///
+  /// The daemon manages each plugin as a Cargo in the system namespace.
+  /// Repeating the command reuses the core containers and the state
+  /// directory of the running daemon. Omitted plugins stay in place.
+  ///
+  /// From a source checkout, run nanocl install -t installer.yml --plugins
+  /// ncproxy ncdns. To apply a plugin independently, run nanocl state apply
+  /// -s bin/ncproxy/Statefile.yml -- --nightly. Omit --nightly for stable
+  /// images and pass --docker_desktop after -- for Docker Desktop mounts.
+  ///
+  /// Progress includes image downloads, each Cargo and a final summary.
+  /// Redirected progress goes to stderr.
   Install(InstallOpts),
   /// Uninstall components
+  ///
+  /// When the template includes system.ndaemon, remove the managed ncproxy
+  /// and ncdns Cargoes through the daemon before removing the core. Other
+  /// workloads, rules, volumes, images and state directories are preserved.
+  ///
+  /// If the daemon is unavailable, the core can be removed only when Docker
+  /// confirms that no managed plugin containers remain. Otherwise restore
+  /// the daemon and retry. For a stopped installation, nanocl install
+  /// --minimal starts the core without changing the plugins.
+  ///
+  /// Missing containers are reported as unchanged. Redirected progress
+  /// and the final summary go to stderr.
   Uninstall(UninstallOpts),
   /// Backup the current state
   Backup(BackupOpts),

@@ -15,10 +15,21 @@ system_app_id() {
   local count
   ids="$(docker ps --no-trunc --quiet \
     --filter "label=io.nanocl.c=system.${name}" \
+    --filter "label=io.nanocl.cargo.container=${name}" \
     --filter label=io.nanocl.not-init-c=true)"
   count="$(printf '%s\n' "$ids" | awk 'NF { count++ } END { print count + 0 }')"
   [ "$count" -eq 1 ] || return 1
   printf '%s\n' "$ids"
+}
+
+assert_plugin_absent() {
+  local name="$1"
+  local ids
+  ids="$(docker ps --all --quiet --filter "label=io.nanocl.c=system.${name}")"
+  if [ -n "$ids" ]; then
+    echo "Unexpected system.$name before selecting the plugin" >&2
+    exit 1
+  fi
 }
 
 log_system_app() {
@@ -26,6 +37,7 @@ log_system_app() {
   local id
   id="$(docker ps --all --no-trunc --quiet \
     --filter "label=io.nanocl.c=system.${name}" \
+    --filter "label=io.nanocl.cargo.container=${name}" \
     --filter label=io.nanocl.not-init-c=true | head -n 1)"
   if [ -n "$id" ]; then
     docker logs "$id" || true
@@ -95,7 +107,26 @@ if [ "${E2E_SKIP_NANOCL_BUILD:-0}" != "1" ]; then
   sudo chmod +x /usr/bin/nanocl
 fi
 
-nanocl install -t installer.yml
+# Exercise a fresh minimal bootstrap, adding a plugin, and reapplying a
+# selection without replacing an unchanged controller or the daemon.
+nanocl install -t installer.yml --minimal
+daemon_id="$(system_app_id ndaemon)"
+assert_plugin_absent ncproxy
+assert_plugin_absent ncdns
+nanocl install -t installer.yml --plugins ncproxy
+proxy_id="$(system_app_id ncproxy)"
+assert_plugin_absent ncdns
+nanocl install -t installer.yml --plugins ncproxy ncdns
+[ "$(system_app_id ndaemon)" = "$daemon_id" ]
+[ "$(system_app_id ncproxy)" = "$proxy_id" ]
+for plugin in ncproxy ncdns; do
+  id="$(system_app_id "$plugin")"
+  incarnation="$(docker inspect --format '{{index .Config.Labels "io.nanocl.cargo.incarnation"}}' "$id")"
+  if [ -z "$incarnation" ] || [ "$incarnation" = "<no value>" ]; then
+    echo "system.$plugin was not started by nanocld" >&2
+    exit 1
+  fi
+done
 
 daemon_ready=0
 i=0

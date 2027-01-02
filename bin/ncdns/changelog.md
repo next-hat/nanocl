@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run `ncdns` with `nanocld` 0.20. The 0.20 client requires timestamps with
   a UTC offset when reading events and network snapshots.
 
+### Changed
+
+- Ship the DNS controller as a NanoCL Statefile. Give the daemon group
+  access to the default DNS socket on each start.
+
 ## [0.11.0] - 2026-12-31
 
 ### Changed

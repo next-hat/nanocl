@@ -1,65 +1,9 @@
 ApiVersion: v0.20
 
-# Nanocl system services. The daemon stores its database under state_dir.
+# Bootstrap services started directly by Docker.
 Namespace: system
 
 Cargoes:
-- Name: ncproxy
-  NetworkMode: host
-  Containers:
-  - Name: ncproxy
-    # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/ncproxy:0.17.0-nightly
-    # {% else %}
-    Image: ghcr.io/next-hat/ncproxy:0.16.0
-    # {% endif %}
-    Tty: true
-    Env:
-    - STATE_DIR=${{ state_dir }}/proxy
-    - NANOCL_NODE=${{ hostname }}
-    Cmd:
-    - --state-dir
-    - ${{ state_dir }}/proxy
-    HostConfig:
-      Binds:
-      # {% if is_docker_desktop %}
-      - //run:/run
-      - //run/guest-services/nanocl:/run/nanocl
-      # {% else %}
-      - /run:/run
-      # {% endif %}
-      - ${{ state_dir }}/proxy:${{ state_dir }}/proxy
-      - ${{ state_dir }}/proxy/letsencrypt:/etc/letsencrypt
-
-- Name: ncdns
-  NetworkMode: host
-  Containers:
-  - Name: ncdns
-    # {% if channel == "nightly" %}
-    Image: ghcr.io/next-hat/ncdns:0.12.0-nightly
-    # {% else %}
-    Image: ghcr.io/next-hat/ncdns:0.11.0
-    # {% endif %}
-    Tty: true
-    Env:
-    - STATE_DIR=${{ state_dir }}/dns
-    - NANOCL_NODE=${{ hostname }}
-    Cmd:
-    - --state-dir
-    - ${{ state_dir }}/dns
-    - --dns
-    - 1.1.1.1
-    - --dns
-    - 1.0.0.1
-    HostConfig:
-      Binds:
-      # {% if is_docker_desktop %}
-      - //run/guest-services/nanocl:/run/nanocl
-      # {% else %}
-      - /run/nanocl:/run/nanocl
-      # {% endif %}
-      - ${{ state_dir }}/dns:${{ state_dir }}/dns
-
 - Name: ndaemon
   Containers:
   - Name: ndaemon
@@ -94,13 +38,7 @@ Cargoes:
       # {% else %}
       - /run/nanocl:/run/nanocl
       # {% endif %}
-      # {% if docker_uds_path %}
-      # {% if docker_uds_host_path %}
       - ${{ docker_uds_host_path }}:${{ docker_uds_path }}
-      # {% else %}
-      - ${{ docker_uds_path }}:${{ docker_uds_path }}
-      # {% endif %}
-      # {% endif %}
       - ${{ state_dir }}:${{ state_dir }}
       - ${{ conf_dir }}:${{ conf_dir }}
 
@@ -112,7 +50,7 @@ Cargoes:
     # {% if channel == "nightly" %}
     Image: ghcr.io/next-hat/ncvpnkit:0.10.0-nightly
     # {% else %}
-    Image: ghcr.io/next-hat/ncvpnkit:0.9.0
+    Image: ghcr.io/next-hat/ncvpnkit:0.10.0
     # {% endif %}
     Tty: true
     Hostname: ncvpnkit.nanocl.internal

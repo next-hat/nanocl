@@ -1,0 +1,40 @@
+ApiVersion: v0.20
+Namespace: system
+Group: system.ncproxy
+
+Args:
+- Name: compose
+  Kind: Boolean
+- Name: docker_desktop
+  Kind: Boolean
+
+Cargoes:
+- Name: ncproxy
+  NetworkMode: host
+  Containers:
+  - Name: ncproxy
+    Image: ghcr.io/next-hat/nanocl-dev:dev
+    User: "0:${{ Config.gid }}"
+    Tty: true
+    Env:
+    - RUST_BACKTRACE=1
+    - STATE_DIR=${{ Config.state_dir }}/proxy
+    Cmd:
+    - watch
+    - -w
+    - /project/bin/ncproxy/src
+    - -x
+    - run --no-default-features --features dev -p ncproxy -- --state-dir "${{ Config.state_dir }}/proxy"
+    HostConfig:
+      ExtraHosts:
+      - nanocl.internal:127.0.0.1
+      Binds:
+      - ./:/project
+      - nanocl-deps:/project/target
+      - rust-cache:/usr/local/cargo/registry
+      # {% if Args.docker_desktop or Args.compose %}
+      - //run/guest-services/nanocl:/run/nanocl
+      # {% else %}
+      - /run/nanocl:/run/nanocl
+      # {% endif %}
+      - ${{ Config.state_dir }}/proxy:${{ Config.state_dir }}/proxy
