@@ -1,4 +1,8 @@
-use std::{collections::HashMap, ffi::OsString, path::PathBuf};
+use std::{
+  collections::HashMap,
+  ffi::OsString,
+  path::{Path, PathBuf},
+};
 
 use futures::StreamExt;
 
@@ -394,22 +398,48 @@ fn docker_config_dir(
   Ok(PathBuf::from(home).join(".docker"))
 }
 
+/// A socket supplied through --docker-host or DOCKER_HOST bypasses the
+/// active context, but Desktop still needs its raw socket and VPNKit.
+pub(crate) fn docker_host(
+  host: Option<&str>,
+  desktop: bool,
+) -> IoResult<(String, bool)> {
+  let (host, desktop_context) = match host {
+    Some(host) => (host.to_owned(), false),
+    None => detect_docker_host()?,
+  };
+  let desktop_socket = host.strip_prefix("unix://").is_some_and(|path| {
+    let path = Path::new(path);
+    path.ends_with(".docker/desktop/docker.sock")
+      || path.ends_with(".docker/run/docker.sock")
+  });
+  Ok((host, desktop || desktop_context || desktop_socket))
+}
+
 /// Never fall back to the local engine when Docker targets another host.
-pub fn detect_docker_host() -> IoResult<(String, bool)> {
+fn detect_docker_host() -> IoResult<(String, bool)> {
   let context = std::env::var("DOCKER_CONTEXT")
     .ok()
     .filter(|s| !s.is_empty());
+  let config_dir = || {
+    docker_config_dir(
+      std::env::var_os("DOCKER_CONFIG"),
+      std::env::var_os("HOME"),
+    )
+  };
   if context.is_none()
     && let Ok(host) = std::env::var("DOCKER_HOST")
     && !host.is_empty()
   {
     local_socket(&host)?;
-    return Ok((host, false));
+    // A custom Desktop endpoint can live outside the standard socket paths.
+    // The optional context never overrides the selected host.
+    let desktop = config_dir()
+      .and_then(|dir| read_context(&dir, "desktop-linux"))
+      .is_ok_and(|(endpoint, _)| endpoint == host);
+    return Ok((host, desktop));
   }
-  let dir = docker_config_dir(
-    std::env::var_os("DOCKER_CONFIG"),
-    std::env::var_os("HOME"),
-  )?;
+  let dir = config_dir()?;
   let context = if let Some(context) = context {
     context
   } else {
@@ -435,9 +465,13 @@ pub fn detect_docker_host() -> IoResult<(String, bool)> {
   if context.is_empty() || context == "default" {
     return Ok(("unix:///var/run/docker.sock".into(), false));
   }
-  let hash = hash::calculate_sha256(&context);
+  read_context(&dir, &context)
+}
+
+fn read_context(dir: &Path, context: &str) -> IoResult<(String, bool)> {
+  let hash = hash::calculate_sha256(context);
   let path = dir.join(format!("contexts/meta/{hash}/meta.json"));
-  context_endpoint(&context, &std::fs::read_to_string(path)?)
+  context_endpoint(context, &std::fs::read_to_string(path)?)
 }
 
 fn context_endpoint(context: &str, data: &str) -> IoResult<(String, bool)> {
@@ -460,6 +494,23 @@ mod tests {
   use nanocld_client::stubs::cargo_spec::{CargoNetworkMode, PortBinding};
 
   use super::*;
+
+  #[test]
+  fn desktop_socket_overrides_do_not_require_a_context() {
+    for (host, desktop) in [
+      ("unix:///home/user/.docker/desktop/docker.sock", true),
+      ("unix:///Users/user/.docker/run/docker.sock", true),
+      ("unix:///var/run/docker.sock", false),
+      ("unix:///run/user/1000/docker.sock", false),
+      ("unix:///home/user/other.docker/desktop/docker.sock", false),
+    ] {
+      assert_eq!(
+        docker_host(Some(host), false).unwrap(),
+        (host.to_owned(), desktop)
+      );
+      assert!(docker_host(Some(host), true).unwrap().1);
+    }
+  }
 
   #[test]
   fn docker_context_respects_config_and_requires_a_local_endpoint() {

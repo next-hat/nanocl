@@ -181,12 +181,11 @@ async fn start_core(
 }
 
 fn daemon_args(args: &InstallOpts) -> IoResult<NanocldArg> {
-  let (docker_host, desktop) = match &args.docker_host {
-    Some(host) => (host.clone(), false),
-    None => utils::docker::detect_docker_host()?,
-  };
+  let (docker_host, is_docker_desktop) = utils::docker::docker_host(
+    args.docker_host.as_deref(),
+    args.is_docker_desktop,
+  )?;
   let docker_uds_path = utils::docker::local_socket(&docker_host)?.to_owned();
-  let is_docker_desktop = args.is_docker_desktop || desktop;
   let home_dir = std::env::var("HOME").map_err(|err| {
     IoError::interrupted("Unable to get $HOME env variable", &err.to_string())
   })?;
@@ -636,20 +635,19 @@ mod tests {
           expected.push("ncvpnkit");
         }
         assert_eq!(names, expected);
-        for cargo in &cargoes {
-          utils::docker::single_application_container(cargo).unwrap();
-        }
-        let host = cargoes[0].containers[0]
-          .container_config
-          .host_config
-          .as_ref()
-          .unwrap();
         let socket = if desktop {
           "/var/run/docker.sock.raw:/var/run/docker.sock"
         } else {
           "/var/run/docker.sock:/var/run/docker.sock"
         };
-        assert!(host.binds.as_ref().unwrap().iter().any(|b| b == socket));
+        for cargo in &cargoes {
+          let container =
+            utils::docker::single_application_container(cargo).unwrap();
+          if cargo.name == "ndaemon" {
+            let host = container.container_config.host_config.as_ref().unwrap();
+            assert!(host.binds.as_ref().unwrap().iter().any(|b| b == socket));
+          }
+        }
       }
     }
   }

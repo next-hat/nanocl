@@ -187,6 +187,24 @@ async fn wait_ready<T>(
   })
 }
 
+pub(in crate::commands) async fn cleanup_needs_daemon(
+  mut verify: impl AsyncFnMut() -> IoResult<()>,
+  check_offline: impl AsyncFnOnce() -> IoResult<()>,
+) -> IoResult<bool> {
+  if verify().await.is_ok() {
+    return Ok(true);
+  }
+  // A core-only install can be removed immediately. When plugins may
+  // remain, give a starting daemon time to report its Docker identity.
+  let Err(offline_error) = check_offline().await else {
+    return Ok(false);
+  };
+  wait_ready("system.ndaemon", verify)
+    .await
+    .map_err(|_| offline_error)?;
+  Ok(true)
+}
+
 pub(in crate::commands) async fn verify_daemon(
   client: &NanocldClient,
   id: &str,
@@ -337,6 +355,46 @@ mod tests {
 
   const PROXY: &str = include_str!("../../../../ncproxy/Statefile.yml");
   const DNS: &str = include_str!("../../../../ncdns/Statefile.yml");
+
+  #[ntex::test]
+  async fn cleanup_retries_only_when_the_daemon_is_needed() {
+    let mut probes = 0;
+    let use_api = cleanup_needs_daemon(
+      async || {
+        probes += 1;
+        Err(IoError::other("test", "unavailable"))
+      },
+      async || Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(!use_api);
+    assert_eq!(probes, 1);
+
+    probes = 0;
+    let use_api = cleanup_needs_daemon(
+      async || {
+        probes += 1;
+        if probes == 1 {
+          return Err(IoError::other("test", "starting"));
+        }
+        Ok(())
+      },
+      async || Err(IoError::other("test", "managed plugin remains")),
+    )
+    .await
+    .unwrap();
+    assert!(use_api);
+    assert_eq!(probes, 2);
+
+    let online = cleanup_needs_daemon(
+      async || Ok(()),
+      async || panic!("a verified daemon does not require offline inspection"),
+    )
+    .await
+    .unwrap();
+    assert!(online);
+  }
 
   #[test]
   fn plugin_ownership_requires_its_exact_group() {

@@ -69,11 +69,10 @@ fn ensure_no_plugins<'a>(
 /// It will remove nanocl system containers but not the images
 /// It will keep existing cargoes, virtual machines and volumes
 pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
-  let (docker_host, desktop) = match &args.docker_host {
-    Some(host) => (host.clone(), false),
-    None => utils::docker::detect_docker_host()?,
-  };
-  let is_docker_desktop = args.is_docker_desktop || desktop;
+  let (docker_host, is_docker_desktop) = utils::docker::docker_host(
+    args.docker_host.as_deref(),
+    args.is_docker_desktop,
+  )?;
   let docker = utils::docker::connect(&docker_host)?;
   let installer =
     utils::installer::get_template(args.template.as_deref(), None).await?;
@@ -133,15 +132,12 @@ pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
         url: plugins::daemon_url(is_docker_desktop, &home),
         ..Default::default()
       })?;
-      // Unlike install, uninstall does not need to wait for a daemon to boot.
-      // Only remove the core offline if Docker confirms no plugins remain.
-      match plugins::verify_daemon(&client, &id).await {
-        Ok(()) => Some(client),
-        Err(_) => {
-          check_offline_plugins(docker).await?;
-          None
-        }
-      }
+      plugins::cleanup_needs_daemon(
+        async || plugins::verify_daemon(&client, &id).await,
+        async || check_offline_plugins(docker).await,
+      )
+      .await?
+      .then_some(client)
     } else {
       check_offline_plugins(docker).await?;
       None
