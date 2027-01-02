@@ -1,55 +1,49 @@
 ---
 title: Uninstall
-sidebar_position: 75
+sidebar_position: 84
 ---
 
 # Uninstall
 
-# NAME
-
-uninstall - Uninstall components
-
 ## SYNOPSIS
 
-**uninstall** \[**--docker-host**\] \[**-t**\|**--template**\]
+**nanocl uninstall** \[**--docker-host**\] \[**-t**\|**--template**\]
 \[**--docker-desktop**\] \[**--json**\] \[**-h**\|**--help**\]
 
 ## DESCRIPTION
 
-Remove the managed `ncproxy` and `ncdns` Cargoes through the daemon before
-removing the core containers. Keep the daemon available until removal
-finishes. Other workloads, rules, volumes, images and state directories
-are preserved.
+Uninstall components
 
-If the daemon is unavailable and managed plugin containers remain,
-uninstall stops before removing the core. Restore the daemon and retry.
-For a stopped local installation, `nanocl install --minimal` can start
-the existing core containers without applying plugin changes.
+When the template includes system.ndaemon, remove the managed ncproxy
+and ncdns Cargoes through the daemon before removing the core. Other
+workloads, rules, volumes, images and state directories are preserved.
 
-Show per-cargo progress and a counted operation summary with elapsed times,
-using the same display as `nanocl state rm`. Missing containers are reported
-as unchanged. When output is redirected, print completed items and the
-summary to stderr.
+If the daemon is unavailable, the core can be removed only when Docker
+confirms that no managed plugin containers remain. Otherwise restore the
+daemon and retry. For a stopped installation, nanocl install --minimal
+starts the core without changing the plugins.
+
+Missing containers are reported as unchanged. Redirected progress and
+the final summary go to stderr.
 
 ## OPTIONS
 
-**--docker-host** *\<DOCKER_HOST\>*  
-The docker host where nanocl is installed default is
+**--docker-host** *\<DOCKER_HOST\>*\
+Docker endpoint of the installation, normally
 unix:///var/run/docker.sock
 
-**-t**, **--template** *\<TEMPLATE\>*  
-Uninstall template to use for nanocl by default its detected
+**-t**, **--template** *\<TEMPLATE\>*\
+Read a local installer template instead of the template from the CLI
+release
 
-**--docker-desktop**  
-Specify if the docker host is docker desktop detected if docker context
-is desktop-linux
+**--docker-desktop**\
+Use Docker Desktop socket forwarding. The desktop-linux context enables
+it automatically
 
-**--json**
+**--json**\
+Stream newline-delimited JSON to stdout. Records use schema_version 1
+and operation uninstall, with state, item and final result events. The
+statefile field identifies the supplied template
 
-Emit newline-delimited JSON (NDJSON) to stdout for tools and dashboards.
-Records use `schema_version: 1` and `operation: "uninstall"`, with `state`,
-`item`, and final `result` events matching Statefile remove output.
-The `statefile` field contains the template when **--template** is supplied.
-
-**-h**, **--help**  
-Print help
+**-h**, **--help**\
+Print help (see a summary with -h)

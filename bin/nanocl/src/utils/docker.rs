@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 
 use futures::StreamExt;
 
@@ -360,51 +360,99 @@ pub async fn create_cargo_container(
   Ok(container)
 }
 
-/// Detect docker host from docker config
+/// Both the daemon and the installer need a local Unix socket.
+pub(crate) fn local_socket(host: &str) -> IoResult<&str> {
+  host
+    .strip_prefix("unix://")
+    .filter(|path| path.starts_with('/') && path.len() > 1)
+    .ok_or_else(|| {
+      IoError::invalid_input(
+        "Installer",
+        "Remote Docker installation is unsupported. Run the command on \
+         the Docker host using a local unix:///path/to/docker.sock endpoint.",
+      )
+    })
+}
+
+pub(crate) fn socket_host_path(socket: &str, desktop: bool) -> &str {
+  if desktop {
+    "/var/run/docker.sock.raw"
+  } else {
+    socket
+  }
+}
+
+fn docker_config_dir(
+  config: Option<OsString>,
+  home: Option<OsString>,
+) -> IoResult<PathBuf> {
+  if let Some(dir) = config.filter(|dir| !dir.is_empty()) {
+    return Ok(dir.into());
+  }
+  let home =
+    home.ok_or_else(|| std::io::Error::other("Could not get $HOME"))?;
+  Ok(PathBuf::from(home).join(".docker"))
+}
+
+/// Never fall back to the local engine when Docker targets another host.
 pub fn detect_docker_host() -> IoResult<(String, bool)> {
-  let home = std::env::var("HOME")
-    .map_err(|_| std::io::Error::other("Could not get $HOME"))?;
-  let path = format!("{home}/.docker/config.json");
-  let Ok(str) = std::fs::read_to_string(path) else {
-    return Ok(("unix:///var/run/docker.sock".into(), false));
+  let context = std::env::var("DOCKER_CONTEXT")
+    .ok()
+    .filter(|s| !s.is_empty());
+  if context.is_none()
+    && let Ok(host) = std::env::var("DOCKER_HOST")
+    && !host.is_empty()
+  {
+    local_socket(&host)?;
+    return Ok((host, false));
+  }
+  let dir = docker_config_dir(
+    std::env::var_os("DOCKER_CONFIG"),
+    std::env::var_os("HOME"),
+  )?;
+  let context = if let Some(context) = context {
+    context
+  } else {
+    let data = match std::fs::read_to_string(dir.join("config.json")) {
+      Ok(data) => data,
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        return Ok(("unix:///var/run/docker.sock".into(), false));
+      }
+      Err(err) => return Err(err.into()),
+    };
+    let config =
+      serde_json::from_str::<serde_json::Value>(&data).map_err(|err| {
+        std::io::Error::new(
+          std::io::ErrorKind::InvalidData,
+          format!("Could not parse docker config: {err}"),
+        )
+      })?;
+    config["currentContext"]
+      .as_str()
+      .unwrap_or("default")
+      .to_owned()
   };
+  if context.is_empty() || context == "default" {
+    return Ok(("unix:///var/run/docker.sock".into(), false));
+  }
+  let hash = hash::calculate_sha256(&context);
+  let path = dir.join(format!("contexts/meta/{hash}/meta.json"));
+  context_endpoint(&context, &std::fs::read_to_string(path)?)
+}
+
+fn context_endpoint(context: &str, data: &str) -> IoResult<(String, bool)> {
   let config =
-    serde_json::from_str::<serde_json::Value>(&str).map_err(|err| {
+    serde_json::from_str::<DockerContextMeta>(data).map_err(|err| {
       std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         format!("Could not parse docker config: {err}"),
       )
     })?;
-  let context = config["currentContext"].as_str().unwrap_or("default");
-  if context == "default" {
-    return Ok(("unix:///var/run/docker.sock".into(), false));
-  }
-  let hash = hash::calculate_sha256(context);
-  let path = format!("{home}/.docker/contexts/meta/{hash}/meta.json",);
-  let str = std::fs::read_to_string(path)?;
-  let config =
-    serde_json::from_str::<DockerContextMeta>(&str).map_err(|err| {
-      std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("Could not parse docker config: {err}"),
-      )
-    })?;
-  let Some(endpoint) = config.endpoints.get("docker") else {
-    return Ok(("unix:///var/run/docker.sock".into(), false));
-  };
-  if !endpoint.host.starts_with("unix://") {
-    return Err(
-      std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("No unix docker endpoint unsupported yet: {}", endpoint.host),
-      )
-      .into(),
-    );
-  }
-  if context == "desktop-linux" {
-    return Ok((endpoint.host.to_owned(), true));
-  }
-  Ok((endpoint.host.to_owned(), false))
+  let endpoint = config.endpoints.get("docker").ok_or_else(|| {
+    IoError::invalid_data("Docker context", "Missing Docker endpoint")
+  })?;
+  local_socket(&endpoint.host)?;
+  Ok((endpoint.host.to_owned(), context == "desktop-linux"))
 }
 
 #[cfg(test)]
@@ -412,6 +460,31 @@ mod tests {
   use nanocld_client::stubs::cargo_spec::{CargoNetworkMode, PortBinding};
 
   use super::*;
+
+  #[test]
+  fn docker_context_respects_config_and_requires_a_local_endpoint() {
+    let home = Some(OsString::from("/home/user"));
+    assert_eq!(
+      docker_config_dir(Some("/custom".into()), home.clone()).unwrap(),
+      PathBuf::from("/custom")
+    );
+    for config in [None, Some(OsString::new())] {
+      assert_eq!(
+        docker_config_dir(config, home.clone()).unwrap(),
+        PathBuf::from("/home/user/.docker")
+      );
+    }
+    assert!(context_endpoint("remote", r#"{"Endpoints":{}}"#).is_err());
+    let remote = r#"{"Endpoints":{"docker":{"Host":"ssh://host"}}}"#;
+    assert!(context_endpoint("desktop-linux", remote).is_err());
+    let local = r#"{"Endpoints":{"docker":{"Host":"unix:///docker.sock"}}}"#;
+    for (name, desktop) in [("desktop-linux", true), ("other", false)] {
+      assert_eq!(
+        context_endpoint(name, local).unwrap(),
+        ("unix:///docker.sock".to_owned(), desktop)
+      );
+    }
+  }
 
   fn container(config: Config) -> ContainerSpec {
     ContainerSpec {

@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Forward the daemon socket independently of the optional proxy. Activate
   proxy ports when the `system.ncproxy` Cargo runs and release them when it stops.
+- Restore missing forwards on reconnection and retry failed port changes
+  without waiting for a proxy restart.
 
 ## [0.9.0] - 2026-12-31
 

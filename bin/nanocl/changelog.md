@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory and reapply your Statefiles.
 - Use the 0.20 CLI with `nanocld` 0.20. The client now expects timestamps
   with a UTC offset. Log bounds still accept signed Unix seconds.
+- Run `nanocl install` on the Docker host using its local Unix socket.
+  Custom system templates must keep `ncproxy` and `ncdns` in their own
+  Statefiles.
 
 ### Changed
 

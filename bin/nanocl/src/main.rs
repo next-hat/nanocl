@@ -140,8 +140,6 @@ async fn execute_arg_inner(cli_args: &Cli) -> IoResult<()> {
     Command::Install(args) => {
       #[cfg(not(target_os = "windows"))]
       {
-        // Docker Desktop installation saves a local context after setup.
-        Context::ensure()?;
         return commands::exec_install(args).await;
       }
       #[cfg(target_os = "windows")]

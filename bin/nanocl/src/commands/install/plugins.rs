@@ -20,16 +20,24 @@ use crate::{
   utils,
 };
 
-/// Legacy and custom standalone templates keep their direct Docker behavior.
-pub(in crate::commands) fn supports_plugins(
+/// Additional bootstrap services do not change who owns the plugins.
+pub(in crate::commands) fn targets_daemon(
   namespace: &str,
   cargoes: &[CargoSpec],
-) -> bool {
-  namespace == "system"
-    && cargoes.iter().any(|cargo| cargo.name == "ndaemon")
-    && cargoes
-      .iter()
-      .all(|cargo| matches!(cargo.name.as_str(), "ndaemon" | "ncvpnkit"))
+) -> IoResult<bool> {
+  if namespace != "system" {
+    return Ok(false);
+  }
+  if let Some(inline) = cargoes
+    .iter()
+    .find(|c| INSTALL_PLUGINS.iter().any(|p| p.name == c.name))
+  {
+    return Err(IoError::invalid_input(
+      "Installer",
+      &format!("system.{} must use its own plugin Statefile", inline.name),
+    ));
+  }
+  Ok(cargoes.iter().any(|c| c.name == "ndaemon"))
 }
 
 fn automatic_selection(
@@ -55,13 +63,13 @@ fn automatic_selection(
 
 pub(super) fn select(
   args: &InstallOpts,
-  supported: bool,
+  targets_daemon: bool,
 ) -> IoResult<Vec<&'static InstallPlugin>> {
-  if !supported {
+  if !targets_daemon {
     if args.minimal || !args.plugins.is_empty() {
       return Err(IoError::invalid_input(
         "Installer",
-        "Plugin selection requires a system bootstrap template without inline plugins",
+        "Plugin selection requires system.ndaemon in the installer template",
       ));
     }
     return Ok(Vec::new());
@@ -137,28 +145,14 @@ pub(super) fn render(
   utils::docker::hook_binds(&cargo)
 }
 
-pub(in crate::commands) async fn is_managed(
-  docker: &bollard_next::Docker,
+pub(in crate::commands) fn is_managed(
   key: &str,
-  cargo: &CargoInspect,
-) -> IoResult<bool> {
-  if let Some(group) = cargo
-    .spec
-    .metadata
-    .as_ref()
+  metadata: Option<&serde_json::Value>,
+) -> bool {
+  metadata
     .and_then(|m| m.get("io.nanocl.group"))
-  {
-    return Ok(group.as_str() == Some(key));
-  }
-  // Older installers created one fixed-name container which nanocld adopted.
-  let [process] = cargo.instances.as_slice() else {
-    return Ok(false);
-  };
-  Ok(
-    super::bootstrap_container(docker, key)
-      .await?
-      .is_some_and(|(id, _)| id == process.key),
-  )
+    .and_then(serde_json::Value::as_str)
+    == Some(key)
 }
 
 /// Always address the local bootstrap socket, independently of CLI context.
@@ -193,19 +187,27 @@ async fn wait_ready<T>(
   })
 }
 
-pub(in crate::commands) async fn daemon_ready(
+pub(in crate::commands) async fn verify_daemon(
+  client: &NanocldClient,
+  id: &str,
+) -> IoResult<()> {
+  let daemon = client.inspect_cargo("system.ndaemon").await?;
+  if !daemon.instances.iter().any(|p| p.key == id) {
+    return Err(IoError::other(
+      "Installer",
+      "The daemon socket has not reported the selected Docker container",
+    ));
+  }
+  Ok(())
+}
+
+pub(super) async fn daemon_ready(
   client: &NanocldClient,
   id: &str,
   need_capacity: bool,
 ) -> IoResult<DaemonConfig> {
   wait_ready("system.ndaemon", async || {
-    let daemon = client.inspect_cargo("system.ndaemon").await?;
-    if !daemon.instances.iter().any(|p| p.key == id) {
-      return Err(IoError::other(
-        "Installer",
-        "The daemon socket has not reported the selected Docker container",
-      ));
-    }
+    verify_daemon(client, id).await?;
     let config = client.info().await?.config;
     if need_capacity {
       // Cargo placement needs a persisted capacity sample even on a single machine.
@@ -335,6 +337,23 @@ mod tests {
 
   const PROXY: &str = include_str!("../../../../ncproxy/Statefile.yml");
   const DNS: &str = include_str!("../../../../ncdns/Statefile.yml");
+
+  #[test]
+  fn plugin_ownership_requires_its_exact_group() {
+    let key = "system.ncproxy";
+    assert!(is_managed(
+      key,
+      Some(&serde_json::json!({"io.nanocl.group": key}))
+    ));
+    assert!(!is_managed(key, None));
+    for metadata in [
+      serde_json::json!({}),
+      serde_json::json!({"io.nanocl.group": "system.ncdns"}),
+      serde_json::json!({"io.nanocl.group": 42}),
+    ] {
+      assert!(!is_managed(key, Some(&metadata)));
+    }
+  }
 
   #[test]
   fn plugin_statefiles_support_both_channels_and_desktop() {

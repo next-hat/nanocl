@@ -181,14 +181,15 @@ async fn start_core(
 }
 
 fn daemon_args(args: &InstallOpts) -> IoResult<NanocldArg> {
+  let (docker_host, desktop) = match &args.docker_host {
+    Some(host) => (host.clone(), false),
+    None => utils::docker::detect_docker_host()?,
+  };
+  let docker_uds_path = utils::docker::local_socket(&docker_host)?.to_owned();
+  let is_docker_desktop = args.is_docker_desktop || desktop;
   let home_dir = std::env::var("HOME").map_err(|err| {
     IoError::interrupted("Unable to get $HOME env variable", &err.to_string())
   })?;
-  let detected_host = utils::docker::detect_docker_host()?;
-  let (docker_host, is_docker_desktop) = match &args.docker_host {
-    Some(docker_host) => (docker_host.to_owned(), args.is_docker_desktop),
-    None => (detected_host.0, args.is_docker_desktop || detected_host.1),
-  };
   let state_dir = match &args.state_dir {
     Some(state_dir) => state_dir.to_owned(),
     None => {
@@ -235,17 +236,9 @@ fn daemon_args(args: &InstallOpts) -> IoResult<NanocldArg> {
     Some(hostname) => hostname.to_owned(),
     None => unix::network::get_hostname()?,
   };
-  let docker_uds_path = if docker_host.starts_with("unix://") {
-    Some(docker_host.replace("unix://", ""))
-  } else {
-    None
-  };
   let docker_uds_host_path =
-    if is_docker_desktop && docker_host.starts_with("unix://") {
-      Some("/var/run/docker.sock.raw".to_owned())
-    } else {
-      docker_uds_path.clone()
-    };
+    utils::docker::socket_host_path(&docker_uds_path, is_docker_desktop)
+      .to_owned();
   Ok(NanocldArg {
     docker_host,
     docker_uds_path,
@@ -282,8 +275,8 @@ pub async fn exec_install(args: &InstallOpts) -> IoResult<()> {
       IoError::invalid_data("Installer", "No core Cargoes found")
     })?;
   let namespace = deployment.namespace.as_deref().unwrap_or("system");
-  let supported = plugins::supports_plugins(namespace, &cargoes);
-  let selected = plugins::select(args, supported)?;
+  let targets_daemon = plugins::targets_daemon(namespace, &cargoes)?;
+  let selected = plugins::select(args, targets_daemon)?;
   let mut manifests = Vec::new();
   for plugin in selected {
     let raw =
@@ -303,7 +296,8 @@ pub async fn exec_install(args: &InstallOpts) -> IoResult<()> {
   }
   let daemon_url =
     plugins::daemon_url(is_docker_desktop, &nanocld_args.home_dir);
-  if supported && is_docker_desktop {
+  if is_docker_desktop {
+    Context::ensure()?;
     std::fs::create_dir_all(format!("{}/.nanocl/run", nanocld_args.home_dir))?;
   }
   let client = NanocldClient::connect_to(&ConnectOpts {
@@ -355,11 +349,7 @@ pub async fn exec_install(args: &InstallOpts) -> IoResult<()> {
     let mut daemon_config = None;
     let need_capacity = !manifests.is_empty();
     for (index, cargo) in cargoes.iter().enumerate() {
-      let wait_for_daemon = supported
-        && index + 1 == cargoes.len()
-        && (need_capacity
-          || nanocld_args.docker_uds_path.is_some()
-          || is_docker_desktop);
+      let wait_for_daemon = targets_daemon && index + 1 == cargoes.len();
       let key = utils::process::resource_key(&cargo.name, namespace)?;
       let token = format!("cargo/{key}");
       let display = ImagePullProgress {
@@ -449,7 +439,7 @@ pub async fn exec_install(args: &InstallOpts) -> IoResult<()> {
         |pg| async move {
           let existing = state::optional_read(client.inspect_cargo(key).await)?;
           if let Some(current) = &existing
-            && !plugins::is_managed(docker, key, current).await?
+            && !plugins::is_managed(key, current.spec.metadata.as_ref())
           {
             return Err(IoError::invalid_data(
               "Installer",
@@ -609,6 +599,7 @@ mod tests {
   }
 
   fn render_installer(channel: &str, is_docker_desktop: bool) -> Statefile {
+    let socket = "/var/run/docker.sock";
     let data = liquid::object!({
       "docker_host": "unix:///var/run/docker.sock",
       "state_dir": "/tmp/state",
@@ -620,8 +611,8 @@ mod tests {
       "gid": 0,
       "home_dir": "/tmp/home",
       "channel": channel,
-      "docker_uds_path": "/var/run/docker.sock",
-      "docker_uds_host_path": "/var/run/docker.sock",
+      "docker_uds_path": socket,
+      "docker_uds_host_path": utils::docker::socket_host_path(socket, is_docker_desktop),
     });
     let installer = utils::state::compile(
       include_str!("../../../../installer.yml"),
@@ -637,8 +628,8 @@ mod tests {
     for channel in ["nightly", "stable"] {
       for desktop in [false, true] {
         let cargoes = render_installer(channel, desktop).cargoes.unwrap();
-        assert!(plugins::supports_plugins("system", &cargoes));
-        assert!(!plugins::supports_plugins("global", &cargoes));
+        assert!(plugins::targets_daemon("system", &cargoes).unwrap());
+        assert!(!plugins::targets_daemon("global", &cargoes).unwrap());
         let names = cargoes.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
         let mut expected = vec!["ndaemon"];
         if desktop {
@@ -648,6 +639,17 @@ mod tests {
         for cargo in &cargoes {
           utils::docker::single_application_container(cargo).unwrap();
         }
+        let host = cargoes[0].containers[0]
+          .container_config
+          .host_config
+          .as_ref()
+          .unwrap();
+        let socket = if desktop {
+          "/var/run/docker.sock.raw:/var/run/docker.sock"
+        } else {
+          "/var/run/docker.sock:/var/run/docker.sock"
+        };
+        assert!(host.binds.as_ref().unwrap().iter().any(|b| b == socket));
       }
     }
   }
@@ -694,20 +696,53 @@ mod tests {
   }
 
   #[test]
-  fn legacy_installer_never_adds_a_second_copy_of_a_plugin() {
+  fn remote_docker_is_rejected_before_bootstrap() {
     use clap::Parser;
+    for host in [
+      "http://host:2375",
+      "https://host:2376",
+      "tcp://host:2375",
+      "ssh://host",
+      "unix://host/socket",
+      "unix://",
+    ] {
+      for flags in [
+        &[][..],
+        &["--minimal"],
+        &["--plugins", "ncproxy"],
+        &["--docker-desktop", "--json"],
+      ] {
+        let args = InstallOpts::try_parse_from(
+          ["install", "--docker-host", host].iter().chain(flags),
+        )
+        .unwrap();
+        let Err(err) = daemon_args(&args) else {
+          panic!("accepted remote Docker host {host}");
+        };
+        assert!(err.to_string().contains("Remote Docker installation"));
+      }
+    }
+    for path in [
+      "/var/run/docker.sock",
+      "/home/user/.docker/desktop/docker.sock",
+    ] {
+      assert_eq!(
+        utils::docker::local_socket(&format!("unix://{path}")).unwrap(),
+        path
+      );
+    }
+  }
+
+  #[test]
+  fn system_plugins_cannot_be_bootstrapped_inline() {
     let mut cargoes = render_installer("nightly", false).cargoes.unwrap();
     let mut inline = cargoes[0].clone();
-    inline.name = "ncproxy".into();
-    cargoes.push(inline);
-    let supported = plugins::supports_plugins("system", &cargoes);
-    assert!(!supported);
-    let default = InstallOpts::try_parse_from(["install"]).unwrap();
-    assert!(plugins::select(&default, supported).unwrap().is_empty());
-    let explicit =
-      InstallOpts::try_parse_from(["install", "--plugins", "ncdns"]).unwrap();
-    assert!(plugins::select(&explicit, supported).is_err());
-    let core = InstallOpts::try_parse_from(["install", "--minimal"]).unwrap();
-    assert!(plugins::select(&core, supported).is_err());
+    for plugin in crate::models::INSTALL_PLUGINS {
+      inline.name = plugin.name.into();
+      cargoes.push(inline.clone());
+      assert!(plugins::targets_daemon("system", &cargoes).is_err());
+      assert!(!plugins::targets_daemon("global", &cargoes).unwrap());
+      cargoes.pop();
+    }
   }
 }

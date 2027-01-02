@@ -48,15 +48,19 @@ async fn check_offline_plugins(docker: &Docker) -> IoResult<()> {
     .map_err(|err| {
       err.map_err_context(|| "Unable to check installed plugins")
     })?;
-  for labels in containers.iter().filter_map(|c| c.labels.as_ref()) {
-    if let Some(key) = offline_plugin_key(labels) {
-      return Err(IoError::other(
-        "Uninstall",
-        &format!(
-          "Restore the daemon to remove {key} safely, then retry uninstall"
-        ),
-      ));
-    }
+  ensure_no_plugins(containers.iter().filter_map(|c| c.labels.as_ref()))
+}
+
+fn ensure_no_plugins<'a>(
+  mut labels: impl Iterator<Item = &'a HashMap<String, String>>,
+) -> IoResult<()> {
+  if let Some(key) = labels.find_map(offline_plugin_key) {
+    return Err(IoError::other(
+      "Uninstall",
+      &format!(
+        "Restore the daemon to remove {key} safely, then retry uninstall"
+      ),
+    ));
   }
   Ok(())
 }
@@ -65,19 +69,21 @@ async fn check_offline_plugins(docker: &Docker) -> IoResult<()> {
 /// It will remove nanocl system containers but not the images
 /// It will keep existing cargoes, virtual machines and volumes
 pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
-  let detected_host = utils::docker::detect_docker_host()?;
-  let (docker_host, is_docker_desktop) = match &args.docker_host {
-    Some(docker_host) => (docker_host.to_owned(), args.is_docker_desktop),
-    None => (detected_host.0, args.is_docker_desktop || detected_host.1),
+  let (docker_host, desktop) = match &args.docker_host {
+    Some(host) => (host.clone(), false),
+    None => utils::docker::detect_docker_host()?,
   };
+  let is_docker_desktop = args.is_docker_desktop || desktop;
   let docker = utils::docker::connect(&docker_host)?;
   let installer =
     utils::installer::get_template(args.template.as_deref(), None).await?;
+  let socket = docker_host.trim_start_matches("unix://");
   let data = liquid::object!({
     "docker_host": docker_host,
     "state_dir": "/tmp/random",
     "conf_dir": "/tmp/random",
-    "docker_uds_path": docker_host.replace("unix://", ""),
+    "docker_uds_path": socket,
+    "docker_uds_host_path": utils::docker::socket_host_path(socket, is_docker_desktop),
     "gateway": "127.0.0.1",
     "hosts": "tcp://127.0.0.1:8585",
     "hostname": "localhost",
@@ -92,7 +98,7 @@ pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
     .map_err(|err| err.map_err_context(|| "Unable to parse installer"))?;
   let cargoes = installer.cargoes.unwrap_or_default();
   let namespace = installer.namespace.as_deref().unwrap_or("system");
-  let plugins = if plugins::supports_plugins(namespace, &cargoes) {
+  let plugins = if plugins::targets_daemon(namespace, &cargoes)? {
     INSTALL_PLUGINS
   } else {
     &[]
@@ -127,8 +133,15 @@ pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
         url: plugins::daemon_url(is_docker_desktop, &home),
         ..Default::default()
       })?;
-      plugins::daemon_ready(&client, &id, false).await?;
-      Some(client)
+      // Unlike install, uninstall does not need to wait for a daemon to boot.
+      // Only remove the core offline if Docker confirms no plugins remain.
+      match plugins::verify_daemon(&client, &id).await {
+        Ok(()) => Some(client),
+        Err(_) => {
+          check_offline_plugins(docker).await?;
+          None
+        }
+      }
     } else {
       check_offline_plugins(docker).await?;
       None
@@ -149,12 +162,16 @@ pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
         output,
         None,
         |pg| async move {
-          if plugin
-            && let Some(client) = client
-            && let Some(cargo) =
+          if plugin {
+            let Some(client) = client else {
+              return Ok("Unchanged");
+            };
+            let Some(cargo) =
               state::optional_read(client.inspect_cargo(&key).await)?
-          {
-            if !plugins::is_managed(docker, &key, &cargo).await? {
+            else {
+              return Ok("Unchanged");
+            };
+            if !plugins::is_managed(&key, cargo.spec.metadata.as_ref()) {
               return Ok("Unchanged");
             }
             utils::progress::set_state_message(
@@ -216,6 +233,46 @@ pub async fn exec_uninstall(args: &UninstallOpts) -> IoResult<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn cleanup_follows_the_daemon_even_with_additional_services() {
+    let template: Statefile = serde_yaml::from_str(
+      "ApiVersion: v0.20\nNamespace: system\nCargoes:\n\
+       - Name: helper\n  Containers: [{Name: helper, Image: example/helper:1}]\n\
+       - Name: ndaemon\n  Containers: [{Name: ndaemon, Image: example/nanocld:1}]",
+    )
+    .unwrap();
+    let cargoes = template.cargoes.unwrap();
+    assert!(plugins::targets_daemon("system", &cargoes).unwrap());
+    assert!(!plugins::targets_daemon("system", &cargoes[..1]).unwrap());
+    assert!(!plugins::targets_daemon("global", &cargoes).unwrap());
+  }
+
+  #[test]
+  fn offline_cleanup_allows_only_a_core_without_managed_plugins() {
+    let mut labels =
+      HashMap::from([("io.nanocl.c".into(), "system.ndaemon".into())]);
+    let unrelated = HashMap::from([
+      ("io.nanocl.c".into(), "global.ncproxy".into()),
+      ("io.nanocl.cargo.incarnation".into(), "workload".into()),
+    ]);
+    assert!(ensure_no_plugins([&labels, &unrelated].into_iter()).is_ok());
+    for label in [
+      "io.nanocl.cargo.incarnation",
+      "io.nanocl.cargo.operation",
+      "io.nanocl.cargo.spec",
+    ] {
+      for key in ["system.ncproxy", "system.ncdns"] {
+        labels = HashMap::from([
+          ("io.nanocl.c".into(), key.into()),
+          (label.into(), "managed".into()),
+        ]);
+        let err =
+          ensure_no_plugins([&unrelated, &labels].into_iter()).unwrap_err();
+        assert!(err.to_string().contains(key));
+      }
+    }
+  }
 
   #[test]
   fn offline_check_distinguishes_plugins_from_bootstrap_and_workloads() {

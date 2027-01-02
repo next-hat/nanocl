@@ -46,10 +46,10 @@ pub struct ImagePullProgress<'a> {
 /// `nanocl install` available options
 #[derive(Clone, Parser)]
 pub struct InstallOpts {
-  /// The docker host to install nanocl default is unix:///var/run/docker.sock
+  /// Local Docker socket, for example unix:///var/run/docker.sock
   #[clap(long)]
   pub(crate) docker_host: Option<String>,
-  /// Specify if the docker host is docker desktop detected if docker context is desktop-linux
+  /// Use Docker Desktop socket forwarding. The desktop-linux context enables it automatically
   #[clap(long = "docker-desktop")]
   pub(crate) is_docker_desktop: bool,
   /// The state directory to store the state of the nanocl daemon default is /var/lib/nanocl
@@ -73,10 +73,12 @@ pub struct InstallOpts {
   /// The hostname to use for the nanocl daemon default is detected
   #[clap(long)]
   pub(crate) hostname: Option<String>,
-  /// Installation template to use for nanocl by default it's detected
+  /// Read a local installer template. Resolve bin/ncproxy/Statefile.yml and
+  /// bin/ncdns/Statefile.yml relative to its directory for selected plugins.
+  /// By default, fetch the installer and plugins from the same CLI release
   #[clap(short, long)]
   pub(crate) template: Option<String>,
-  /// Install only the named plugins alongside the core services
+  /// Install only the named plugins alongside the core services without prompting
   #[clap(long, value_name = "NAME", num_args = 1.., value_parser = plugin_values())]
   pub(crate) plugins: Vec<String>,
   /// Install only the core services, leaving existing plugins untouched
@@ -85,13 +87,15 @@ pub struct InstallOpts {
   /// Accept the recommended plugins without prompting
   #[clap(short = 'y', long)]
   pub(crate) yes: bool,
-  /// Force re pull of the nanocl components
+  /// Pull the core and selected plugin images again. Reuse existing core containers
   #[clap(short = 'p', long)]
   pub(crate) force_pull: bool,
   /// Attach to the container logs after installation
   #[clap(short = 'f')]
   pub(crate) follow: bool,
-  /// Stream newline-delimited JSON to stdout
+  /// Stream newline-delimited JSON to stdout. Records use schema_version 1
+  /// and operation install, with state, item, image and final result events.
+  /// The statefile field identifies the supplied template. Conflicts with -f
   #[clap(long, conflicts_with = "follow")]
   pub(crate) json: bool,
 }
@@ -122,10 +126,10 @@ pub struct NanocldArg {
   pub(crate) is_docker_desktop: bool,
   /// Build channel used
   pub(crate) channel: String,
-  /// Specify if the docker host is unix socket
-  pub(crate) docker_uds_path: Option<String>,
-  /// Specify if the docker host is different on host
-  pub(crate) docker_uds_host_path: Option<String>,
+  /// Docker socket path inside the daemon container
+  pub(crate) docker_uds_path: String,
+  /// Docker Desktop exposes a separate raw socket on the host
+  pub(crate) docker_uds_host_path: String,
 }
 
 /// Convert Nanocld to liquid::Object
